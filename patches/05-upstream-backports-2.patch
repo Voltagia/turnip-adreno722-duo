@@ -1,0 +1,405 @@
+Second backport of upstream Mesa fixes onto 74920caaa0be + 03-upstream-backports.patch
+for the Retroid Pocket Duo (A722, a7xx gen1). Only fixes that can matter on the Duo:
+crashes, GPU hazards, wrong rendering, query correctness.
+
+Cherry-picks of these upstream commits, in order:
+
+  62c89fff tu: Write occlusion query availability after the accumulated result
+  1c87c601 tu: WFI before reading registers that were just written
+  8a494f24 tu: Emit pending flushes when ending a command buffer in a s/r chain
+  6a25f45f ir3/validate: no instruction should be both (ss) and (sy) producer
+  dad0b94d ir3/legalize: use is_{ss,sy}_producer instead of custom logic
+  923686d1 ir3: fix is_ss_producer for resinfo/resbase
+  9b0a38ca ir3: Renormalize 1-bit results of shfl, movs and read_cond.macro
+  82faea4f tu/autotune: Order dropping an RP history reference before its reaping
+  bda4a677 tu/autotune: Remove latency tracking entries once their spikes are old
+  7c9b2268 tu/autotune: Take one RP history reference per RP decided
+
+Not taken: the ir3 alias fixes 79cb5065, 2bbd85f5 and 1446d7f9 (conflict in
+ir3_alias.c without earlier upstream changes).
+---
+diff --git a/src/freedreno/ir3/ir3.h b/src/freedreno/ir3/ir3.h
+index b1232183..be193af6 100644
+--- a/src/freedreno/ir3/ir3.h
++++ b/src/freedreno/ir3/ir3.h
+@@ -2148,6 +2148,11 @@ is_ss_producer(struct ir3_instruction *instr)
+    if (instr->block->in_early_preamble && writes_addr1(instr))
+       return true;
+ 
++   if ((instr->opc == OPC_RESINFO || instr->opc == OPC_RESBASE) &&
++       !has_dummy_dst(instr)) {
++      return true;
++   }
++
+    return is_sfu(instr) || is_local_mem_load(instr) ||
+           is_local_atomic(instr->opc) || instr->opc == OPC_SHFL;
+ }
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+index 49b4bdef..3a30972d 100644
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -2590,6 +2590,27 @@ shfl_mode(nir_intrinsic_instr *intr)
+    }
+ }
+ 
++/* shfl and movs leave their dst unchanged when the source invocation is
++ * inactive, same with read_cond.macro when no invocation passes the condition.
++ * The result can be whatever the register held before. For booleans that
++ * breaks the 0/1 invariant, which has to be restored.
++ */
++static struct ir3_instruction *
++renormalize_bool_read(struct ir3_context *ctx, struct ir3_instruction *val)
++{
++   /* With QCTDD06363318_movs_half, val may be a mov with a 32-bit dst,
++    * narrow it back to 16b.
++    */
++   ir3_set_dst_type(val, true);
++   ir3_fixup_src_type(val);
++
++   return ir3_AND_B(
++      &ctx->build, val, 0,
++      create_immed_typed_shared(&ctx->build, 1, TYPE_U16,
++                                ctx->compiler->info->props.has_scalar_alu),
++      0);
++}
++
+ static struct ir3_instruction *
+ emit_shfl(struct ir3_context *ctx, nir_intrinsic_instr *intr)
+ {
+@@ -2602,6 +2623,9 @@ emit_shfl(struct ir3_context *ctx, nir_intrinsic_instr *intr)
+    shfl->cat6.shfl_mode = shfl_mode(intr);
+    shfl->cat6.type = is_half(val) ? TYPE_U16 : TYPE_U32;
+ 
++   if (intr->def.bit_size == 1)
++      return renormalize_bool_read(ctx, shfl);
++
+    return shfl;
+ }
+ 
+@@ -3308,6 +3332,8 @@ emit_intrinsic(struct ir3_context *ctx, nir_intrinsic_instr *intr)
+       dst[0]->dsts[0]->flags |= IR3_REG_SHARED;
+       dst[0]->srcs[0]->flags |= IR3_REG_PREDICATE;
+       dst[0] = apply_mov_half_shared_quirk(ctx, src, dst[0]);
++      if (intr->def.bit_size == 1)
++         dst[0] = renormalize_bool_read(ctx, dst[0]);
+       break;
+    }
+ 
+@@ -3324,6 +3350,8 @@ emit_intrinsic(struct ir3_context *ctx, nir_intrinsic_instr *intr)
+          dst[i] = ir3_MOVS(b, srcs[i], invocation,
+                            type_uint_size(intr->def.bit_size));
+          dst[i] = apply_mov_half_shared_quirk(ctx, srcs[i], dst[i]);
++         if (intr->def.bit_size == 1)
++            dst[i] = renormalize_bool_read(ctx, dst[i]);
+       }
+ 
+       create_rpt = true;
+diff --git a/src/freedreno/ir3/ir3_legalize.c b/src/freedreno/ir3/ir3_legalize.c
+index 8efa5d94..f51331f5 100644
+--- a/src/freedreno/ir3/ir3_legalize.c
++++ b/src/freedreno/ir3/ir3_legalize.c
+@@ -232,9 +232,6 @@ sync_update(struct ir3_legalize_state *state, struct ir3_compiler *compiler,
+ 
+    bool n_is_scalar_alu = is_scalar_alu(n, compiler);
+ 
+-   if (is_sfu(n) || n->opc == OPC_SHFL)
+-      regmask_set(&state->needs_ss, n->dsts[0]);
+-
+    foreach_dst (dst, n) {
+       if (dst->flags & IR3_REG_SHARED) {
+          if (n_is_scalar_alu) {
+@@ -252,25 +249,16 @@ sync_update(struct ir3_legalize_state *state, struct ir3_compiler *compiler,
+       }
+    }
+ 
+-   if (is_tex_or_prefetch(n) && !has_dummy_dst(n)) {
+-      regmask_set(&state->needs_sy, n->dsts[0]);
+-   } else if ((n->opc == OPC_RESINFO || n->opc == OPC_RESBASE) && !has_dummy_dst(n)) {
++   /* The scalar ALU case for ss-producers is handled above. */
++   if (!n_is_scalar_alu && is_ss_producer(n)) {
+       regmask_set(&state->needs_ss, n->dsts[0]);
+-   } else if (is_load(n)) {
+-      if (is_local_mem_load(n))
+-         regmask_set(&state->needs_ss, n->dsts[0]);
+-      else
+-         regmask_set(&state->needs_sy, n->dsts[0]);
+-   } else if (is_atomic(n->opc)) {
+-      if (is_bindless_atomic(n->opc)) {
+-         regmask_set(&state->needs_sy, n->srcs[2]);
+-      } else if (is_global_a3xx_atomic(n->opc) ||
+-                 is_global_a6xx_atomic(n->opc)) {
+-         regmask_set(&state->needs_sy, n->dsts[0]);
+-      } else {
+-         regmask_set(&state->needs_ss, n->dsts[0]);
+-      }
+-   } else if (n->opc == OPC_PUSH_CONSTS_LOAD_MACRO) {
++   }
++
++   if (is_sy_producer(n)) {
++      regmask_set(&state->needs_sy, n->dsts[0]);
++   }
++
++   if (n->opc == OPC_PUSH_CONSTS_LOAD_MACRO) {
+       unsigned const_dst = n->push_consts.dst_base;
+       unsigned const_size = n->push_consts.src_size * 2;
+       BITSET_SET_COUNT(state->needs_ss_for_const, const_dst, const_size);
+diff --git a/src/freedreno/ir3/ir3_validate.c b/src/freedreno/ir3/ir3_validate.c
+index 8a29d767..77e54410 100644
+--- a/src/freedreno/ir3/ir3_validate.c
++++ b/src/freedreno/ir3/ir3_validate.c
+@@ -267,6 +267,12 @@ validate_instr(struct ir3_validate_ctx *ctx, struct ir3_instruction *instr)
+ {
+    struct ir3_register *last_reg = NULL;
+ 
++   /* This is a validation of these helpers and not of instructions but we might
++    * as well put it here. No instruction should be both a (ss) and (sy)
++    * producer at the same time.
++    */
++   validate_assert(ctx, !(is_ss_producer(instr) && is_sy_producer(instr)));
++
+    validate_rpt(ctx, instr);
+ 
+    /* Use alias-group-aware iterator to make sure the src number will be the
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index c7551c16..fd0b21f8 100644
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -1005,7 +1005,7 @@ struct tu_autotune::rp_history {
+    uint32_t duplicates; /* The amount of times we've seen this RP, used for identifying repeated RPs. */
+ 
+    std::atomic<uint32_t> refcount = 0; /* Reference count to prevent deletion when active. */
+-   std::atomic<uint64_t> last_use_ts;  /* Last time the reference count was updated, in monotonic nanoseconds. */
++   std::atomic<uint64_t> last_use_ts;  /* Last time a reference was dropped, in monotonic nanoseconds. */
+ 
+    rp_history(uint64_t hash): hash(hash), last_use_ts(os_time_get_nano()), profiled(hash)
+    {
+@@ -1366,14 +1366,15 @@ tu_autotune::rp_history_handle::~rp_history_handle()
+       return;
+ 
+    history->last_use_ts.store(os_time_get_nano(), std::memory_order_relaxed);
+-   ASSERTED uint32_t old_refcount = history->refcount.fetch_sub(1, std::memory_order_relaxed);
++
++   /* Release, so that the reaper can't free the history before the accesses through this handle. */
++   ASSERTED uint32_t old_refcount = history->refcount.fetch_sub(1, std::memory_order_release);
+    assert(old_refcount != 0); /* Underflow check. */
+ }
+ 
+ tu_autotune::rp_history_handle::rp_history_handle(rp_history &history): history(&history)
+ {
+    history.refcount.fetch_add(1, std::memory_order_relaxed);
+-   history.last_use_ts.store(os_time_get_nano(), std::memory_order_relaxed);
+ }
+ 
+ tu_autotune::rp_history_handle
+@@ -1390,9 +1391,9 @@ tu_autotune::find_rp_history(const rp_key &key)
+ tu_autotune::rp_history_handle
+ tu_autotune::find_or_create_rp_history(const rp_key &key)
+ {
+-   rp_history *existing = find_rp_history(key);
++   rp_history_handle existing = find_rp_history(key);
+    if (existing)
+-      return *existing;
++      return existing;
+ 
+    /* If we reach here, we have to create a new history. */
+    std::unique_lock lock(rp_mutex);
+@@ -1450,7 +1451,7 @@ tu_autotune::reap_old_rp_histories()
+ 
+    for (auto it = candidates.begin(); it != partition_end; ++it) {
+       rp_history &history = (*it)->second;
+-      if (history.refcount.load(std::memory_order_relaxed) == 0) {
++      if (history.refcount.load(std::memory_order_acquire) == 0) {
+          at_log_base("reaping RP history %016" PRIx64, history.hash);
+          rp_histories.erase(*it);
+       }
+@@ -1471,6 +1472,17 @@ tu_autotune::supports_preempt_latency_tracking() const
+    return supported_mod_flags & static_cast<uint32_t>(mod_flag::PREEMPT_OPTIMIZE);
+ }
+ 
++void
++tu_autotune::rp_latency_tracker::remove_old_timestamps(uint64_t now)
++{
++   constexpr uint64_t LATENCY_WINDOW_NS = 2'000'000'000; /* 2s */
++
++   recent_latency_timestamps_ns.erase(
++      std::remove_if(recent_latency_timestamps_ns.begin(), recent_latency_timestamps_ns.end(),
++                     [&](uint64_t ts) { return (now - ts) > LATENCY_WINDOW_NS; }),
++      recent_latency_timestamps_ns.end());
++}
++
+ void
+ tu_autotune::cleanup_latency_tracking()
+ {
+@@ -1503,6 +1515,7 @@ tu_autotune::cleanup_latency_tracking()
+       }
+ 
+       /* Remove tracking entry if no recent latency events and flag is cleared. */
++      tracker.remove_old_timestamps(now);
+       if (tracker.recent_latency_timestamps_ns.empty() && !tracker.info.seen_latency_spike) {
+          it = rp_latency_tracking.erase(it);
+       } else {
+@@ -1556,8 +1569,7 @@ tu_autotune::process_entries()
+ void
+ tu_autotune::process_batch_preempt_data(rp_entry_batch &batch)
+ {
+-   constexpr uint64_t LATENCY_THRESHOLD_US = 1500;       /* 1.5ms */
+-   constexpr uint64_t LATENCY_WINDOW_NS = 2'000'000'000; /* 2s */
++   constexpr uint64_t LATENCY_THRESHOLD_US = 1500; /* 1.5ms */
+ 
+    if (!batch.preempt_latency.allocated)
+       return;
+@@ -1595,12 +1607,7 @@ tu_autotune::process_batch_preempt_data(rp_entry_batch &batch)
+ 
+    auto &tracker = rp_latency_tracking[gpu_data.preemption_latency_rp_hash];
+    tracker.recent_latency_timestamps_ns.push_back(now);
+-
+-   /* Remove old timestamps outside the window. */
+-   tracker.recent_latency_timestamps_ns.erase(
+-      std::remove_if(tracker.recent_latency_timestamps_ns.begin(), tracker.recent_latency_timestamps_ns.end(),
+-                     [&](uint64_t ts) { return (now - ts) > LATENCY_WINDOW_NS; }),
+-      tracker.recent_latency_timestamps_ns.end());
++   tracker.remove_old_timestamps(now);
+ 
+    /* Mark as latency-sensitive if 2+ occurrences in window. */
+    if (tracker.recent_latency_timestamps_ns.size() >= 2) {
+@@ -1899,7 +1906,8 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+    else
+       key = cb_ctx.generate_rp_key(pass, framebuffer, cmd_buffer);
+ 
+-   rp_history &history = *find_or_create_rp_history(key);
++   rp_history_handle history_handle = find_or_create_rp_history(key);
++   rp_history &history = *history_handle;
+    if (config.test(mod_flag::PREEMPT_OPTIMIZE)) {
+       if (!latency_info && !key_opt)
+          latency_info = get_rp_latency_info(key.hash, true);
+@@ -1919,7 +1927,7 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+          history.preempt_optimize.mark_as_latency_sensitive();
+       }
+    }
+-   *rp_ctx = cb_ctx.attach_rp_entry(device, history, config, rp_state->drawcall_count);
++   *rp_ctx = cb_ctx.attach_rp_entry(device, std::move(history_handle), config, rp_state->drawcall_count);
+ 
+    if (config.test(mod_flag::PREEMPT_OPTIMIZE) && history.preempt_optimize.is_latency_sensitive()) {
+       /* Try to mitigate the risk of high preemption latency by always using GMEM, which should break up any larger
+diff --git a/src/freedreno/vulkan/tu_autotune.h b/src/freedreno/vulkan/tu_autotune.h
+index a935c505..f2271ea7 100644
+--- a/src/freedreno/vulkan/tu_autotune.h
++++ b/src/freedreno/vulkan/tu_autotune.h
+@@ -235,6 +235,8 @@ struct tu_autotune {
+    struct rp_latency_tracker {
+       std::vector<uint64_t> recent_latency_timestamps_ns; /* Timestamps of recent latency events */
+       rp_latency_info info;
++
++      void remove_old_timestamps(uint64_t now);
+    };
+ 
+    /* Global map tracking RPs that have caused preemption latency */
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+index 23133cd9..8bd3bf96 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -6043,6 +6043,12 @@ store_3d_blit(struct tu_cmd_buffer *cmd,
+    const struct fdl6_view *src_fdl_view = tu_image_view_fdl_view(src_iview, separate_stencil);
+    const struct fdl6_view *dst_fdl_view = tu_image_view_fdl_view(dst_iview, separate_stencil);
+ 
++   /* sync GMEM writes with CACHE. */
++   tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
++
++   /* Wait for CACHE_INVALIDATE to land. Without a WFI, CP_REG_TO_SCRATCH may read stale values. */
++   tu_cs_emit_wfi(cs);
++
+    /* RB_CNTL/GRAS_SC_BIN_CNTL are normally only set once and they
+     * aren't set until we know whether we're HW binning or not, and we want to
+     * avoid a dependence on that here to be able to store attachments before
+@@ -6064,12 +6070,6 @@ store_3d_blit(struct tu_cmd_buffer *cmd,
+ 
+    r3d_src_gmem<CHIP>(cmd, cs, src_fdl_view, src_format, dst_format, gmem_offset, cpp);
+ 
+-   /* sync GMEM writes with CACHE. */
+-   tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
+-
+-   /* Wait for CACHE_INVALIDATE to land */
+-   tu_cs_emit_wfi(cs);
+-
+    r3d_run(cmd, cs);
+ 
+    r3d_teardown<CHIP>(cmd, cs);
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 9a69c3f7..e2d9a6c2 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -5379,6 +5379,9 @@ tu_CmdBeginTransformFeedbackEXT(VkCommandBuffer commandBuffer,
+                      { .cnt = 1, .wait_cache_flush = true });
+ 
+       if (offset) {
++         /* Without a WFI, CP_REG_RMW may read a stale value. */
++         tu_cs_emit_wfi(cs);
++
+          cs->rmw(VPC_SO_BUFFER_OFFSET(CHIP, idx), {
+             .src1_add = true,
+             .src0 = 0xffffffff,
+@@ -5488,7 +5491,12 @@ tu_EndCommandBuffer(VkCommandBuffer commandBuffer)
+    if (cmd_buffer->state.pass) {
+       tu_clean_all_pending(&cmd_buffer->state.renderpass_cache);
+       tu_emit_cache_flush_renderpass<CHIP>(cmd_buffer);
+-   } else {
++   }
++
++   /* A suspended chain is rendered after cs, so in order to not lose the flushes - do them here. */
++   if (!cmd_buffer->state.pass ||
++       cmd_buffer->state.suspend_resume == SR_IN_CHAIN ||
++       cmd_buffer->state.suspend_resume == SR_IN_CHAIN_AFTER_PRE_CHAIN) {
+       tu_clean_all_pending(&cmd_buffer->state.cache);
+       cmd_buffer->state.cache.flush_bits |=
+          TU_CMD_FLAG_CCU_CLEAN_COLOR |
+@@ -9903,11 +9911,15 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+ 
+          cs->scratch_write(tu_scratch(tu_dispatch.scratch0), ~0);
+ 
+-         /* CP_REG_RMW and CP_REG_TO_SCRATCH implicitly do a CP_WAIT_FOR_IDLE
+-          * *and* CP_WAIT_FOR_ME, which is a full pipeline stall that we don't
+-          * want, so manually wait for the CP_MEM_TO_REG write to land and
+-          * then skip waiting below with SKIP_WAIT_FOR_ME.
++         /* CP_REG_RMW and CP_REG_TO_SCRATCH implicitly do a CP_WAIT_FOR_ME
++          * and on A750 CP_WAIT_FOR_IDLE (which is a full pipeline stall) that
++          * we don't want, so manually wait for the CP_MEM_TO_REG write to land
++          * and then skip waiting below with SKIP_WAIT_FOR_ME.
++          *
++          * On A8XX, the RMWs may still read a stale SP_CS_NDRANGE_1 without a WFI.
+           */
++         if (CHIP >= A8XX)
++            tu_cs_emit_wfi(cs);
+          tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+ 
+          /* scratch0 = ((scratch0 & CS_NDRANGE_1) + -1
+diff --git a/src/freedreno/vulkan/tu_query_pool.cc b/src/freedreno/vulkan/tu_query_pool.cc
+index 1133b826..c389b67c 100644
+--- a/src/freedreno/vulkan/tu_query_pool.cc
++++ b/src/freedreno/vulkan/tu_query_pool.cc
+@@ -1598,9 +1598,23 @@ emit_end_occlusion_query(struct tu_cmd_buffer *cmdbuf,
+        */
+       cs = &cmdbuf->draw_epilogue_cs;
+ 
+-   tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
+-   tu_cs_emit_qw(cs, available_iova);
+-   tu_cs_emit_qw(cs, 0x1);
++   if (cmdbuf->device->physical_device->info->props.has_event_write_sample_count) {
++      /* ZPASS_DONE with write_accum_sample_count_diff accumulates the result asynchronously,
++       * and WFI/WFM/WAIT_FOR_MEM_WRITES don't waits for that write to land.
++       * Thus write availability through RB_DONE_TS which is guaranteed to be correctly ordered.
++       */
++      tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 4);
++      tu_cs_emit(cs, CP_EVENT_WRITE7_0(.event = RB_DONE_TS,
++                                       .write_src = EV_WRITE_USER_32B,
++                                       .write_dst = EV_DST_RAM,
++                                       .write_enabled = true).value);
++      tu_cs_emit_qw(cs, available_iova);
++      tu_cs_emit(cs, 0x1);
++   } else {
++      tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
++      tu_cs_emit_qw(cs, available_iova);
++      tu_cs_emit_qw(cs, 0x1);
++   }
+ 
+    cmdbuf->state.occlusion_query_may_be_running = false;
+    cmdbuf->state.dirty |= TU_CMD_DIRTY_DISABLE_FS | TU_CMD_DIRTY_LRZ;
