@@ -1,6 +1,6 @@
 Backport of upstream Mesa fixes onto 74920caaa0be for the Retroid Pocket Duo (A722, a7xx gen1).
 
-Cherry-picks of these upstream commits, oldest first:
+Cherry-picks of these upstream commits, in order:
 
   a1e9f888 tu/kgsl: Fix BDA capture/replay failures due to deferred VA frees
   2fae1d0d tu: Add QCTDD08049535_numnonposvar_alignment for a7xx gen1/gen2
@@ -19,10 +19,15 @@ Cherry-picks of these upstream commits, oldest first:
   df84ca3e ir3/array_to_ssa: don't resolve readers to deleted phis
   175382d0 ir3/cf: check each use against the original opcode
   497c9e9e tu: Use the empty FS when linking without a fragment shader library
+  af60682c tu: modify hull shader programming
+  d520ae90 freedreno/ir3: Lower FP32 to FP16 for subnormals
+  78fd465c tu: Clear unused SP_xS_BASEs
 
 The A722 CCU fix (8c589b89) is applied by 56-fd722-blob.py / 57-fd722-duo.py instead,
 because 56 rewrites the whole A722 device entry. 5a9db0be (ir3 sat folding) is left out:
 it needs a later instr-a3xx.h reorder and does not compile on this commit.
+The draw_id_offset series (38a88591..69f1f21f) is left out: it only matters when
+indirect draws are split, which upstream does on A8xx only.
 
 diff --git a/src/freedreno/common/freedreno_dev_info.h b/src/freedreno/common/freedreno_dev_info.h
 index b881e4f8..b5bce444 100644
@@ -167,6 +172,18 @@ index c32f7d84..1874701c 100644
        if (!is_safe_conv(use, src_type, &new_opc, conv_src))
           return false;
        /* Check if multiple uses have conflicting requirements on the opcode.
+diff --git a/src/freedreno/ir3/ir3_compiler.c b/src/freedreno/ir3/ir3_compiler.c
+index 86cdc92c..05e10a19 100644
+--- a/src/freedreno/ir3/ir3_compiler.c
++++ b/src/freedreno/ir3/ir3_compiler.c
+@@ -380,6 +380,7 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
+ 
+    /* Set up nir shader compiler options, using device-specific overrides of our base settings. */
+    compiler->nir_options = ir3_base_options;
++   compiler->nir_options.lower_fquantize2f16 = compiler->gen >= 8;
+    compiler->nir_options.has_iadd3 = dev_info->props.has_sad;
+    /* MGEN.B doesn't seem to produce useful results on FD307 */
+    compiler->nir_options.has_bfm = compiler->gen >= 4;
 diff --git a/src/freedreno/ir3/ir3_context.c b/src/freedreno/ir3/ir3_context.c
 index 1d6acf25..d83da8fd 100644
 --- a/src/freedreno/ir3/ir3_context.c
@@ -187,6 +204,25 @@ index 1d6acf25..d83da8fd 100644
 +         NIR_PASS(late_progress, ctx->s, nir_opt_algebraic_late);
 +      } while (late_progress);
        NIR_PASS(progress, ctx->s, nir_opt_dce);
+    }
+ 
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+index 714b103b..23133cd9 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -1211,10 +1211,13 @@ r3d_common(struct tu_cmd_buffer *cmd, struct tu_cs *cs, enum r3d_type type,
+          .cs_bindless = CHIP == A6XX ? 0x1f : 0xff,
+          .gfx_bindless = CHIP == A6XX ? 0x1f : 0xff,));
+ 
+-   with_crb (cs, 2 * 5 + 2 * 12) {
++   with_crb (cs, 2 * 5 + 2 * 12 + 2 * 3) {
+       tu6_emit_xs_config<CHIP>(crb, { .vs = vs, .fs = fs });
+       struct tu_pvtmem_config pvtmem = {};
+       tu6_emit_xs<CHIP>(crb, cs->device, MESA_SHADER_VERTEX, vs, &pvtmem, vs_iova);
++      tu6_emit_xs<CHIP>(crb, cs->device, MESA_SHADER_TESS_CTRL, NULL, &pvtmem, 0);
++      tu6_emit_xs<CHIP>(crb, cs->device, MESA_SHADER_TESS_EVAL, NULL, &pvtmem, 0);
++      tu6_emit_xs<CHIP>(crb, cs->device, MESA_SHADER_GEOMETRY, NULL, &pvtmem, 0);
+       tu6_emit_xs<CHIP>(crb, cs->device, MESA_SHADER_FRAGMENT, fs, &pvtmem, fs_iova);
     }
  
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
@@ -534,10 +570,34 @@ index 318b171c..8076bf4c 100644
                    (info->pDepthAttachment &&
                     info->pDepthAttachment->imageView &&
 diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
-index b9a1ec9c..6d926c91 100644
+index b9a1ec9c..a22e5fe5 100644
 --- a/src/freedreno/vulkan/tu_pipeline.cc
 +++ b/src/freedreno/vulkan/tu_pipeline.cc
-@@ -2121,6 +2121,15 @@ done:
+@@ -1207,12 +1207,12 @@ tu6_patch_control_points_size(struct tu_device *dev,
+    if (dev->physical_device->info->props.load_shader_consts_via_preamble) {
+ #define EMIT_CONST_DWORDS(const_dwords) (6 + const_dwords + 4)
+       return EMIT_CONST_DWORDS(4) +
+-         EMIT_CONST_DWORDS(HS_PARAMS_SIZE) + 2 + 2;
++         EMIT_CONST_DWORDS(HS_PARAMS_SIZE) + 2 + 2 + 2;
+ #undef EMIT_CONST_DWORDS
+    } else {
+ #define EMIT_CONST_DWORDS(const_dwords) (4 + const_dwords)
+       return EMIT_CONST_DWORDS(4) +
+-         EMIT_CONST_DWORDS(HS_PARAMS_SIZE) + 2 + 2;
++         EMIT_CONST_DWORDS(HS_PARAMS_SIZE) + 2 + 2 + 2;
+ #undef EMIT_CONST_DWORDS
+    }
+ }
+@@ -1267,6 +1267,8 @@ tu6_emit_patch_control_points(struct tu_cs *cs,
+    const uint32_t wavesize = 64;
+    const uint32_t vs_hs_local_mem_size = 16384;
+ 
++   tu_cs_emit_regs(cs, PC_HS_PARAM_0(CHIP, MAX2(tcs->variant->tess.tcs_vertices_out, patch_control_points)));
++
+    uint32_t max_patches_per_wave;
+    if (dev->physical_device->info->props.tess_use_shared) {
+       /* HS invocations for a patch are always within the same wave,
+@@ -2121,6 +2123,15 @@ done:
        }
     }
  
@@ -597,10 +657,39 @@ index 6c82826e..1927e66e 100644
        tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
        tu_cs_emit_qw(cs, result_iova);
 diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
-index 0c79d5db..73337420 100644
+index 0c79d5db..63795b08 100644
 --- a/src/freedreno/vulkan/tu_shader.cc
 +++ b/src/freedreno/vulkan/tu_shader.cc
-@@ -2784,9 +2784,14 @@ tu6_emit_fs_inputs(struct tu_cs *cs, const struct ir3_shader_variant *fs)
+@@ -2159,6 +2159,28 @@ tu6_emit_xs(struct tu_crb &crb,
+ {
+    if (!xs) {
+       /* shader stage disabled */
++      if (CHIP >= A8XX) {
++         switch (stage) {
++         case MESA_SHADER_VERTEX:
++            crb.add(A6XX_SP_VS_BASE());
++            break;
++         case MESA_SHADER_TESS_CTRL:
++            crb.add(A6XX_SP_HS_BASE());
++            break;
++         case MESA_SHADER_TESS_EVAL:
++            crb.add(A6XX_SP_DS_BASE());
++            break;
++         case MESA_SHADER_GEOMETRY:
++            crb.add(A6XX_SP_GS_BASE());
++            break;
++         case MESA_SHADER_FRAGMENT:
++            crb.add(A6XX_SP_PS_BASE());
++            break;
++         case MESA_SHADER_COMPUTE:
++            crb.add(A6XX_SP_CS_BASE());
++            break;
++         }
++      }
+       return;
+    }
+ 
+@@ -2784,9 +2806,14 @@ tu6_emit_fs_inputs(struct tu_cs *cs, const struct ir3_shader_variant *fs)
     unsigned primid_loc = ir3_find_input_loc(fs, VARYING_SLOT_PRIMITIVE_ID);
     unsigned viewid_loc = ir3_find_input_loc(fs, VARYING_SLOT_VIEW_INDEX);
  
@@ -616,7 +705,18 @@ index 0c79d5db..73337420 100644
                    .varying = fs && fs->total_in, .viewidloc = viewid_loc));
  }
  
-@@ -3638,10 +3643,13 @@ tu_lower_nir(struct tu_device *dev,
+@@ -2964,10 +2991,6 @@ tu6_emit_hs(struct tu_cs *cs,
+    tu_cs_emit_pkt4(cs, REG_A6XX_VFD_CNTL_2, 1);
+    tu_cs_emit(cs, A6XX_VFD_CNTL_2_REGID_HSRELPATCHID(hs_rel_patch_regid) |
+                   A6XX_VFD_CNTL_2_REGID_INVOCATIONID(hs_invocation_regid));
+-
+-   if (hs) {
+-      tu_cs_emit_regs(cs, PC_HS_PARAM_0(CHIP, hs->tess.tcs_vertices_out));
+-   }
+ }
+ TU_GENX(tu6_emit_hs);
+ 
+@@ -3638,10 +3661,13 @@ tu_lower_nir(struct tu_device *dev,
        nir_shader_gather_xfb_info(nir);
  
     {

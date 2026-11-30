@@ -54,7 +54,7 @@ Parameters extracted and verified from physical Retroid Pocket Duo hardware via 
 Built on upstream Mesa 27.0.0-devel pinned to commit 74920caaa0be, using Android NDK r29 targeting Platform SDK 36. Active patches (`patches/`, applied in name order; `*.off` files are disabled):
 
 * 01: u_gralloc UBWC detection for newer Qualcomm gralloc handles.
-* 03: Upstream Mesa fixes from after the pinned commit, backported (a7xx gen1 varying alignment, KGSL waits and VA frees, LRZ on imported depth, occlusion queries, descriptor sets, ir3 compiler fixes). The commit list is at the top of the patch.
+* 03: Upstream Mesa fixes from after the pinned commit, backported (a7xx gen1 varying alignment, KGSL waits and VA frees, LRZ on imported depth, occlusion queries, descriptor sets, ir3 compiler fixes, unused shader-stage base registers, tessellation HS setup, FP16 subnormals). The commit list is at the top of the patch.
 * 15: Android 16 IMapper5 stable-C SP-HAL gralloc backend.
 * 16: Requests UBWC-compressed swapchain buffers from gralloc.
 * 17: GPU clock boost. Standard build: KGSL governor off (KGSL_PROP_PWRCTRL) while a queue is open. `-p1` build: per-context KGSL PWR_MAX constraint instead.
