@@ -1,28 +1,28 @@
 Backport of upstream Mesa fixes onto 74920caaa0be for the Retroid Pocket Duo (A722, a7xx gen1).
 
-Clean cherry-picks (git cherry-pick -x) of these upstream commits, oldest first:
+Cherry-picks of these upstream commits, oldest first:
 
-  2c72d60c tu/kgsl: Fix BDA capture/replay failures due to deferred VA frees
-  d6d373ba tu: Add QCTDD08049535_numnonposvar_alignment for a7xx gen1/gen2
-  e3b85757 ir3: only fold fsat to (sat) on cat2/3 float instructions
-  972f36b6 ir3: don't emit alias.rt for relative const movs
-  87620be1 ir3: count half registers when deciding to double the thread size
-  aac935f5 tu: Disable LRZ for imported depth images
-  ac35af1a tu: Lower UBO access sizes before lowering inline uniform blocks
-  ea34691d tu: Fix tu_descriptor_set UAF in tu_descriptor_set_create
-  3060ace4 tu: Fix descriptor set alignment after descriptor pool reset
-  55760048 tu/kgsl: Fix single-queue timestamp waits in wait_any
-  522b317c tu: Update input attachment idx when MSRTSS internal is used
-  4ecd64bb tu: Properly wait for mem writes to finish in emit_copy_query_pool_results
-  27fc31d5 ir3: run late algebraic to a fixed point in ir3_context_init
-  75d5973f ir3: fix is_{ss,sy}_producer for local atomics
-  d2015ab6 tu: Wait for pending occlusion query writes before resetting the query
-  8b8229f8 ir3/array_to_ssa: don't resolve readers to deleted phis
-  127d192b ir3/cf: check each use against the original opcode
-  1da16a34 tu: Use the empty FS when linking without a fragment shader library
+  a1e9f888 tu/kgsl: Fix BDA capture/replay failures due to deferred VA frees
+  2fae1d0d tu: Add QCTDD08049535_numnonposvar_alignment for a7xx gen1/gen2
+  8511f446 ir3: don't emit alias.rt for relative const movs
+  008ca930 ir3: count half registers when deciding to double the thread size
+  50623f71 tu: Disable LRZ for imported depth images
+  6f26f219 tu: Lower UBO access sizes before lowering inline uniform blocks
+  09a0d205 tu: Fix tu_descriptor_set UAF in tu_descriptor_set_create
+  cd38201d tu: Fix descriptor set alignment after descriptor pool reset
+  baa85bd0 tu/kgsl: Fix single-queue timestamp waits in wait_any
+  793bc53b tu: Update input attachment idx when MSRTSS internal is used
+  a21787b3 tu: Properly wait for mem writes to finish in emit_copy_query_pool_results
+  3fb7bed4 ir3: run late algebraic to a fixed point in ir3_context_init
+  046f0aea ir3: fix is_{ss,sy}_producer for local atomics
+  98d11362 tu: Wait for pending occlusion query writes before resetting the query
+  df84ca3e ir3/array_to_ssa: don't resolve readers to deleted phis
+  175382d0 ir3/cf: check each use against the original opcode
+  497c9e9e tu: Use the empty FS when linking without a fragment shader library
 
 The A722 CCU fix (8c589b89) is applied by 56-fd722-blob.py / 57-fd722-duo.py instead,
-because 56 rewrites the whole A722 device entry.
+because 56 rewrites the whole A722 device entry. 5a9db0be (ir3 sat folding) is left out:
+it needs a later instr-a3xx.h reorder and does not compile on this commit.
 
 diff --git a/src/freedreno/common/freedreno_dev_info.h b/src/freedreno/common/freedreno_dev_info.h
 index b881e4f8..b5bce444 100644
@@ -77,36 +77,6 @@ index 7ab1706f..dfef2647 100644
          QCTDD08901551 = True,
          QCTDD08517960 = True,
      )
-diff --git a/src/freedreno/ir3/instr-a3xx.h b/src/freedreno/ir3/instr-a3xx.h
-index 6f6e6a41..9ffbe56a 100644
---- a/src/freedreno/ir3/instr-a3xx.h
-+++ b/src/freedreno/ir3/instr-a3xx.h
-@@ -613,24 +613,7 @@ static inline bool
- is_sat_compatible(opc_t opc)
- {
-    /* On a6xx saturation doesn't work on cat4 */
--   if (opc_cat(opc) != 2 && opc_cat(opc) != 3)
--      return false;
--
--   switch (opc) {
--   /* On a3xx and a6xx saturation doesn't work on bary.f/flat.b */
--   case OPC_BARY_F:
--   case OPC_FLAT_B:
--   /* On a6xx saturation doesn't work on sel.* */
--   case OPC_SEL_B16:
--   case OPC_SEL_B32:
--   case OPC_SEL_S16:
--   case OPC_SEL_S32:
--   case OPC_SEL_F16:
--   case OPC_SEL_F32:
--      return false;
--   default:
--      return true;
--   }
-+   return is_cat2_float(opc) || is_cat3_float(opc);
- }
- 
- static inline bool
 diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
 index d43583d5..3c7c5f5b 100644
 --- a/src/freedreno/ir3/ir3.c
