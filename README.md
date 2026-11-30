@@ -73,7 +73,7 @@ Built on upstream Mesa 27.0.0-devel pinned to commit 74920caaa0be, using Android
 ## Installation
 
 1. Open the Releases section of this repository.
-2. Download `Turnip-Duo-v<version>.zip` (standard build). `-p1.zip` is the alternative clock-boost build and `-lrz.zip` the experimental LRZ build, both for comparison.
+2. Download `Turnip-Duo-v<version>.zip` (standard build). `-mixed.zip` picks GMEM or direct-to-memory rendering pass by pass, for comparison. The p1 and lrz variants are still in `patches/variants/` but are no longer built by default.
 3. Open your emulator of choice (Eden, Cemu, Azahar).
 4. In its GPU driver manager, install the .zip package.
 
