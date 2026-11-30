@@ -1,0 +1,7 @@
+# Patches must stay LF: git apply rejects CRLF hunks, and the builder then
+# silently falls back to patch(1) with fuzz.
+*.patch text eol=lf
+*.diff  text eol=lf
+*.py    text eol=lf
+*.sh    text eol=lf
+*.c     text eol=lf

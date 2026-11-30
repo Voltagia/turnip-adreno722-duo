@@ -46,17 +46,14 @@ import sys
 NAME = "57-fd722-duo.py"
 
 DEVICES_PY = "src/freedreno/common/freedreno_devices.py"
-# v5.4: MrPurple T30's GMEM configuration, which renders the Mario Kart 8 HUD
-# icons correctly with autotune enabled (its own meta.json: "num_ccu=2,
-# tile_align_h=32, highest_bank_bit=16 ... uses tu_autotune GMEM/sysmem
-# selection"). num_ccu and tile_align_h only really matter once passes render
-# in GMEM; our 1/16/15 set was only ever validated in a forced-sysmem build,
-# where they are close to inert. With Turnip-Z off, autotune turns GMEM on and
-# 1/16/15 produced UBWC corruption (purple/black lines) and a GPU hang.
+# v7.x: upstream FD722 geometry (1 CCU / tile_align_h 16), which 56 also writes.
+# History: v5.4 tried MrPurple T30's 2 CCU / 32 under autotune; v7 went back to
+# 1/16 with PREFER_SYSMEM (36), where these values only matter for the passes
+# that still have to render in GMEM.
 EXPECT = (1, 16)        # (num_ccu, tile_align_h)
 HBB = 15
 CS_SHARED_MEM_KIB = 32   # OEM blob limit; matches plain Mesa, which T30 is
-ENFORCE = False         # 56 writes the block first, so rewrite rather than assert
+ENFORCE = True          # 56 writes 1/16 first; fail the build if anything moves it
 
 SUMMARY = (f"FD722 num_ccu={EXPECT[0]}, tile_align_h={EXPECT[1]}, "
            f"highest_bank_bit={HBB}, cs_shared_mem_size={CS_SHARED_MEM_KIB} KiB")

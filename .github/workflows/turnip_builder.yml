@@ -1,4 +1,4 @@
-name: Turnip Duo v7.0 (Clean Upstream From-Scratch Build)
+name: Turnip Duo release build
 
 on:
   # Manual only. This fork is pinned to one Mesa commit, so there is
@@ -9,7 +9,7 @@ on:
         description: 'Release version. This fork has no N.N tags to count from, so keep it set.'
         required: false
         type: string
-        default: '7.0'
+        default: '7.2'
       changes:
         description: 'Changes for the release notes, separated by ";" (optional)'
         required: false
@@ -403,7 +403,7 @@ jobs:
       uses: softprops/action-gh-release@v2
       with:
         tag_name: ${{ env.BUILD_VERSION }}
-        name: Turnip Adreno 710,720,722 v${{ env.BUILD_VERSION }}
+        name: Turnip Duo v${{ env.BUILD_VERSION }} (Adreno 722)
         body_path: RELEASE_NOTES.md
         draft: ${{ inputs.draft || false }}
         files: release/*

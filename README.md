@@ -51,23 +51,27 @@ Parameters extracted and verified from physical Retroid Pocket Duo hardware via 
 
 ## Architecture and Patch Stack
 
-Built on upstream Mesa 27.0.0-devel pinned to commit 74920caaa0be, using Android NDK r29 targeting Platform SDK 36.
+Built on upstream Mesa 27.0.0-devel pinned to commit 74920caaa0be, using Android NDK r29 targeting Platform SDK 36. Active patches (`patches/`, applied in name order; `*.off` files are disabled):
 
-* Patches 01 & 15: u_gralloc UBWC detection and Android 16 IMapper5 SP-HAL loader.
-* Patch 16: UBWC-compressed swapchain framebuffers.
-* Patch 17: KGSL governor lock (KGSL_PROP_PWRCTRL) and autotune bandwidth tuning.
-* Patches 30-37: Turnip-Z engine (mutable-format UBWC, optimized texture sampling, sysmem rendering).
-* Patch 56 (56-fd722-blob.py): Dedicated Adreno 722 magic register table and has_lpac = False from vendor blob analysis.
-* Patch 57 (57-fd722-duo.py): Duo hardware profile enforcement (highest_bank_bit = 15, cs_shared_mem_size = 32 KiB, num_ccu = 1, tile_align_h = 16). Builds fail automatically if drifted values are detected.
+* 01: u_gralloc UBWC detection for newer Qualcomm gralloc handles.
+* 15: Android 16 IMapper5 stable-C SP-HAL gralloc backend.
+* 16: Requests UBWC-compressed swapchain buffers from gralloc.
+* 17: GPU clock boost. Standard build: KGSL governor off (KGSL_PROP_PWRCTRL) while a queue is open. `-p1` build: per-context KGSL PWR_MAX constraint instead.
+* 25: Unconditional UCHE invalidate + WFI on subpass fences (MK8 item roulette fix).
+* 30: Keeps DRM_FORMAT_MOD_QCOM_COMPRESSED images tiled (TILE6_3) so UBWC swapchains are not corrupted.
+* 36: tu_autotune defaults to PREFER_SYSMEM. Override for testing with `adb shell setprop debug.mesa.tu_autotune_algo bandwidth`.
+* 56: Dedicated Adreno 722 magic register table, highest_bank_bit = 15, has_lpac = False, TP UBWC flag hint off.
+* 57: Duo profile check (num_ccu = 1, tile_align_h = 16, highest_bank_bit = 15, cs_shared_mem_size = 32 KiB). The build fails if num_ccu or tile_align_h drift.
+* 58: No forced per-sample FS interpolation under sample shading (Eden MSAA blits).
 
 ---
 
 ## Installation
 
-1. Navigate to the Releases section of this repository.
-2. Download Turnip-Duo-v5.1.zip (or latest recommended release).
+1. Open the Releases section of this repository.
+2. Download `Turnip-Duo-v<version>.zip` (standard build). `Turnip-Duo-v<version>-p1.zip` is the alternative clock-boost build for comparison.
 3. Open your emulator of choice (Eden, Cemu, Azahar).
-4. Navigate to GPU Driver Manager and install the .adpkg.zip package.
+4. In its GPU driver manager, install the .zip package.
 
 ---
 

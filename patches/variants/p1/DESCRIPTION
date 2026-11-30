@@ -1,0 +1,1 @@
+Clock boost via KGSL PWR_MAX constraint (per context, re-asserted every 40 ms) instead of turning the KGSL governor off. Released by the kernel when the emulator exits, even on a crash. For A/B comparison with the standard build.

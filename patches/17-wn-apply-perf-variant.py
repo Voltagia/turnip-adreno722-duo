@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """
-Apply aggressive autotune and variant-specific GPU clock forcing for performance
-builds.
+Apply variant-specific GPU clock forcing for performance builds.
 
 Supported BUILD_VARIANT modes:
 - p:  Baseline PWR_MAX constraint with refresh every 1000 submissions
 - p1: PWR_MAX constraint with 40 ms time-based refresh, piggybacked on submit
 - p2: Experimental KGSL_PROP_PWRCTRL governor disable / turbo forcing
+      (default; used by the base build)
+
+Any other BUILD_VARIANT, including "base", falls back to p2. The p1 zip is
+built from patches/variants/p1/.
 """
 
 import os
@@ -14,7 +17,6 @@ import re
 import sys
 
 KGSL_FILE = "src/freedreno/vulkan/tu_knl_kgsl.cc"
-AUTOTUNE_FILE = "src/freedreno/vulkan/tu_autotune.cc"
 
 BUILD_VARIANT = os.environ.get("BUILD_VARIANT", "p2")
 if BUILD_VARIANT not in {"p", "p1", "p2"}:
@@ -248,36 +250,9 @@ if kgsl_changed:
     with open(KGSL_FILE, "w") as f:
         f.write(kgsl)
 
-with open(AUTOTUNE_FILE, "r") as f:
-    autotune = f.read()
-
-at_changed = False
-
-old_dc = "if (cmd_buffer->state.rp.drawcall_count > 5)"
-new_dc = "if (cmd_buffer->state.rp.drawcall_count > 10)"
-if new_dc in autotune:
-    print(f"  {AUTOTUNE_FILE}: drawcall threshold already at 10")
-elif old_dc in autotune:
-    autotune = autotune.replace(old_dc, new_dc)
-    at_changed = True
-    print(f"  {AUTOTUNE_FILE}: raised drawcall threshold 5 -> 10")
-else:
-    print(f"  {AUTOTUNE_FILE}: '> 5' drawcall anchor absent (upstream restructured) — skipping threshold tweak")
-
-old_bw = "gmem_bandwidth = (gmem_bandwidth * 11 + total_draw_call_bandwidth) / 10;"
-new_bw = "gmem_bandwidth = (gmem_bandwidth * 10 + total_draw_call_bandwidth) / 10;"
-if old_bw in autotune:
-    autotune = autotune.replace(old_bw, new_bw)
-    at_changed = True
-    print(f"  {AUTOTUNE_FILE}: reduced bandwidth multiplier 11 -> 10")
-elif "* 10 + total" in autotune:
-    print(f"  {AUTOTUNE_FILE}: bandwidth multiplier already reduced")
-else:
-    print(f"  WARNING: {AUTOTUNE_FILE}: anchor absent for the bandwidth multiplier "
-          f"- upstream refactored? skipping", file=sys.stderr)
-
-if at_changed:
-    with open(AUTOTUNE_FILE, "w") as f:
-        f.write(autotune)
+# The upstream script also nudged tu_autotune's BANDWIDTH heuristics (drawcall
+# threshold 5 -> 10, GMEM bandwidth weight 11 -> 10). Removed in v7.2: this fork
+# defaults to PREFER_SYSMEM (36-tu-z-sysmem-only.py), which returns before that
+# code runs, and the drawcall anchor no longer exists upstream.
 
 print(f"apply_perf_variant.py: done for BUILD_VARIANT={BUILD_VARIANT}")
