@@ -60,6 +60,7 @@ Built on upstream Mesa 27.0.0-devel pinned to commit 74920caaa0be, using Android
 * 17: GPU clock boost. Standard build: KGSL governor off (KGSL_PROP_PWRCTRL) while a queue is open. `-p1` build: per-context KGSL PWR_MAX constraint instead.
 * 25: Unconditional UCHE invalidate + WFI on subpass fences (MK8 item roulette fix).
 * 30: Keeps DRM_FORMAT_MOD_QCOM_COMPRESSED images tiled (TILE6_3) so UBWC swapchains are not corrupted.
+* 32: texfast, on by default (as in v5.1): anisotropic filtering off, nearest mip filter and +0.45 LOD bias on ordinary samplers, for less texture bandwidth. `TU_Z_TEXFAST=0` turns it off; `TU_Z_LODBIAS` sets the bias in 1/100 steps.
 * 36: tu_autotune defaults to PREFER_SYSMEM. Override for testing with `adb shell setprop debug.mesa.tu_autotune_algo bandwidth`.
 * 56: Dedicated Adreno 722 magic register table, num_ccu = 2, highest_bank_bit = 15, has_lpac = False, TP UBWC flag hint off.
 * 57: Duo profile check (num_ccu = 2, tile_align_h = 16, highest_bank_bit = 15, cs_shared_mem_size = 32 KiB). The build fails if num_ccu or tile_align_h drift.
