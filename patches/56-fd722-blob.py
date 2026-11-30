@@ -17,7 +17,13 @@ Corrections based on analysis of 116 .rd cmdstream traces and KGSL kernel IOCTLs
    - REG_A6XX_UCHE_CACHE_WAYS = 0x00040004 (previously 0x00840004 from A730)
    - REG_A7XX_UCHE_UNKNOWN_0E11 = 0x00000000 (previously 0x00000040 from A730)
 2. Set highest_bank_bit = 15 per KGSL properties (previously unset / None).
-3. Set has_lpac = False and enable_tp_ubwc_flag_hint = False via GPUProps (so
+3. num_ccu = 2, from upstream 8c589b89 ("freedreno: Fix the A722 CCU count",
+   Qualcomm): the A722 has 2 CCUs and 2 SPs, and Turnip sizes per-SP private
+   memory from num_ccu, so with 1 any shader that spills overruns the pvtmem
+   buffer on the second SP (UCHE faults / GPU hangs).
+4. Keep REG_A6XX_RB_RBP_CNTL = 0 as in the upstream A730 table, so the
+   register is still initialised now that A722 has its own table.
+5. Set has_lpac = False and enable_tp_ubwc_flag_hint = False via GPUProps (so
    tu_cmd_buffer.cc does not OR 0x40000 back into REG_A6XX_TPL1_DBG_ECO_CNTL1).
 
 Run from the Mesa source root. Idempotent and safe to rerun.
@@ -75,6 +81,7 @@ MAGIC_BLOCK_OCT = """a722_raw_magic_regs = [
         [A6XXRegs.REG_A6XX_VPC_DBG_ECO_CNTL, 0x02000000],
         [A6XXRegs.REG_A6XX_UCHE_UNKNOWN_0E12, 0x03200000],
         [A6XXRegs.REG_A6XX_RB_DBG_ECO_CNTL,   0x00000000],
+        [A6XXRegs.REG_A6XX_RB_RBP_CNTL,       0x00000000],
 ]
 
 """
@@ -89,7 +96,7 @@ NEW_A722_BLOCK_OCT = """add_gpus([
     ], A6xxGPUInfo(
         CHIP.A7XX,
         [a7xx_base, a7xx_gen1, GPUProps(has_lpac = False, enable_tp_ubwc_flag_hint = False)],
-        num_ccu = 1,
+        num_ccu = 2,
         tile_align_w = 64,
         tile_align_h = 16,
         tile_max_w = 1024,

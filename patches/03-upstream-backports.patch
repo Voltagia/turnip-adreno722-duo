@@ -1,0 +1,664 @@
+Backport of upstream Mesa fixes onto 74920caaa0be for the Retroid Pocket Duo (A722, a7xx gen1).
+
+Clean cherry-picks (git cherry-pick -x) of these upstream commits, oldest first:
+
+  2c72d60c tu/kgsl: Fix BDA capture/replay failures due to deferred VA frees
+  d6d373ba tu: Add QCTDD08049535_numnonposvar_alignment for a7xx gen1/gen2
+  e3b85757 ir3: only fold fsat to (sat) on cat2/3 float instructions
+  972f36b6 ir3: don't emit alias.rt for relative const movs
+  87620be1 ir3: count half registers when deciding to double the thread size
+  aac935f5 tu: Disable LRZ for imported depth images
+  ac35af1a tu: Lower UBO access sizes before lowering inline uniform blocks
+  ea34691d tu: Fix tu_descriptor_set UAF in tu_descriptor_set_create
+  3060ace4 tu: Fix descriptor set alignment after descriptor pool reset
+  55760048 tu/kgsl: Fix single-queue timestamp waits in wait_any
+  522b317c tu: Update input attachment idx when MSRTSS internal is used
+  4ecd64bb tu: Properly wait for mem writes to finish in emit_copy_query_pool_results
+  27fc31d5 ir3: run late algebraic to a fixed point in ir3_context_init
+  75d5973f ir3: fix is_{ss,sy}_producer for local atomics
+  d2015ab6 tu: Wait for pending occlusion query writes before resetting the query
+  8b8229f8 ir3/array_to_ssa: don't resolve readers to deleted phis
+  127d192b ir3/cf: check each use against the original opcode
+  1da16a34 tu: Use the empty FS when linking without a fragment shader library
+
+The A722 CCU fix (8c589b89) is applied by 56-fd722-blob.py / 57-fd722-duo.py instead,
+because 56 rewrites the whole A722 device entry.
+
+diff --git a/src/freedreno/common/freedreno_dev_info.h b/src/freedreno/common/freedreno_dev_info.h
+index b881e4f8..b5bce444 100644
+--- a/src/freedreno/common/freedreno_dev_info.h
++++ b/src/freedreno/common/freedreno_dev_info.h
+@@ -503,6 +503,16 @@ struct fd_dev_info {
+        * of dst_type
+        */
+       bool QCTDD06363318_movs_half : 1;
++      /* On a7xx gen1/gen2, when the FS varyings in VPC take an odd number of
++       * vec4 slots (+ some conditions about number of contexts and visible
++       * prims that are impossible to detect), VPC_PS_CNTL::NUMNONPOSVAR has to
++       * be padded by one more vec4. Otherwise something goes wrong with varying
++       * storage alloc/dealloc: sometimes we get garbage in loaded varyings,
++       * unless (ei) is removed or moved much later. The padding of
++       * ::NUMNONPOSVAR is what prop driver is doing on a7xx gen1/gen2 and
++       * doesn't do on gen3.
++       */
++      bool QCTDD08049535_numnonposvar_alignment : 1;
+       /* Is lock/unlock sequence needed at end of compute shader? */
+       bool QCTDD08407086_cs_lock_unlock : 1;
+       /* Having zero consts in one FS may corrupt consts in follow up FSs,
+diff --git a/src/freedreno/common/freedreno_dev_info.py b/src/freedreno/common/freedreno_dev_info.py
+index b470b8cb..d793396c 100644
+--- a/src/freedreno/common/freedreno_dev_info.py
++++ b/src/freedreno/common/freedreno_dev_info.py
+@@ -41,6 +41,7 @@ class CCUColorCacheFraction(Enum):
+ 
+ quirk_names = {
+     "QCTDD06363318": "movs_half",
++    "QCTDD08049535": "numnonposvar_alignment",
+     "QCTDD08407086": "cs_lock_unlock",
+     "QCTDD08517960": "fs_constlen",
+     "QCTDD08901551": "stsc_ss",
+diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
+index 7ab1706f..dfef2647 100644
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -821,6 +821,7 @@ a7xx_gen1 = GPUProps(
+         supports_uav_ubwc = True,
+         enable_tp_ubwc_flag_hint = True,
+         reading_shading_rate_requires_smask_quirk = True,
++        QCTDD08049535 = True,
+         QCTDD08407086 = True,
+         QCTDD08517960 = True,
+     )
+@@ -841,6 +842,7 @@ a7xx_gen2 = GPUProps(
+         has_64b_image_atomics = True,
+         has_implicit_fragface_fragcoord_ij_linear = True,
+ 
++        QCTDD08049535 = True,
+         QCTDD08901551 = True,
+         QCTDD08517960 = True,
+     )
+diff --git a/src/freedreno/ir3/instr-a3xx.h b/src/freedreno/ir3/instr-a3xx.h
+index 6f6e6a41..9ffbe56a 100644
+--- a/src/freedreno/ir3/instr-a3xx.h
++++ b/src/freedreno/ir3/instr-a3xx.h
+@@ -613,24 +613,7 @@ static inline bool
+ is_sat_compatible(opc_t opc)
+ {
+    /* On a6xx saturation doesn't work on cat4 */
+-   if (opc_cat(opc) != 2 && opc_cat(opc) != 3)
+-      return false;
+-
+-   switch (opc) {
+-   /* On a3xx and a6xx saturation doesn't work on bary.f/flat.b */
+-   case OPC_BARY_F:
+-   case OPC_FLAT_B:
+-   /* On a6xx saturation doesn't work on sel.* */
+-   case OPC_SEL_B16:
+-   case OPC_SEL_B32:
+-   case OPC_SEL_S16:
+-   case OPC_SEL_S32:
+-   case OPC_SEL_F16:
+-   case OPC_SEL_F32:
+-      return false;
+-   default:
+-      return true;
+-   }
++   return is_cat2_float(opc) || is_cat3_float(opc);
+ }
+ 
+ static inline bool
+diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
+index d43583d5..3c7c5f5b 100644
+--- a/src/freedreno/ir3/ir3.c
++++ b/src/freedreno/ir3/ir3.c
+@@ -603,12 +603,7 @@ ir3_collect_info(struct ir3_shader_variant *v)
+       }
+    }
+ 
+-   /* TODO: for a5xx and below, is there a separate regfile for
+-    * half-registers?
+-    */
+-   unsigned regs_count =
+-      info->max_reg + 1 +
+-      (compiler->gen >= 6 ? ((info->max_half_reg + 2) / 2) : 0);
++   unsigned regs_count = info->max_reg + 1 + (info->max_half_reg + 2) / 2;
+ 
+    info->double_threadsize = ir3_should_double_threadsize(v, regs_count);
+ 
+diff --git a/src/freedreno/ir3/ir3.h b/src/freedreno/ir3/ir3.h
+index be5915e2..67eecbe5 100644
+--- a/src/freedreno/ir3/ir3.h
++++ b/src/freedreno/ir3/ir3.h
+@@ -2143,7 +2143,8 @@ is_ss_producer(struct ir3_instruction *instr)
+    if (instr->block->in_early_preamble && writes_addr1(instr))
+       return true;
+ 
+-   return is_sfu(instr) || is_local_mem_load(instr) || instr->opc == OPC_SHFL;
++   return is_sfu(instr) || is_local_mem_load(instr) ||
++          is_local_atomic(instr->opc) || instr->opc == OPC_SHFL;
+ }
+ 
+ static inline bool
+@@ -2193,7 +2194,7 @@ is_sy_producer(struct ir3_instruction *instr)
+ {
+    return is_tex_or_prefetch(instr) ||
+       (is_load(instr) && !is_local_mem_load(instr)) ||
+-      is_atomic(instr->opc);
++      (is_atomic(instr->opc) && !is_local_atomic(instr->opc));
+ }
+ 
+ static inline bool
+diff --git a/src/freedreno/ir3/ir3_alias.c b/src/freedreno/ir3/ir3_alias.c
+index 5e925daf..80543d84 100644
+--- a/src/freedreno/ir3/ir3_alias.c
++++ b/src/freedreno/ir3/ir3_alias.c
+@@ -699,8 +699,9 @@ create_output_aliases(struct ir3_shader_variant *v, struct ir3_instruction *end)
+       unsigned rt = output->slot - FRAG_RESULT_DATA0;
+ 
+       foreach_src_n (comp_src, comp, src_instr) {
+-         if (!(comp_src->flags & (IR3_REG_IMMED | IR3_REG_CONST))) {
+-            /* Only const and immediate values can be aliased. */
++         if (!(comp_src->flags & (IR3_REG_IMMED | IR3_REG_CONST)) ||
++             (comp_src->flags & IR3_REG_RELATIV)) {
++            /* Only (non-relative) const and immediate values can be aliased. */
+             continue;
+          }
+ 
+diff --git a/src/freedreno/ir3/ir3_array_to_ssa.c b/src/freedreno/ir3/ir3_array_to_ssa.c
+index dacd516d..cb69f0d4 100644
+--- a/src/freedreno/ir3/ir3_array_to_ssa.c
++++ b/src/freedreno/ir3/ir3_array_to_ssa.c
+@@ -161,10 +161,11 @@ remove_trivial_phi(struct ir3_instruction *phi)
+ static struct ir3_register *
+ lookup_value(struct ir3_register *reg)
+ {
+-   if (!reg)
+-      return NULL;
+-   if (reg->instr->opc == OPC_META_PHI)
+-      return reg->instr->data;
++   /* A removed phi can resolve to another phi that was removed later, so
++    * follow the chain until we reach a definition that is kept.
++    */
++   while (reg && reg->instr->opc == OPC_META_PHI && reg->instr->data != reg)
++      reg = reg->instr->data;
+    return reg;
+ }
+ 
+diff --git a/src/freedreno/ir3/ir3_cf.c b/src/freedreno/ir3/ir3_cf.c
+index c32f7d84..1874701c 100644
+--- a/src/freedreno/ir3/ir3_cf.c
++++ b/src/freedreno/ir3/ir3_cf.c
+@@ -85,7 +85,7 @@ all_uses_safe_conv(struct ir3_instruction *conv_src, type_t src_type)
+    opc_t opc = conv_src->opc;
+    bool first = true;
+    foreach_ssa_use (use, conv_src) {
+-      opc_t new_opc = opc;
++      opc_t new_opc = conv_src->opc;
+       if (!is_safe_conv(use, src_type, &new_opc, conv_src))
+          return false;
+       /* Check if multiple uses have conflicting requirements on the opcode.
+diff --git a/src/freedreno/ir3/ir3_context.c b/src/freedreno/ir3/ir3_context.c
+index 1d6acf25..d83da8fd 100644
+--- a/src/freedreno/ir3/ir3_context.c
++++ b/src/freedreno/ir3/ir3_context.c
+@@ -93,9 +93,15 @@ ir3_context_init(struct ir3_compiler *compiler, struct ir3_shader *shader,
+       needs_late_alg = true;
+    }
+ 
+-   /* nir_opt_algebraic() above would have unfused our ffmas, re-fuse them. */
++   /* nir_opt_algebraic() above would have unfused our fmads, re-fuse them.
++    * Loop, since it may also have re-formed fmulz that late fuses into fmadz.
++    */
+    if (needs_late_alg) {
+-      NIR_PASS(progress, ctx->s, nir_opt_algebraic_late);
++      bool late_progress;
++      do {
++         late_progress = false;
++         NIR_PASS(late_progress, ctx->s, nir_opt_algebraic_late);
++      } while (late_progress);
+       NIR_PASS(progress, ctx->s, nir_opt_dce);
+    }
+ 
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 856f29f8..e9b46c85 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -102,7 +102,7 @@ tu_cmd_buffer_status_gpu_write(struct tu_cmd_buffer *cmd_buffer,
+ }
+ 
+ static void
+-tu_wait_for_rb_done(struct tu_cs *cs, uint32_t onchip_addr, uint32_t seqno)
++tu_emit_rb_done_ts(struct tu_cs *cs, uint32_t onchip_addr, uint32_t value)
+ {
+    tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 4);
+    tu_cs_emit(cs, CP_EVENT_WRITE7_0(
+@@ -111,7 +111,13 @@ tu_wait_for_rb_done(struct tu_cs *cs, uint32_t onchip_addr, uint32_t seqno)
+       .write_dst = EV_DST_ONCHIP,
+       .write_enabled = true).value);
+    tu_cs_emit_qw(cs, onchip_addr);
+-   tu_cs_emit(cs, seqno);
++   tu_cs_emit(cs, value);
++}
++
++static void
++tu_wait_for_rb_done(struct tu_cs *cs, uint32_t onchip_addr, uint32_t seqno, bool clear)
++{
++   tu_emit_rb_done_ts(cs, onchip_addr, seqno);
+ 
+    tu_cs_emit_pkt7(cs, CP_WAIT_REG_MEM, 6);
+    tu_cs_emit(cs, CP_WAIT_REG_MEM_0_FUNCTION(WRITE_EQ) | CP_WAIT_REG_MEM_0_POLL(POLL_ON_CHIP));
+@@ -119,6 +125,38 @@ tu_wait_for_rb_done(struct tu_cs *cs, uint32_t onchip_addr, uint32_t seqno)
+    tu_cs_emit(cs, CP_WAIT_REG_MEM_3_REF(seqno));
+    tu_cs_emit(cs, CP_WAIT_REG_MEM_4_MASK(~0u));
+    tu_cs_emit(cs, CP_WAIT_REG_MEM_5_DELAY_LOOP_CYCLES(2));
++
++   if (clear)
++      tu_emit_rb_done_ts(cs, onchip_addr, 0);
++}
++
++/* Wait until the writes of all previously issued events that write through
++ * RB_DONE_TS (e.g. RB_DONE_TS writes or ZPASS_DONE accumulation) have landed.
++ * The only way to wait for them is to wait on a value they wrote, however we
++ * don't know the value nor can rely on the previous value being zero. So we
++ * have to issue our own RB_DONE_TS with a known value and wait for it.
++ */
++void
++tu7_wait_for_rb_done(struct tu_cs *cs, enum cp_thread threads, bool clear)
++{
++   static uint32_t seqno = 0;
++   uint32_t value = p_atomic_add_return(&seqno, 1);
++   /* 0 is the cleared value. */
++   if (value == 0)
++      value = p_atomic_add_return(&seqno, 1);
++
++   if (threads & CP_SET_THREAD_BR) {
++      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) | CP_COND_REG_EXEC_0_BR);
++      tu_wait_for_rb_done(cs, TU_ONCHIP_BR_RB_DONE_BARRIER, value, clear);
++      tu_cond_exec_end(cs);
++   }
++
++   if (threads & CP_SET_THREAD_BV) {
++      /* BV can race BR so we cannot wait on the same addr in both since it can be overwritten. */
++      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) | CP_COND_REG_EXEC_0_BV);
++      tu_wait_for_rb_done(cs, TU_ONCHIP_BV_RB_DONE_BARRIER, value, clear);
++      tu_cond_exec_end(cs);
++   }
+ }
+ 
+ template <chip CHIP>
+@@ -130,25 +168,9 @@ tu_clone_trace_range(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+    if (u_trace_iterator_equal(begin, end))
+       return;
+ 
+-   /* The only way to wait for tracepoint's RB_DONE_TS completion on A7XX+ is to wait
+-    * on a value it written, however neither we know the value tracepoint writes,
+-    * nor we can rely on previous value being zero. So we have to issue our own
+-    * RB_DONE_TS with known value and wait for it.
+-    */
+-    /* TODO: Maybe we can do this only when we copy from memory written by RB_DONE_TS? */
+-    if constexpr (CHIP >= A7XX) {
+-      static uint32_t seqno = 0;
+-      uint32_t value = p_atomic_add_return(&seqno, 1);
+-
+-      /* BV can race BR so we cannot wait on the same addr in both since it can be overwritten. */
+-      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) | CP_COND_REG_EXEC_0_BR);
+-      tu_wait_for_rb_done(cs, TU_ONCHIP_BR_U_TRACE_BARRIER, value);
+-      tu_cond_exec_end(cs);
+-
+-      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) | CP_COND_REG_EXEC_0_BV);
+-      tu_wait_for_rb_done(cs, TU_ONCHIP_BV_U_TRACE_BARRIER, value);
+-      tu_cond_exec_end(cs);
+-   }
++   /* TODO: Maybe we can do this only when we copy from memory written by RB_DONE_TS? */
++   if constexpr (CHIP >= A7XX)
++      tu7_wait_for_rb_done(cs, CP_SET_THREAD_BOTH, false);
+ 
+    tu_cs_emit_wfi(cs);
+    tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+index 14c38d7f..49b7ef9b 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -1036,6 +1036,9 @@ void
+ tu7_set_thread_both_patchpoint(struct tu_cmd_buffer *cmd,
+                                struct tu_cs *cs);
+ 
++void
++tu7_wait_for_rb_done(struct tu_cs *cs, enum cp_thread threads, bool clear);
++
+ /* For bin offsetting we want to do "Euclidean division," where the remainder
+  * (i.e. the offset of the bin) is always positive. Unfortunately C/C++
+  * remainder and division don't do this, so we have to implement it ourselves.
+diff --git a/src/freedreno/vulkan/tu_common.h b/src/freedreno/vulkan/tu_common.h
+index dfa46d8b..5af8a6c0 100644
+--- a/src/freedreno/vulkan/tu_common.h
++++ b/src/freedreno/vulkan/tu_common.h
+@@ -175,8 +175,8 @@ enum tu_onchip_addr {
+    TU_ONCHIP_BARRIER,
+    TU_ONCHIP_CB_RESLIST_OVERFLOW,
+ 
+-   TU_ONCHIP_BR_U_TRACE_BARRIER,
+-   TU_ONCHIP_BV_U_TRACE_BARRIER,
++   TU_ONCHIP_BR_RB_DONE_BARRIER,
++   TU_ONCHIP_BV_RB_DONE_BARRIER,
+ 
+    /* Registers 8-15 are defined by firmware to be split between BR and BV.
+     * Each has their own copy.
+diff --git a/src/freedreno/vulkan/tu_descriptor_set.cc b/src/freedreno/vulkan/tu_descriptor_set.cc
+index 18b9299a..36debef4 100644
+--- a/src/freedreno/vulkan/tu_descriptor_set.cc
++++ b/src/freedreno/vulkan/tu_descriptor_set.cc
+@@ -41,6 +41,38 @@ pool_base(struct tu_descriptor_pool *pool)
+    return pool->host_bo ?: static_cast<uint8_t *>(pool->bo->map);
+ }
+ 
++/* util_vma_heap uses 0 for a failed allocation, so heap offsets start at TU_POOL_HEAP_START instead of 0.
++ * TU_POOL_HEAP_START is intentionally huge, to quickly detect any leaks of it, and it is a multiple of
++ * TU_DESCRIPTOR_SET_ALIGNMENT, so an aligned heap offset is an aligned BO offset.
++ */
++#define TU_POOL_HEAP_START 0xc0ffee0000000000ull
++
++static void
++tu_descriptor_pool_heap_init(struct tu_descriptor_pool *pool, uint64_t size)
++{
++   util_vma_heap_init(&pool->bo_heap, TU_POOL_HEAP_START, size);
++   pool->bo_heap.alloc_high = false;
++}
++
++static VkResult
++tu_descriptor_pool_heap_alloc(struct tu_descriptor_pool *pool, uint32_t size, uint32_t *offset)
++{
++   uint64_t addr = util_vma_heap_alloc(&pool->bo_heap, size, TU_DESCRIPTOR_SET_ALIGNMENT);
++   if (!addr) {
++      return pool->bo_heap.free_size >= size ? VK_ERROR_FRAGMENTED_POOL : VK_ERROR_OUT_OF_POOL_MEMORY;
++   }
++
++   assert(addr >= TU_POOL_HEAP_START && addr + size <= TU_POOL_HEAP_START + pool->size);
++   *offset = addr - TU_POOL_HEAP_START;
++   return VK_SUCCESS;
++}
++
++static void
++tu_descriptor_pool_heap_free(struct tu_descriptor_pool *pool, uint32_t offset, uint32_t size)
++{
++   util_vma_heap_free(&pool->bo_heap, TU_POOL_HEAP_START + offset, size);
++}
++
+ static uint32_t
+ descriptor_size(struct tu_device *dev,
+                 const VkDescriptorSetLayoutBinding *binding,
+@@ -669,19 +701,12 @@ tu_descriptor_set_create(struct tu_device *device,
+       uint64_t current_offset = pool->current_offset;
+ 
+       if (!pool->host_memory_base) {
+-         uint64_t pool_vma_offset =
+-            util_vma_heap_alloc(&pool->bo_heap, set->size, 1);
+-         if (!pool_vma_offset) {
++         VkResult result = tu_descriptor_pool_heap_alloc(pool, set->size, &set->offset);
++         if (result != VK_SUCCESS) {
+             vk_object_free(&device->vk, NULL, set);
+-            if (pool->bo_heap.free_size >= set->size)
+-               return VK_ERROR_FRAGMENTED_POOL;
+-            else
+-               return VK_ERROR_OUT_OF_POOL_MEMORY;
++            return result;
+          }
+ 
+-         assert(pool_vma_offset >= TU_POOL_HEAP_OFFSET &&
+-                pool_vma_offset <= pool->size + TU_POOL_HEAP_OFFSET);
+-         set->offset = pool_vma_offset - TU_POOL_HEAP_OFFSET;
+          current_offset = set->offset;
+       } else {
+          if (current_offset + set->size > pool->size)
+@@ -690,6 +715,7 @@ tu_descriptor_set_create(struct tu_device *device,
+          pool->current_offset += set->size;
+       }
+ 
++      assert(current_offset % TU_DESCRIPTOR_SET_ALIGNMENT == 0);
+       set->mapped_ptr = reinterpret_cast<uint32_t*>(pool_base(pool) + current_offset);
+       set->va = pool->host_bo ? 0 : pool->bo->iova + current_offset;
+    }
+@@ -729,11 +755,8 @@ tu_descriptor_set_destroy(struct tu_device *device,
+ {
+    assert(!pool->host_memory_base);
+ 
+-   if (set->size) {
+-      util_vma_heap_free(&pool->bo_heap,
+-                         static_cast<uint64_t>(set->offset) + TU_POOL_HEAP_OFFSET,
+-                         set->size);
+-   }
++   if (set->size)
++      tu_descriptor_pool_heap_free(pool, set->offset, set->size);
+ 
+    pool->entry_count--;
+    vk_object_free(&device->vk, NULL, set);
+@@ -820,11 +843,8 @@ tu_CreateDescriptorPool(VkDevice _device,
+       pool->host_memory_ptr = pool->host_memory_base;
+       pool->host_memory_end = reinterpret_cast<uint8_t*>(pool) + size;
+    } else {
+-      if (bo_size) {
+-         util_vma_heap_init(&pool->bo_heap, TU_POOL_HEAP_OFFSET,
+-                            bo_size + TU_POOL_HEAP_OFFSET);
+-         pool->bo_heap.alloc_high = false;
+-      }
++      if (bo_size)
++         tu_descriptor_pool_heap_init(pool, bo_size);
+    }
+ 
+    if (bo_size) {
+@@ -918,8 +938,7 @@ tu_ResetDescriptorPool(VkDevice _device,
+ 
+    if (!pool->host_memory_base && pool->size) {
+       util_vma_heap_finish(&pool->bo_heap);
+-      util_vma_heap_init(&pool->bo_heap, TU_POOL_HEAP_OFFSET,
+-                         pool->size + TU_POOL_HEAP_OFFSET);
++      tu_descriptor_pool_heap_init(pool, pool->size);
+    }
+ 
+    pool->entry_count = 0;
+diff --git a/src/freedreno/vulkan/tu_descriptor_set.h b/src/freedreno/vulkan/tu_descriptor_set.h
+index 74b36ec1..c1d87946 100644
+--- a/src/freedreno/vulkan/tu_descriptor_set.h
++++ b/src/freedreno/vulkan/tu_descriptor_set.h
+@@ -28,11 +28,10 @@
+  */
+ #define MAX_SET_SIZE ((1 << 28) * 4)
+ 
+-/* The vma heap reserves 0 to mean NULL; we have to offset by some amount to
+- * ensure we can allocate the entire BO without hitting zero. The actual
+- * amount doesn't matter.
++/* The bindless base address of a descriptor set must be 64-byte aligned.
++ * Otherwise the hardware reads descriptors from the wrong place.
+  */
+-#define TU_POOL_HEAP_OFFSET 32
++#define TU_DESCRIPTOR_SET_ALIGNMENT (4 * FDL6_TEX_CONST_DWORDS)
+ 
+ struct tu_descriptor_set_binding_layout
+ {
+diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
+index 478a63b7..5babdee3 100644
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -829,7 +829,12 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
+    image->max_tile_h_constraint_fdm = ~0;
+ 
+    const struct util_format_description *desc = util_format_description(image->layout[0].format);
+-   if (util_format_has_depth(desc) && device->use_lrz) {
++
++   /* Disable LRZ for images with externally-provided plane layouts (AHB,
++    * explicit DMA-BUF imports). The external allocator doesn't reserve space
++    * for LRZ, so appending it would overflow past the allocation.
++    */
++   if (util_format_has_depth(desc) && device->use_lrz && !plane_layouts) {
+       /* If FDM offset is enabled, then the LRZ image will be shifted over. We
+        * have to overallocate it, but we have no idea how large the tiles it's
+        * used with will be. Try to calculate a maximum size of tile that would
+diff --git a/src/freedreno/vulkan/tu_knl_kgsl.cc b/src/freedreno/vulkan/tu_knl_kgsl.cc
+index 5580ed82..29230a7c 100644
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -191,13 +191,24 @@ static VkResult
+ kgsl_bo_user_map(struct tu_device *dev, struct tu_bo *bo, uint64_t client_iova)
+ {
+    uint64_t offset = bo->gem_handle << 12;
++   /* KGSL may free the GPU VA of a destroyed BO asynchronously, and without MAP_FIXED_NOREPLACE,
++    * it then silently places the BO elsewhere. With MAP_FIXED_NOREPLACE, KGSL flushes pending frees
++    * and retries instead. Kernels older than 4.17 ignore the flag and treat client_iova as a hint.
++    */
++   int flags = MAP_SHARED | (client_iova ? MAP_FIXED_NOREPLACE : 0);
+    void *map = mmap(reinterpret_cast<void *>(client_iova), bo->size, PROT_READ | PROT_WRITE,
+-                    MAP_SHARED, dev->physical_device->local_fd, offset);
++                    flags, dev->physical_device->local_fd, offset);
+    if (map == MAP_FAILED) {
++      int err = errno;
+       kgsl_bo_finish(dev, bo);
+ 
++      if (client_iova && err == EEXIST) {
++         return vk_errorf(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS,
++                          "mmap could not map the given address");
++      }
++
+       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+-                       "mmap failed (%s)", strerror(errno));
++                       "mmap failed (%s)", strerror(err));
+    }
+ 
+    if (client_iova && reinterpret_cast<uint64_t>(map) != client_iova) {
+@@ -1023,7 +1034,8 @@ kgsl_syncobj_wait_any(struct tu_device* device, struct kgsl_syncobj **syncobjs,
+    struct u_vector poll_fds = { 0 };
+    uint32_t lowest_timestamp = 0;
+ 
+-   if (convert_ts_to_fd || num_fds > 0)
++   const bool use_poll = convert_ts_to_fd || num_fds > 0;
++   if (use_poll)
+       u_vector_init(&poll_fds, 4, sizeof(struct pollfd));
+ 
+    uint32_t owned_fds = 0;
+@@ -1069,7 +1081,7 @@ kgsl_syncobj_wait_any(struct tu_device* device, struct kgsl_syncobj **syncobjs,
+       }
+    }
+ 
+-   if (u_vector_length(&poll_fds) == 0) {
++   if (!use_poll) {
+       result = wait_timestamp_safe(device, queue->msm_queue_id, lowest_timestamp, MIN2(abs_timeout_ns, INT64_MAX));
+    } else {
+       int ret, i;
+diff --git a/src/freedreno/vulkan/tu_pass.cc b/src/freedreno/vulkan/tu_pass.cc
+index 318b171c..8076bf4c 100644
+--- a/src/freedreno/vulkan/tu_pass.cc
++++ b/src/freedreno/vulkan/tu_pass.cc
+@@ -1849,6 +1849,7 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
+                                VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                                VK_ATTACHMENT_STORE_OP_DONT_CARE);
+             subpass->color_attachments[i].attachment = att_idx;
++            subpass->input_attachments[i + TU_DYN_INPUT_ATT_OFFSET].attachment = att_idx;
+             att->will_be_resolved =
+                att_info->storeOp == VK_ATTACHMENT_STORE_OP_STORE;
+          }
+@@ -1885,6 +1886,7 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
+                att->resolve_views = 0;
+                att->user_att = subpass->depth_stencil_attachment.attachment;
+                subpass->depth_stencil_attachment.attachment = att_idx;
++               subpass->input_attachments[0].attachment = att_idx;
+                att->will_be_resolved =
+                   (info->pDepthAttachment &&
+                    info->pDepthAttachment->imageView &&
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+index b9a1ec9c..6d926c91 100644
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -2121,6 +2121,15 @@ done:
+       }
+    }
+ 
++   /* A complete pipeline may not have FS at all, which is allowed when rasterizer discard is statically enabled. */
++   if (pipeline->type == TU_PIPELINE_GRAPHICS && !shaders[MESA_SHADER_FRAGMENT]) {
++      assert(builder->graphics_state.rs && builder->graphics_state.rs->rasterizer_discard_enable &&
++             !BITSET_TEST(builder->graphics_state.dynamic, MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE));
++      shaders[MESA_SHADER_FRAGMENT] =
++         builder->fragment_density_map ? builder->device->empty_fs_fdm : builder->device->empty_fs;
++      vk_pipeline_cache_object_ref(&shaders[MESA_SHADER_FRAGMENT]->base);
++   }
++
+    if (shaders[MESA_SHADER_VERTEX]) {
+       const struct ir3_shader_variant *vs =
+          shaders[MESA_SHADER_VERTEX]->variant;
+diff --git a/src/freedreno/vulkan/tu_query_pool.cc b/src/freedreno/vulkan/tu_query_pool.cc
+index 6c82826e..1927e66e 100644
+--- a/src/freedreno/vulkan/tu_query_pool.cc
++++ b/src/freedreno/vulkan/tu_query_pool.cc
+@@ -858,9 +858,6 @@ emit_copy_query_pool_results(struct tu_cmd_buffer *cmdbuf,
+                              VkDeviceSize stride,
+                              VkQueryResultFlags flags)
+ {
+-   /* Flush cache for the buffer to copy to. */
+-   tu_emit_cache_flush<CHIP>(cmdbuf);
+-
+    /* From the Vulkan 1.1.130 spec:
+     *
+     *    vkCmdCopyQueryPoolResults is guaranteed to see the effect of previous
+@@ -870,7 +867,12 @@ emit_copy_query_pool_results(struct tu_cmd_buffer *cmdbuf,
+     * To ensure that previous writes to the available bit are coherent, first
+     * wait for all writes to complete.
+     */
+-   tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
++   cmdbuf->state.cache.flush_bits |= TU_CMD_FLAG_WAIT_MEM_WRITES |
++                                     /* For CP_COND_EXEC */
++                                     TU_CMD_FLAG_WAIT_FOR_ME;
++
++   /* Flush cache for the buffer to copy to. */
++   tu_emit_cache_flush<CHIP>(cmdbuf);
+ 
+    for (uint32_t i = 0; i < queryCount; i++) {
+       uint32_t query = firstQuery + i;
+@@ -1034,6 +1036,14 @@ emit_reset_query_pool(struct tu_cmd_buffer *cmdbuf, struct tu_query_pool *pool,
+ {
+    struct tu_cs *cs = &cmdbuf->cs;
+ 
++   /* The result and availability of a previous occlusion query are written
++    * asynchronously by ZPASS_DONE and RB_DONE_TS, make sure they have landed.
++    */
++   if (pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION &&
++       cmdbuf->device->physical_device->info->props.has_event_write_sample_count) {
++      tu7_wait_for_rb_done(cs, CP_SET_THREAD_BR, true);
++   }
++
+    reset_query_pool<CHIP>(pool, firstQuery, queryCount, [cs](uint64_t result_iova) {
+       tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
+       tu_cs_emit_qw(cs, result_iova);
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index 0c79d5db..73337420 100644
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -2784,9 +2784,14 @@ tu6_emit_fs_inputs(struct tu_cs *cs, const struct ir3_shader_variant *fs)
+    unsigned primid_loc = ir3_find_input_loc(fs, VARYING_SLOT_PRIMITIVE_ID);
+    unsigned viewid_loc = ir3_find_input_loc(fs, VARYING_SLOT_VIEW_INDEX);
+ 
++   unsigned num_nonpos_var = fs->total_in;
++   if (FD_QUIRK(cs->device->physical_device->info, QCTDD08049535_numnonposvar_alignment) &&
++       (DIV_ROUND_UP(num_nonpos_var, 4) & 1))
++      num_nonpos_var += 4;
++
+    tu_cs_emit_regs(
+       cs,
+-      VPC_PS_CNTL(CHIP, .numnonposvar = fs->total_in, .primidloc = primid_loc,
++      VPC_PS_CNTL(CHIP, .numnonposvar = num_nonpos_var, .primidloc = primid_loc,
+                   .varying = fs && fs->total_in, .viewidloc = viewid_loc));
+ }
+ 
+@@ -3638,10 +3643,13 @@ tu_lower_nir(struct tu_device *dev,
+       nir_shader_gather_xfb_info(nir);
+ 
+    {
+-      /* Lower 64b push constants before lowering IO. */
++      /* Lower push constant and UBO access sizes before lowering IO, because
++       * tu_lower_io() turns push constants and inline uniform blocks into
++       * const file loads, which can only load whole 32-bit components.
++       */
+       nir_lower_mem_access_bit_sizes_options options = {
+          .callback = ir3_mem_access_size_align,
+-         .modes = nir_var_mem_push_const,
++         .modes = nir_var_mem_push_const | nir_var_mem_ubo,
+       };
+ 
+       NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &options);

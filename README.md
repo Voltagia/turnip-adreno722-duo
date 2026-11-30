@@ -26,7 +26,7 @@ Parameters extracted and verified from physical Retroid Pocket Duo hardware via 
 | Highest Bank Bit | 15 (0xf) | Device tree, verified against kernel RB_NC_MODE_CNTL = 0x814 (bits 2:1 = hbb - 13) |
 | Compute Shared Memory | 32 KiB (32768 bytes) | Verified against OEM blob maxComputeSharedMemorySize; corrects community 64 KiB over-allocation |
 | Subgroup Size | 64 | OEM blob reports subgroupSize = 64 |
-| CCU Geometry | num_ccu = 1, tile_align_h = 16 | Upstream Mesa FD722 geometry, verified via vendor blob command-stream traces |
+| CCU / SP Count | num_ccu = 2 (2 CCUs, 2 SPs), tile_align_h = 16 | Upstream Mesa fix 8c589b89 (Qualcomm). Also sets the SP count used to size shader private memory |
 | Async Compute (LPAC) | Disabled | Blob-trace analysis: GPUProps(has_lpac = False), overriding generic a7xx_base |
 | UBWC Configuration | Mode 4.0, 32-byte min access | Device tree (qcom,ubwc-mode = 4, qcom,min-access-length = 0x20) |
 | Hardware Magic Registers | Dedicated a722_raw_magic_regs | 37-entry table extracted from 116 Qualcomm blob traces, correcting 12 inherited A730 registers |
@@ -54,14 +54,15 @@ Parameters extracted and verified from physical Retroid Pocket Duo hardware via 
 Built on upstream Mesa 27.0.0-devel pinned to commit 74920caaa0be, using Android NDK r29 targeting Platform SDK 36. Active patches (`patches/`, applied in name order; `*.off` files are disabled):
 
 * 01: u_gralloc UBWC detection for newer Qualcomm gralloc handles.
+* 03: Upstream Mesa fixes from after the pinned commit, backported (a7xx gen1 varying alignment, KGSL waits and VA frees, LRZ on imported depth, occlusion queries, descriptor sets, ir3 compiler fixes). The commit list is at the top of the patch.
 * 15: Android 16 IMapper5 stable-C SP-HAL gralloc backend.
 * 16: Requests UBWC-compressed swapchain buffers from gralloc.
 * 17: GPU clock boost. Standard build: KGSL governor off (KGSL_PROP_PWRCTRL) while a queue is open. `-p1` build: per-context KGSL PWR_MAX constraint instead.
 * 25: Unconditional UCHE invalidate + WFI on subpass fences (MK8 item roulette fix).
 * 30: Keeps DRM_FORMAT_MOD_QCOM_COMPRESSED images tiled (TILE6_3) so UBWC swapchains are not corrupted.
 * 36: tu_autotune defaults to PREFER_SYSMEM. Override for testing with `adb shell setprop debug.mesa.tu_autotune_algo bandwidth`.
-* 56: Dedicated Adreno 722 magic register table, highest_bank_bit = 15, has_lpac = False, TP UBWC flag hint off.
-* 57: Duo profile check (num_ccu = 1, tile_align_h = 16, highest_bank_bit = 15, cs_shared_mem_size = 32 KiB). The build fails if num_ccu or tile_align_h drift.
+* 56: Dedicated Adreno 722 magic register table, num_ccu = 2, highest_bank_bit = 15, has_lpac = False, TP UBWC flag hint off.
+* 57: Duo profile check (num_ccu = 2, tile_align_h = 16, highest_bank_bit = 15, cs_shared_mem_size = 32 KiB). The build fails if num_ccu or tile_align_h drift.
 * 58: No forced per-sample FS interpolation under sample shading (Eden MSAA blits).
 
 ---

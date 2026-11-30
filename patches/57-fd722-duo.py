@@ -4,8 +4,8 @@
 The Duo's 60 FPS docked result comes from upstream's own FD722 values, so this
 script changes nothing today - it locks them in:
 
-  num_ccu          1    rewritten (device value; T30's 2/32 only suits GMEM)
-  tile_align_h    16    rewritten
+  num_ccu          2    2 CCUs / 2 SPs (upstream 8c589b89)
+  tile_align_h    16    upstream value
   cs_shared_mem_size
                    32 KiB  rewritten. 18-wn-a8xx-shared-mem.py raises this to
                         64 KiB on every device entry, FD722 included, and it
@@ -46,11 +46,12 @@ import sys
 NAME = "57-fd722-duo.py"
 
 DEVICES_PY = "src/freedreno/common/freedreno_devices.py"
-# v7.x: upstream FD722 geometry (1 CCU / tile_align_h 16), which 56 also writes.
-# History: v5.4 tried MrPurple T30's 2 CCU / 32 under autotune; v7 went back to
-# 1/16 with PREFER_SYSMEM (36), where these values only matter for the passes
-# that still have to render in GMEM.
-EXPECT = (1, 16)        # (num_ccu, tile_align_h)
+# v7.3: 2 CCU / tile_align_h 16, which 56 also writes. num_ccu is not only a
+# GMEM layout value: Turnip takes the SP core count from it (num_sp_cores =
+# num_ccu) to size per-SP private memory, and the A722 has 2 SPs. Upstream
+# fixed this in 8c589b89 ("freedreno: Fix the A722 CCU count"). v7.2 and older
+# shipped 1, which overruns pvtmem whenever a shader spills.
+EXPECT = (2, 16)        # (num_ccu, tile_align_h)
 HBB = 15
 CS_SHARED_MEM_KIB = 32   # OEM blob limit; matches plain Mesa, which T30 is
 ENFORCE = True          # 56 writes 1/16 first; fail the build if anything moves it
