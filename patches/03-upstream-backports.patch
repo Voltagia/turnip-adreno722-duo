@@ -38,9 +38,11 @@ Cherry-picks of these upstream commits, in order:
   9e285a37 ir3/sched: allow a0.x/a1.x writes to be scheduled earlier
   07f3b0b4 tu/a6xx: Limit combined image sampler preload to 16 per stage
   8d91b023 ir3: Set the descriptor prefetch limit per GPU and per stage
+  ce116a01 tu: Drop CCU depth invalidation on occlusion query end
 
-8d91b023 needed a one-hunk conflict fix in freedreno_dev_info.h: upstream added
-has_resbase next to the new fields in a commit not taken here, so it was left out.
+Conflict fixes: 8d91b023 in freedreno_dev_info.h (upstream added has_resbase next to the
+new fields in a commit not taken here, so it was left out); ce116a01 only in the A750 CI
+expectations file, which is not part of this patch.
 
 Not taken: 8c589b89 (A722 CCU count; applied by 56/57 because 56 rewrites the A722
 entry), 5a9db0be (needs a later instr-a3xx.h reorder), 0e729582 and 8e430248 (need
@@ -1388,7 +1390,7 @@ index 791a4fcb490..f9b4c7c091b 100644
         * scsissor. In order to have different areas for different views, we
         * need to have a viewport/scissor per FDM layer. There are various
 diff --git a/src/freedreno/vulkan/tu_query_pool.cc b/src/freedreno/vulkan/tu_query_pool.cc
-index 6c82826ed3b..1927e66ec95 100644
+index 6c82826ed3b..1133b826d8c 100644
 --- a/src/freedreno/vulkan/tu_query_pool.cc
 +++ b/src/freedreno/vulkan/tu_query_pool.cc
 @@ -858,9 +858,6 @@ emit_copy_query_pool_results(struct tu_cmd_buffer *cmdbuf,
@@ -1430,6 +1432,57 @@ index 6c82826ed3b..1927e66ec95 100644
     reset_query_pool<CHIP>(pool, firstQuery, queryCount, [cs](uint64_t result_iova) {
        tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
        tu_cs_emit_qw(cs, result_iova);
+@@ -1510,16 +1520,6 @@ emit_end_occlusion_query(struct tu_cmd_buffer *cmdbuf,
+    const struct tu_render_pass *pass = cmdbuf->state.pass;
+    struct tu_cs *cs = pass ? &cmdbuf->draw_cs : &cmdbuf->cs;
+ 
+-   struct tu_cs *epilogue_cs = &cmdbuf->cs;
+-   if (pass)
+-      /* Technically, queries should be tracked per-subpass, but here we track
+-       * at the render pass level to simply the code a bit. This is safe
+-       * because the only commands that use the available bit are
+-       * vkCmdCopyQueryPoolResults and vkCmdResetQueryPool, both of which
+-       * cannot be invoked from inside a render pass scope.
+-       */
+-      epilogue_cs = &cmdbuf->draw_epilogue_cs;
+-
+    uint64_t available_iova = query_available_iova(pool, query);
+    uint64_t begin_iova = occlusion_query_iova(pool, query, begin);
+    uint64_t result_iova = occlusion_query_iova(pool, query, result);
+@@ -1587,21 +1587,20 @@ emit_end_occlusion_query(struct tu_cmd_buffer *cmdbuf,
+       tu_cs_emit_qw(cs, begin_iova);
+ 
+       emit_counter_barrier<CHIP>(cs);
+-
+-      if (cmdbuf->device->physical_device->info->props.has_generic_clear) {
+-         /* If the next renderpass uses the same depth attachment, clears it
+-          * with generic clear - ZPASS_DONE may somehow read stale values that
+-          * are apparently invalidated by CCU_INVALIDATE_DEPTH.
+-          * See dEQP-VK.fragment_operations.early_fragment.sample_count_early_fragment_tests_depth_*
+-          */
+-         tu_emit_event_write<CHIP>(cmdbuf, epilogue_cs,
+-                                   FD_CCU_INVALIDATE_DEPTH);
+-      }
+    }
+ 
+-   tu_cs_emit_pkt7(epilogue_cs, CP_MEM_WRITE, 4);
+-   tu_cs_emit_qw(epilogue_cs, available_iova);
+-   tu_cs_emit_qw(epilogue_cs, 0x1);
++   if (pass)
++      /* Technically, queries should be tracked per-subpass, but here we track
++       * at the render pass level to simply the code a bit. This is safe
++       * because the only commands that use the available bit are
++       * vkCmdCopyQueryPoolResults and vkCmdResetQueryPool, both of which
++       * cannot be invoked from inside a render pass scope.
++       */
++      cs = &cmdbuf->draw_epilogue_cs;
++
++   tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
++   tu_cs_emit_qw(cs, available_iova);
++   tu_cs_emit_qw(cs, 0x1);
+ 
+    cmdbuf->state.occlusion_query_may_be_running = false;
+    cmdbuf->state.dirty |= TU_CMD_DIRTY_DISABLE_FS | TU_CMD_DIRTY_LRZ;
 diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
 index 0c79d5db7ab..63795b08d94 100644
 --- a/src/freedreno/vulkan/tu_shader.cc

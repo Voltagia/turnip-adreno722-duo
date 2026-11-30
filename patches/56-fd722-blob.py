@@ -23,15 +23,18 @@ Corrections based on analysis of 116 .rd cmdstream traces and KGSL kernel IOCTLs
    buffer on the second SP (UCHE faults / GPU hangs).
 4. Keep REG_A6XX_RB_RBP_CNTL = 0 as in the upstream A730 table, so the
    register is still initialised now that A722 has its own table.
-5. Set has_lpac = False and enable_tp_ubwc_flag_hint = False via GPUProps (so
-   tu_cmd_buffer.cc does not OR 0x40000 back into REG_A6XX_TPL1_DBG_ECO_CNTL1).
+5. Set has_lpac = False via GPUProps. enable_tp_ubwc_flag_hint keeps the
+   a7xx_gen1 default (True), so tu_cmd_buffer.cc ORs 0x40000 into
+   REG_A6XX_TPL1_DBG_ECO_CNTL1 as in v5.1. v6.0-v7.6 turned it off to match the
+   blob's 0x700; v7.7 turns it back on for texture reads of UBWC images, which
+   29-tu-z-mutable-ubwc.py makes common again.
 
 Run from the Mesa source root. Idempotent and safe to rerun.
 """
 import sys
 
 NAME = "56-fd722-blob.py"
-SUMMARY = "FD722: a722_raw_magic_regs (TPL1 0x03000000/0x700, SP chicken 0x400/0x01400400/0x10, eco regs), highest_bank_bit=15, has_lpac=False, enable_tp_ubwc_flag_hint=False"
+SUMMARY = "FD722: a722_raw_magic_regs (TPL1 0x03000000/0x700, SP chicken 0x400/0x01400400/0x10, eco regs), highest_bank_bit=15, has_lpac=False"
 
 DEVICES = "src/freedreno/common/freedreno_devices.py"
 
@@ -95,7 +98,7 @@ NEW_A722_BLOCK_OCT = """add_gpus([
         GPUId(chip_id=0xffff43020100, name="Adreno (TM) 722"),
     ], A6xxGPUInfo(
         CHIP.A7XX,
-        [a7xx_base, a7xx_gen1, GPUProps(has_lpac = False, enable_tp_ubwc_flag_hint = False)],
+        [a7xx_base, a7xx_gen1, GPUProps(has_lpac = False)],
         num_ccu = 2,
         tile_align_w = 64,
         tile_align_h = 16,
