@@ -56,7 +56,16 @@ def patch_description(path):
 
     if path.suffix in (".patch", ".diff"):
         m = re.search(r"^Subject:\s*(?:\[[^\]]*\]\s*)?(.+)$", text, re.M)
-        return m.group(1).strip() if m else ""
+        if m:
+            return m.group(1).strip()
+        # Plain description above the diff (no mail header).
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith(("diff ", "--- ", "+++ ", "From ")):
+                break
+            if line:
+                return line.rstrip(".")
+        return ""
 
     if path.suffix == ".py":
         m = re.search(r'^\s*(?:"""|\'\'\')\s*\n?\s*(.+)$', text, re.M)
@@ -231,11 +240,14 @@ def main():
     lines = []
     add = lines.append
 
-    add("> Experimental build based on Mesa (main branch).")
-    add("> Not officially supported - do **not** report issues to Mesa upstream.")
-    add("")
-    add("## Support")
-    add("- Need help? https://t.me/vauzi_17")
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    pinned = re.fullmatch(r"[0-9a-f]{40}", info.get("MESA_REF", "")) is not None
+    add("> Turnip (Mesa Vulkan) build for the **Retroid Pocket Duo (Adreno 722)**,"
+        + (f" built from pinned Mesa commit `{mesa_commit[:12]}`." if pinned
+           else f" built from Mesa `{info.get('MESA_REF', 'main')}`."))
+    add("> Not an official Mesa release - do **not** report issues to Mesa upstream.")
+    if repo:
+        add(f"> Problems with this build: https://github.com/{repo}/issues")
     add("")
     add("---")
     add("")
@@ -249,7 +261,8 @@ def main():
     if notes_file.exists():
         add(notes_file.read_text().strip())
     if not changes and not notes_file.exists():
-        add("- Synced with the latest Mesa main branch")
+        add("- Rebuilt from the same patch set" if pinned
+            else "- Synced with the latest Mesa main branch")
     add("")
 
     add("## Build Info")
@@ -293,6 +306,11 @@ def main():
         for name in glibc_only:
             desc = patch_description(PATCH_DIR / name)
             add(f"- `{Path(name).name}`" + (f" - {desc}" if desc else ""))
+    checks = [n for n, s in read_patch_log("base") if s == "no-change"]
+    if checks:
+        add("")
+        add("Checked, nothing to change on this Mesa commit: "
+            + ", ".join(f"`{n}`" for n in checks))
     if base or any(extras.values()) or glibc_only:
         add("")
 
@@ -320,16 +338,19 @@ def main():
                 add("")
         add("")
 
-    add("## GPU Support")
-    add("Supports all GPUs currently supported by Mesa, including Adreno 6xx, 7xx, and 8xx series.")
-    add("For the complete and up-to-date device list, see:")
-    add(f"{MESA_WEB}/-/blob/main/src/freedreno/common/freedreno_devices.py")
+    add("## Target Device")
+    add("Built and tuned for the Retroid Pocket Duo (Adreno 722, chip id 0x43020100)."
+        " The A722-specific patches only touch that GPU's entry, so other Adreno GPUs"
+        " will load the driver, but it is not tested on them.")
     add("")
     add("## Notes")
-    add("- Graphics issues may still occur depending on the game or emulator.")
-    add("- Performance and compatibility vary by device, firmware, emulator version, and game.")
-    add("- Recommended memory mode: **sysmem** (`TU_DEBUG=sysmem`).")
-    add("- Experimental build.")
+    add("- Sysmem rendering is already the default (`tu_autotune` PREFER_SYSMEM), so no"
+        " `TU_DEBUG=sysmem` is needed. To try the upstream heuristic instead:"
+        " `adb shell setprop debug.mesa.tu_autotune_algo bandwidth`.")
+    add("- The standard build turns the KGSL GPU governor off while the emulator has a"
+        " queue open. If the emulator is killed, the governor can stay off until reboot."
+        " The `-p1` build boosts clocks per GPU context instead, which should end with the emulator.")
+    add("- Graphics issues may still occur depending on the game, emulator version and firmware.")
     if glibc:
         add("- The `.tzst` is a glibc build with X11 presentation, for Winlator and similar"
             " containers. Extract it into the rootfs. The ICD file points to"
