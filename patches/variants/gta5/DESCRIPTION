@@ -1,1 +1,1 @@
--mixed A/B test: -mixed with a730_raw_magic_regs, upstream mutable/BGRA, UBWC swapchain off, upstream sample-interp, VB dedup off, and upstream A722 HBB/lpac (keeping num_ccu=2). Used to isolate Super Mario 3D World UI box flicker vs faux123.
+-mixed for FivePocket (GTA V): the same build as -mixed, but the Turnip-Z texture fast path (nearest mip filter, no anisotropy, +0.45 LOD bias) is off by default. Meant to fix black tiles on water and when looking outside from an interior. Option: TU_Z_TEXFAST=1 brings back the -mixed behaviour.
