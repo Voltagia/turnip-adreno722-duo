@@ -9,7 +9,7 @@ on:
         description: 'Release version. This fork has no N.N tags to count from, so keep it set.'
         required: false
         type: string
-        default: '7.15'
+        default: '7.17'
       changes:
         description: 'Changes for the release notes, separated by ";" (optional)'
         required: false
@@ -21,10 +21,10 @@ on:
         type: string
         default: '74920caaa0bed55313e7af00036c61515621913b'
       variants:
-        description: '"base mixed" = standard build + -mixed (default). "all" = standard build + every patches/variants/* folder (also p1, lrz), e.g. "base" / "base p1", or "none" for no Turnip build'
+        description: '"base mixed gta5" = standard build + -mixed + -gta5 (default). "all" = standard build + every patches/variants/* folder (also p1, lrz), e.g. "base" / "base p1", or "none" for no Turnip build'
         required: false
         type: string
-        default: 'base mixed'
+        default: 'base mixed gta5'
       glibc:
         description: 'Also build the experimental glibc (Winlator) .tzst'
         required: false

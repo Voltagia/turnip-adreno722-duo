@@ -1,0 +1,1 @@
+-mixed for FivePocket (GTA V): the same build as -mixed, but the Turnip-Z texture fast path (nearest mip filter, no anisotropy, +0.45 LOD bias) is off by default. Meant to fix black tiles on water and when looking outside from an interior. Option: TU_Z_TEXFAST=1 brings back the -mixed behaviour.
