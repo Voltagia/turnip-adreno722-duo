@@ -1,1 +1,1 @@
--mixed A/B test: -mixed with upstream a730_raw_magic_regs + upstream MUTABLE_FORMAT handling (TU_Z_MUTABLE=0, TU_Z_BGRA_SWAP=false). Used to test whether turning off mutable UBWC/BGRA swap stops the semi-transparent UI box flickering in Super Mario 3D World.
+-mixed A/B test: -mixed with a730_raw_magic_regs, upstream mutable/BGRA, UBWC swapchain off, upstream sample-interp, VB dedup off, and upstream A722 HBB/lpac (keeping num_ccu=2). Used to isolate Super Mario 3D World UI box flicker vs faux123.
