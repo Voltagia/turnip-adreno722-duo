@@ -1,1 +1,1 @@
--mixed A/B test: identical to -mixed except Adreno 722 uses upstream a730_raw_magic_regs instead of a722_raw_magic_regs (keeping num_ccu=2, HBB=15, has_lpac=False, and TU_Z_TEXFAST on). Used to test whether a722_raw_magic_regs causes opaque UI boxes in Super Mario 3D World.
+-mixed A/B test: -mixed with upstream a730_raw_magic_regs + upstream MUTABLE_FORMAT handling (TU_Z_MUTABLE=0, TU_Z_BGRA_SWAP=false). Used to test whether turning off mutable UBWC/BGRA swap stops the semi-transparent UI box flickering in Super Mario 3D World.
