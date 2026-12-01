@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""-mixed variant: one cache flush + WFI for all render-pass-start sysmem clears.
+"""Both builds: one cache flush + WFI for all render-pass-start sysmem clears.
 
 Upstream clears each attachment at the start of a sysmem pass with a 2D blit
 and then, per attachment, cleans CCU color (and depth) and waits for the GPU to
@@ -26,7 +26,7 @@ CLEAR = "src/freedreno/vulkan/tu_clear_blit.cc"
 CB = "src/freedreno/vulkan/tu_cmd_buffer.cc"
 
 HELPER = '''
-/* Duo fork (-mixed): see 81-tu-z-batch-pass-start-clears.py. */
+/* Duo fork: see 60-tu-z-batch-pass-start-clears.py. */
 DEBUG_GET_ONCE_BOOL_OPTION(tu_z_batch_clears, "TU_Z_BATCH_CLEARS", true)
 #define tu_z_batch_clears() debug_get_option_tu_z_batch_clears()
 '''
@@ -44,7 +44,7 @@ CLEAR_OLD = '''   if (vk_format_is_depth_or_stencil(attachment->format)) {
 }
 TU_GENX(tu_clear_sysmem_attachment);
 '''
-CLEAR_NEW = '''   /* Duo fork (-mixed): the caller flushes once for all pass-start clears. */
+CLEAR_NEW = '''   /* Duo fork: the caller flushes once for all pass-start clears. */
    if (tu_z_batch_clears())
       return;
 
@@ -80,7 +80,7 @@ LOOP_NEW = '''   bool cleared_color = false, cleared_ds = false;
       }
    }
 
-   /* Duo fork (-mixed): one flush + WFI for all of the clears above. */
+   /* Duo fork: one flush + WFI for all of the clears above. */
    if (tu_z_batch_clears() && (cleared_color || cleared_ds)) {
       tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_CLEAN_COLOR);
       if (cleared_ds) {
