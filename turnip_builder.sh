@@ -346,15 +346,6 @@ build_variant(){
 	export BUILD_VARIANT="$variant"
 	apply_patch_dir "$PATCH_DIR" "$patchlog"
 	if [ "$variant" != "base" ]; then
-		# A variant folder may hold a BASE file naming another variant whose
-		# patches go first (e.g. gta5 is -mixed plus its own patches).
-		local base_variant=""
-		if [ -f "$PATCH_DIR/variants/$variant/BASE" ]; then
-			base_variant="$(tr -d '[:space:]' < "$PATCH_DIR/variants/$variant/BASE")"
-			[ -d "$PATCH_DIR/variants/$base_variant" ] || die "variant '$variant': BASE names missing variant '$base_variant'"
-			[ -f "$PATCH_DIR/variants/$base_variant/BASE" ] && die "variant '$variant': BASE variant '$base_variant' has a BASE of its own"
-			apply_patch_dir "$PATCH_DIR/variants/$base_variant" "$patchlog"
-		fi
 		apply_patch_dir "$PATCH_DIR/variants/$variant" "$patchlog"
 	fi
 	if [ "$BUILD_TARGET" = "glibc" ]; then

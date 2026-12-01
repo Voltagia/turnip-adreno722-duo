@@ -1,1 +1,0 @@
--mixed for FivePocket (GTA V): the same build as -mixed, but images that a game views in several formats (MUTABLE_FORMAT) go back to upstream handling (linear, no UBWC) and the Turnip-Z BGRA swap is off. Meant to fix black tiles on water. Options: TU_Z_MUTABLE=2 and TU_Z_BGRA_SWAP=1 bring back the -mixed behaviour.
