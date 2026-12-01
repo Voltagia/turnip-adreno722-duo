@@ -27,14 +27,8 @@ CB = "src/freedreno/vulkan/tu_cmd_buffer.cc"
 
 HELPER = '''
 /* Duo fork (-mixed): see 81-tu-z-batch-pass-start-clears.py. */
-static bool
-tu_z_batch_clears(void)
-{
-   static int v = -1;
-   if (v < 0)
-      v = debug_get_bool_option("TU_Z_BATCH_CLEARS", true);
-   return v;
-}
+DEBUG_GET_ONCE_BOOL_OPTION(tu_z_batch_clears, "TU_Z_BATCH_CLEARS", true)
+#define tu_z_batch_clears() debug_get_option_tu_z_batch_clears()
 '''
 
 CLEAR_OLD = '''   if (vk_format_is_depth_or_stencil(attachment->format)) {

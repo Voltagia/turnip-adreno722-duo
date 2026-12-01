@@ -21,8 +21,10 @@ its constants. Their source is not public; this re-implements that logic on
 
 Only on the Adreno 722: chip_id 0x43020100 in the low 32 bits (Mesa also
 lists 0xffff43020100, any upper 16 bits). TU_Z_MIXED=0 turns the A722 rules
-off (autotune stays BANDWIDTH); TU_Z_MIXED_MAX_TILES (default 25, sysmem at
->= this) and TU_Z_MIXED_MAX_VERTS_X_BINS (default 16000000) tune them.
+off (autotune stays BANDWIDTH); TU_Z_MIXED_TILES (default 25, sysmem at >= this)
+and TU_Z_MIXED_VXB (vertices x tiles, default 16000000) tune them. On Android
+each also works as a property: adb shell setprop debug.mesa.tu.z.mixed.tiles 20
+(Mesa lowercases the name and turns '_' into '.').
 
 Run from the Mesa source root. All edits are applied or none.
 """
@@ -36,37 +38,36 @@ CB = "src/freedreno/vulkan/tu_cmd_buffer.cc"
 
 HELPERS = r'''
 /* Duo fork (-mixed variant): faux123's A722 rules, see
- * patches/variants/mixed/80-tu-z-mixed-faux-a722.py.
+ * patches/variants/mixed/80-tu-z-mixed-faux-a722.py. Option names are short
+ * enough for Android properties (debug.mesa.tu.z.mixed..., 31 chars max).
  */
+DEBUG_GET_ONCE_BOOL_OPTION(tu_z_mixed, "TU_Z_MIXED", true)
+DEBUG_GET_ONCE_NUM_OPTION(tu_z_mixed_tiles, "TU_Z_MIXED_TILES", 25)
+DEBUG_GET_ONCE_NUM_OPTION(tu_z_mixed_vxb, "TU_Z_MIXED_VXB", 16000000)
+
 static bool
 tu_z_mixed_a722(const struct tu_cmd_buffer *cmd)
 {
-   static int enabled = -1;
-   if (enabled < 0)
-      enabled = debug_get_bool_option("TU_Z_MIXED", true);
    /* Mesa lists the A722 as 0x43020100 and 0xffff43020100 (any upper 16 bits),
     * so compare the low 32 bits only.
     */
-   return enabled &&
+   return debug_get_option_tu_z_mixed() &&
           (cmd->device->physical_device->dev_id.chip_id & 0xffffffffull) == 0x43020100;
 }
 
 static const char *
 tu_z_mixed_veto(struct tu_cmd_buffer *cmd)
 {
-   static int64_t max_tiles = -1, max_vxb = -1;
-   if (max_tiles < 0)
-      max_tiles = debug_get_num_option("TU_Z_MIXED_MAX_TILES", 25);
-   if (max_vxb < 0)
-      max_vxb = debug_get_num_option("TU_Z_MIXED_MAX_VERTS_X_BINS", 16000000);
+   const uint64_t max_tiles = (uint64_t) debug_get_option_tu_z_mixed_tiles();
+   const uint64_t max_vxb = (uint64_t) debug_get_option_tu_z_mixed_vxb();
 
    const struct tu_render_pass *pass = cmd->state.pass;
    const struct tu_vsc_config *vsc = tu_vsc_config(cmd, cmd->state.tiling);
    uint64_t tiles = (uint64_t) vsc->tile_count.width * vsc->tile_count.height;
 
-   if (tiles >= (uint64_t) max_tiles)
+   if (tiles >= max_tiles)
       return "A722 bin cap";
-   if (tiles && cmd->state.rp.duo_vertex_count * tiles > (uint64_t) max_vxb)
+   if (tiles && cmd->state.rp.duo_vertex_count * tiles > max_vxb)
       return "A722 vertices x bins";
 
    bool keep = false;
