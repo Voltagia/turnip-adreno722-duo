@@ -1,1 +1,1 @@
--mixed for FivePocket (GTA V): the same build as -mixed, but the Turnip-Z texture fast path (nearest mip filter, no anisotropy, +0.45 LOD bias) is off by default. Meant to fix black tiles on water and when looking outside from an interior. Option: TU_Z_TEXFAST=1 brings back the -mixed behaviour.
+-mixed A/B test: identical to -mixed except Adreno 722 uses upstream a730_raw_magic_regs instead of a722_raw_magic_regs (keeping num_ccu=2, HBB=15, has_lpac=False, and TU_Z_TEXFAST on). Used to test whether a722_raw_magic_regs causes opaque UI boxes in Super Mario 3D World.
