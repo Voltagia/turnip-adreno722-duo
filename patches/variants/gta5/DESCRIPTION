@@ -1,1 +1,1 @@
--mixed + GTA V diagnostic A/B test (TU_DEBUG_FLUSHALL | TU_DEBUG_SYNCDRAW + tu_dont_care_as_load=True)
+-mixed + GTA V final ir3 compiler diagnostic test (NOFP16 | NOPREAMBLE | NOUBOOPT | NOALIASTEX | NOALIASRT | FULLSYNC)
