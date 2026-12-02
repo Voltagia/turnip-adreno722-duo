@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""FD722: register tuning and hardware properties for Adreno 722 from Qualcomm blob analysis (chip_id 0x43020100).
+"""FD722: hardware properties for Adreno 722 (chip_id 0x43020100).
+
+v7.19+: the A722 uses the upstream a730_raw_magic_regs again. The blob-derived
+a722_raw_magic_regs table below (item 1) made semi-transparent UI boxes opaque
+in Super Mario 3D World + Bowser's Fury (and is the suspected cause of the GTA V
+black tiles); switching only this table back fixed it on the device. The table
+is kept in this file for reference but is no longer written into Mesa.
+Items 2, 3 and 5 still apply; item 4 is covered by the A730 table.
 
 Corrections based on analysis of 116 .rd cmdstream traces and KGSL kernel IOCTLs:
 1. Define dedicated a722_raw_magic_regs to replace erroneous aliasing to a730_raw_magic_regs.
@@ -34,7 +41,7 @@ Run from the Mesa source root. Idempotent and safe to rerun.
 import sys
 
 NAME = "56-fd722-blob.py"
-SUMMARY = "FD722: a722_raw_magic_regs (TPL1 0x03000000/0x700, SP chicken 0x400/0x01400400/0x10, eco regs), highest_bank_bit=15, has_lpac=False"
+SUMMARY = "FD722: upstream a730_raw_magic_regs, num_ccu=2, highest_bank_bit=15, has_lpac=False"
 
 DEVICES = "src/freedreno/common/freedreno_devices.py"
 
@@ -109,17 +116,21 @@ NEW_A722_BLOCK_OCT = """add_gpus([
         wave_granularity = 2,
         fibers_per_sp = 128 * 2 * 16,
         highest_bank_bit = 15,
-        raw_magic_regs = a722_raw_magic_regs,
+        raw_magic_regs = a730_raw_magic_regs,
     ))"""
 
 NEW_A722_BLOCK_AUG = NEW_A722_BLOCK_OCT.replace(
-    "        raw_magic_regs = a722_raw_magic_regs,\n",
-    "        magic_regs = a730_magic_regs,\n        raw_magic_regs = a722_raw_magic_regs,\n",
+    "        raw_magic_regs = a730_raw_magic_regs,\n",
+    "        magic_regs = a730_magic_regs,\n        raw_magic_regs = a730_raw_magic_regs,\n",
 )
 
 
+def already_applied(s):
+    return NEW_A722_BLOCK_OCT in s or NEW_A722_BLOCK_AUG in s
+
+
 def apply_devices(s):
-    if "a722_raw_magic_regs" in s and "raw_magic_regs = a722_raw_magic_regs" in s:
+    if already_applied(s):
         return s, None
 
     if "a722_raw_magic_regs = [\n" in s:
@@ -139,10 +150,8 @@ def apply_devices(s):
     end += 6  # include '    ))'
 
     uses_magic_regs_dict = "magic_regs = a730_magic_regs," in s[start:end]
-    if uses_magic_regs_dict:
-        replacement = MAGIC_BLOCK_AUG + NEW_A722_BLOCK_AUG
-    else:
-        replacement = MAGIC_BLOCK_OCT + NEW_A722_BLOCK_OCT
+    # MAGIC_BLOCK_OCT / MAGIC_BLOCK_AUG (the a722 table) are no longer written.
+    replacement = NEW_A722_BLOCK_AUG if uses_magic_regs_dict else NEW_A722_BLOCK_OCT
     s = s[:start] + replacement + s[end:]
     return s, None
 
@@ -154,7 +163,7 @@ def main():
         print(f"{NAME}: WARNING cannot read {DEVICES}: {e}; skipped")
         return 0
 
-    if "a722_raw_magic_regs" in s and "raw_magic_regs = a722_raw_magic_regs" in s:
+    if already_applied(s):
         print(f"{NAME}: already applied")
         return 0
 
