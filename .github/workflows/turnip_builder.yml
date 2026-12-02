@@ -35,6 +35,11 @@ on:
         required: false
         type: boolean
         default: false
+      common_patches:
+        description: 'A/B builds: apply only these top-level patches (space separated file names). Empty = all.'
+        required: false
+        type: string
+        default: ''
       release:
         description: 'Publish a GitHub release (off = build and upload artifacts only)'
         required: false
@@ -175,6 +180,7 @@ jobs:
       BUILD_TARGET: android
       MESA_REF: ${{ needs.prepare.outputs.mesa_commit }}
       BUILD_VARIANTS: ${{ inputs.variants || 'all' }}
+      COMMON_PATCHES: ${{ inputs.common_patches || '' }}
       NDK_VERSION: android-ndk-r29
       # The runner image sets ANDROID_NDK_HOME to its own NDK; clear it so
       # the build always uses NDK_VERSION.
@@ -300,6 +306,7 @@ jobs:
       BUILD_TARGET: glibc
       MESA_REF: ${{ needs.prepare.outputs.mesa_commit }}
       BUILD_VARIANTS: ${{ inputs.variants || 'all' }}
+      COMMON_PATCHES: ${{ inputs.common_patches || '' }}
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 1G
     steps:

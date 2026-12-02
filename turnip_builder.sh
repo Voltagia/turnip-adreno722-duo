@@ -24,6 +24,9 @@
 #   BUILD_VARIANTS    Which builds to make: "all" (default), or a space
 #                     separated list such as "base" or "base lf"
 #   PATCH_DIR         Patch folder          (default: ./patches)
+#   COMMON_PATCHES    Only apply these top-level patches (space separated file
+#                     names, e.g. "56-fd722-blob.py 57-fd722-duo.py") instead of
+#                     all of them. For A/B builds; variant folders still apply.
 #   OUT_DIR           Output folder         (default: ./out)
 #   ANDROID_NDK_HOME  Use an existing NDK instead of downloading NDK_VERSION
 #   NDK_VERSION       NDK to download       (default: android-ndk-r29)
@@ -62,6 +65,7 @@ BUILD_VERSION="${BUILD_VERSION:-}"
 MESA_REPO="${MESA_REPO:-https://gitlab.freedesktop.org/mesa/mesa}"
 MESA_REF="${MESA_REF:-main}"
 BUILD_VARIANTS="${BUILD_VARIANTS:-all}"
+COMMON_PATCHES="${COMMON_PATCHES:-}"
 PATCH_DIR="${PATCH_DIR:-$rootdir/patches}"
 OUT_DIR="${OUT_DIR:-$rootdir/out}"
 NDK_VERSION="${NDK_VERSION:-android-ndk-r29}"
@@ -283,6 +287,12 @@ apply_patch_dir(){
 
 	for f in "${files[@]}"; do
 		name="${f#"$PATCH_DIR"/}"
+		# COMMON_PATCHES limits the top-level patch folder to the listed files.
+		if [ -n "$COMMON_PATCHES" ] && [ "$dir" = "$PATCH_DIR" ] &&
+		   [[ " $COMMON_PATCHES " != *" ${f##*/} "* ]]; then
+			echo "---- Skipping $name (not in COMMON_PATCHES)"
+			continue
+		fi
 		echo "---- Applying $name"
 		before="$(tree_state)"
 		case "$f" in
