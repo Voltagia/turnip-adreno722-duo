@@ -42,13 +42,10 @@ tu_gta5_sanitize_fs_nan(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return false;
 
    b->cursor = nir_before_instr(&intr->instr);
-   bool old_exact = b->exact;
-   b->exact = true;
    nir_def *zero = nir_imm_zero(b, val->num_components, val->bit_size);
    nir_def *diff = nir_fsub(b, val, val);
    nir_def *finite = nir_feq(b, diff, zero);
    nir_def *clean = nir_bcsel(b, finite, val, zero);
-   b->exact = old_exact;
 
    nir_src_rewrite(&intr->src[0], clean);
    return true;
