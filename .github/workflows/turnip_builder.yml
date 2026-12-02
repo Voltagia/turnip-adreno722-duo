@@ -131,14 +131,14 @@ jobs:
 
         # Both build jobs use this exact commit, so the zip and the tzst
         # always come from the same Mesa even if main moves during the run.
-        refs=$(git ls-remote "$MESA_REPO" "refs/heads/${MESA_REF}" "refs/tags/${MESA_REF}" "refs/tags/${MESA_REF}^{}")
-        # For an annotated tag, take the commit it points to (the ^{} line).
-        mesa_commit=$(awk '$2 ~ /\^\{\}$/ {print $1}' <<< "$refs")
-        [ -n "$mesa_commit" ] || mesa_commit=$(awk 'NR == 1 {print $1}' <<< "$refs")
-        if [ -z "$mesa_commit" ]; then
-          if [[ "$MESA_REF" =~ ^[0-9a-f]{40}$ ]]; then
-            mesa_commit="$MESA_REF"
-          else
+        if [[ "$MESA_REF" =~ ^[0-9a-f]{40}$ ]]; then
+          mesa_commit="$MESA_REF"
+        else
+          refs=$(git ls-remote "$MESA_REPO" "refs/heads/${MESA_REF}" "refs/tags/${MESA_REF}" "refs/tags/${MESA_REF}^{}")
+          # For an annotated tag, take the commit it points to (the ^{} line).
+          mesa_commit=$(awk '$2 ~ /\^\{\}$/ {print $1}' <<< "$refs")
+          [ -n "$mesa_commit" ] || mesa_commit=$(awk 'NR == 1 {print $1}' <<< "$refs")
+          if [ -z "$mesa_commit" ]; then
             echo "::error::Mesa ref '${MESA_REF}' not found. Use a branch, a tag or a full 40-character commit hash."
             exit 1
           fi
@@ -205,6 +205,12 @@ jobs:
         path: turnip_workdir/${{ env.NDK_VERSION }}
         key: ndk-${{ env.NDK_VERSION }}
 
+    - name: Cache Mesa source
+      uses: actions/cache@v4
+      with:
+        path: turnip_workdir/mesa-cache
+        key: mesa-src-${{ needs.prepare.outputs.mesa_commit }}
+
     - name: Cache ccache
       uses: actions/cache@v4
       with:
@@ -260,6 +266,12 @@ jobs:
       with:
         path: turnip_workdir/${{ env.NDK_VERSION }}
         key: ndk-${{ env.NDK_VERSION }}
+
+    - name: Cache Mesa source
+      uses: actions/cache@v4
+      with:
+        path: turnip_workdir/mesa-cache
+        key: mesa-src-${{ needs.prepare.outputs.mesa_commit }}
 
     - name: Cache ccache
       uses: actions/cache@v4

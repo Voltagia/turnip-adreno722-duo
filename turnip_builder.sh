@@ -207,14 +207,34 @@ prepare_ndk(){
 clone_mesa(){
 	echo "Fetching Mesa $MESA_REF from $MESA_REPO ..."
 	rm -rf "$srcdir"
-	git init -q "$srcdir"
-	git -C "$srcdir" remote add origin "$MESA_REPO"
-	# Fetching by name works for branches, tags and full commit hashes alike.
-	git -C "$srcdir" fetch -q --depth=1 origin "$MESA_REF"
-	git -C "$srcdir" -c advice.detachedHead=false checkout -q FETCH_HEAD
-
-	MESA_COMMIT="$(git -C "$srcdir" rev-parse HEAD)"
-	MESA_COMMIT_DATE="$(git -C "$srcdir" log -1 --format=%cs HEAD)"
+	local repo_base="${MESA_REPO%.git}"
+	local cache_dir="${MESA_CACHE_DIR:-$workdir/mesa-cache}"
+	local tarball="$cache_dir/mesa-$MESA_REF.tar.gz"
+	if [[ "$MESA_REF" =~ ^[0-9a-f]{40}$ ]] && [[ "$repo_base" == https://gitlab.freedesktop.org/* ]]; then
+		mkdir -p "$cache_dir" "$srcdir"
+		if [ ! -s "$tarball" ]; then
+			local archive_url="$repo_base/-/archive/$MESA_REF/mesa-$MESA_REF.tar.gz"
+			echo "Downloading Mesa tarball from $archive_url ..."
+			curl -fSL --retry 5 --retry-delay 5 --connect-timeout 30 --max-time 300 -o "$tarball.tmp" "$archive_url"
+			mv "$tarball.tmp" "$tarball"
+		else
+			echo "Using cached Mesa tarball: $tarball"
+		fi
+		tar -xzf "$tarball" --strip-components=1 -C "$srcdir"
+		git init -q "$srcdir"
+		git -C "$srcdir" -c user.name=builder -c user.email=builder@local add -A
+		git -C "$srcdir" -c user.name=builder -c user.email=builder@local commit -q -m "Mesa $MESA_REF"
+		MESA_COMMIT="$MESA_REF"
+		MESA_COMMIT_DATE="$(date -u -r "$srcdir/VERSION" +%Y-%m-%d 2>/dev/null || date -u +%Y-%m-%d)"
+	else
+		git init -q "$srcdir"
+		git -C "$srcdir" remote add origin "$MESA_REPO"
+		# Fetching by name works for branches, tags and full commit hashes alike.
+		git -C "$srcdir" fetch -q --depth=1 origin "$MESA_REF"
+		git -C "$srcdir" -c advice.detachedHead=false checkout -q FETCH_HEAD
+		MESA_COMMIT="$(git -C "$srcdir" rev-parse HEAD)"
+		MESA_COMMIT_DATE="$(git -C "$srcdir" log -1 --format=%cs HEAD)"
+	fi
 	MESA_VERSION="$(tr -d '[:space:]' < "$srcdir/VERSION")"
 
 	local header="$srcdir/include/vulkan/vulkan_core.h" vk_patch vk_major_minor
