@@ -1,0 +1,846 @@
+Backports from ARMSX2 Turnip (okkyun7-cmd/armsx2-turnip, Brian Degenhardt) (v7.25)
+
+- e5d378fd tu: allocate uncached host-visible memory as cached-coherent on the Adreno 722
+- bb623d1f tu: restore the a7xx RB clear/buffer/CCU registers when switching back into a command buffer
+- 11b07b94 tu: skip the a7xx register restore on KGSL chip id 0x43050a00
+- 24506fa6 tu: skip the a7xx register restore on KGSL chip id 0x07030002
+- 1d056a81 vulkan/runtime: skip the rasterization and stencil copy when nothing would change
+- 78fd025a vulkan/runtime: skip more unchanged groups in the dynamic state copy
+- a6d19d49 tu: keep the BOs a command stream grew across a reset
+- 92c9079a tu: re-emit a draw state the previous pipeline held statically
+- ac074971 tu: test depth early for a depth-writing shader with a safe direction, without LRZ
+
+(README.ARMSX2.md hunks dropped)
+
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+index 27cdce4dc57..e140e5f452c 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -1956,7 +1956,7 @@ r3d_setup(struct tu_cmd_buffer *cmd,
+       tu_cs_emit_regs(cs, RB_CNTL(CHIP, .buffers_location = BUFFERS_IN_SYSMEM));
+ 
+       if (CHIP >= A7XX) {
+-         tu_cs_emit_regs(cs, RB_BUFFER_CNTL(CHIP,
++         struct tu_reg_value buffer_cntl = RB_BUFFER_CNTL(CHIP,
+             .z_sysmem = true,
+             .s_sysmem = true,
+             .rt0_sysmem = true,
+@@ -1967,7 +1967,11 @@ r3d_setup(struct tu_cmd_buffer *cmd,
+             .rt5_sysmem = true,
+             .rt6_sysmem = true,
+             .rt7_sysmem = true,
+-         ));
++         );
++         if (CHIP == A7XX)
++            tu7_rb_shadow_write(cs, TU7_RB_SHADOW_BUFFER_CNTL, (uint32_t) buffer_cntl.value);
++         tu_cs_emit_pkt4(cs, buffer_cntl.reg, 1);
++         tu_cs_emit(cs, (uint32_t) buffer_cntl.value);
+       }
+    }
+ 
+@@ -4416,8 +4420,8 @@ clear_image_event_blit(struct tu_cmd_buffer *cmd,
+ 
+    struct tu_cs *cs = &cmd->cs;
+ 
+-   tu_cs_emit_regs(cs,
+-                   RB_CLEAR_TARGET(A7XX, .clear_mode = CLEAR_MODE_SYSMEM));
++   tu7_emit_shadowed_rb_reg(cs, TU7_RB_SHADOW_CLEAR_TARGET,
++                            RB_CLEAR_TARGET(A7XX, .clear_mode = CLEAR_MODE_SYSMEM));
+ 
+    tu_cs_emit_pkt4(cs, REG_A6XX_RB_RESOLVE_CNTL_0, 1);
+    tu_cs_emit(cs, 0);
+@@ -6156,6 +6160,11 @@ store_3d_blit(struct tu_cmd_buffer *cmd,
+    cs->scratch_to_reg(GRAS_SC_BIN_CNTL(CHIP), tu_scratch(store_3d_blit.RB_CNTL), 1);
+ 
+    if (CHIP >= A7XX) {
++      /* The value saved above is the GMEM rendering one, 0: this only runs
++       * inside a GMEM render pass, which sets RB_BUFFER_CNTL to 0.
++       */
++      if (CHIP == A7XX)
++         tu7_rb_shadow_write(cs, TU7_RB_SHADOW_BUFFER_CNTL, 0);
+       cs->scratch_to_reg(RB_BUFFER_CNTL(CHIP), tu_scratch(store_3d_blit.RB_BUFFER_CNTL), 1);
+    }
+ }
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 4ca20bdf6e7..b2c7acdf761 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -740,14 +740,15 @@ emit_rb_ccu_cntl(struct tu_cs *cs, struct tu_device *dev, bool gmem)
+          .color_offset = cfg->color_ccu_offset,
+       ));
+    } else if (CHIP == A7XX) {
+-      tu_cs_emit_regs(cs, RB_CCU_CACHE_CNTL(CHIP,
+-         .depth_offset_hi = depth_offset_hi,
+-         .color_offset_hi = color_offset_hi,
+-         .depth_cache_size = static_cast<enum a6xx_ccu_cache_size>(cfg->depth_cache_fraction),
+-         .depth_offset = depth_offset,
+-         .color_cache_size = color_cache_size,
+-         .color_offset = color_offset
+-      ));
++      tu7_emit_shadowed_rb_reg(cs, TU7_RB_SHADOW_CCU_CACHE_CNTL,
++         RB_CCU_CACHE_CNTL(A7XX,
++            .depth_offset_hi = depth_offset_hi,
++            .color_offset_hi = color_offset_hi,
++            .depth_cache_size = static_cast<enum a6xx_ccu_cache_size>(cfg->depth_cache_fraction),
++            .depth_offset = depth_offset,
++            .color_cache_size = color_cache_size,
++            .color_offset = color_offset
++         ));
+    } else if (CHIP == A6XX) {
+       tu_cs_emit_regs(cs, RB_CCU_CNTL(CHIP,
+          .gmem_fast_clear_disable =
+@@ -1583,8 +1584,15 @@ template <chip CHIP>
+ static void
+ tu7_emit_tile_render_begin_regs(struct tu_cs *cs)
+ {
+-   tu_cs_emit_regs(cs, RB_BUFFER_CNTL(CHIP, 0x0));
+-   tu_cs_emit_regs(cs, RB_CLEAR_TARGET(CHIP, .clear_mode = CLEAR_MODE_GMEM));
++   if (CHIP == A7XX) {
++      tu7_emit_shadowed_rb_reg(cs, TU7_RB_SHADOW_BUFFER_CNTL,
++                               RB_BUFFER_CNTL(A7XX, 0x0));
++      tu7_emit_shadowed_rb_reg(cs, TU7_RB_SHADOW_CLEAR_TARGET,
++                               RB_CLEAR_TARGET(A7XX, .clear_mode = CLEAR_MODE_GMEM));
++   } else {
++      tu_cs_emit_regs(cs, RB_BUFFER_CNTL(CHIP, 0x0));
++      tu_cs_emit_regs(cs, RB_CLEAR_TARGET(CHIP, .clear_mode = CLEAR_MODE_GMEM));
++   }
+ }
+ 
+ /* Set always-identical registers used specifically for sysmem */
+@@ -1592,7 +1600,7 @@ template <chip CHIP>
+ static void
+ tu7_emit_sysmem_render_begin_regs(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+ {
+-   tu_cs_emit_regs(cs, RB_BUFFER_CNTL(CHIP,
++   struct tu_reg_value buffer_cntl = RB_BUFFER_CNTL(CHIP,
+       .z_sysmem = true,
+       .s_sysmem = true,
+       .rt0_sysmem = true,
+@@ -1603,9 +1611,19 @@ tu7_emit_sysmem_render_begin_regs(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+       .rt5_sysmem = true,
+       .rt6_sysmem = true,
+       .rt7_sysmem = true,
+-   ));
++   );
++   struct tu_reg_value clear_target =
++      RB_CLEAR_TARGET(CHIP, .clear_mode = CLEAR_MODE_SYSMEM);
+ 
+-   tu_cs_emit_regs(cs, RB_CLEAR_TARGET(CHIP, .clear_mode = CLEAR_MODE_SYSMEM));
++   if (CHIP == A7XX) {
++      tu7_emit_shadowed_rb_reg(cs, TU7_RB_SHADOW_BUFFER_CNTL, buffer_cntl);
++      tu7_emit_shadowed_rb_reg(cs, TU7_RB_SHADOW_CLEAR_TARGET, clear_target);
++   } else {
++      tu_cs_emit_pkt4(cs, buffer_cntl.reg, 1);
++      tu_cs_emit(cs, (uint32_t) buffer_cntl.value);
++      tu_cs_emit_pkt4(cs, clear_target.reg, 1);
++      tu_cs_emit(cs, (uint32_t) clear_target.value);
++   }
+ }
+ 
+ template <chip CHIP>
+@@ -2425,6 +2443,40 @@ tu_emit_bin_preamble(struct tu_device *dev, struct tu_cs *cs, bool bv)
+    }
+ }
+ 
++/* The a7xx switch-back amble: write back RB_CLEAR_TARGET, RB_BUFFER_CNTL and
++ * RB_CCU_CACHE_CNTL from the copies kept by tu7_emit_shadowed_rb_reg().
++ *
++ * The CP does not restore these registers when it switches back to this
++ * context in the middle of a command buffer. tu_emit_bin_preamble() rewrites
++ * them, but only after a switch at the end of a bin (CP_SET_MARKER with
++ * RM6_BIN_RENDER_END) with skipsaverestore. On an Adreno 722 under KGSL that
++ * preamble never runs: the CP switches to a higher priority context, such as
++ * SurfaceFlinger's GLES composition, inside the bins of a GMEM render pass,
++ * and the other context's values stay in these registers. RB_CLEAR_TARGET
++ * left in sysmem mode is the one that does the damage: the GMEM clears in the
++ * rest of the pass go to the attachment in memory instead of to the tile, and
++ * the pass comes out with its earlier bins holding the clear color or stale
++ * contents and only its last bin correct. This amble runs on every switch
++ * back into a command buffer, at any point, in GMEM and sysmem rendering
++ * alike.
++ *
++ * The copies are written from the command stream instead of being read from
++ * the registers on the way out: on the Adreno 722, CP_REG_TO_MEM in the
++ * switch-away amble reads all three as 0.
++ */
++static void
++tu7_emit_rb_regs_restore(struct tu_device *dev, struct tu_cs *cs)
++{
++   uint64_t va = dev->global_bo->iova + gb_offset(preempt_rb_regs);
++
++   cs->mem_to_reg(RB_CLEAR_TARGET(A7XX),
++                  va + 4 * TU7_RB_SHADOW_CLEAR_TARGET);
++   cs->mem_to_reg(RB_BUFFER_CNTL(A7XX),
++                  va + 4 * TU7_RB_SHADOW_BUFFER_CNTL);
++   cs->mem_to_reg(RB_CCU_CACHE_CNTL(A7XX),
++                  va + 4 * TU7_RB_SHADOW_CCU_CACHE_CNTL);
++}
++
+ VkResult
+ tu_init_bin_preamble(struct tu_device *device)
+ {
+@@ -2457,12 +2509,29 @@ tu_init_bin_preamble(struct tu_device *device)
+       device->switch_away_amble_entry = tu_cs_end_sub_stream(&device->sub_cs, &preamble_cs);
+    }
+ 
++   bool rb_regs = device->physical_device->info->chip == 7 &&
++                  tu7_rb_restore_enabled(device);
++   const uint32_t rb_regs_size = 32;
++
++   if (rb_regs) {
++      result = tu_cs_begin_sub_stream(&device->sub_cs, rb_regs_size, &preamble_cs);
++      if (result != VK_SUCCESS)
++         return vk_startup_errorf(device->instance, result, "switch back amble");
++
++      tu7_emit_rb_regs_restore(device, &preamble_cs);
++      device->rb_regs_restore_entry = tu_cs_end_sub_stream(&device->sub_cs, &preamble_cs);
++   }
++
+    uint32_t switch_back_size = device->autotune->get_switch_back_amble_size();
+    if (switch_back_size > 0) {
+-      result = tu_cs_begin_sub_stream(&device->sub_cs, switch_back_size, &preamble_cs);
++      result = tu_cs_begin_sub_stream(&device->sub_cs,
++                                      switch_back_size + (rb_regs ? rb_regs_size : 0),
++                                      &preamble_cs);
+       if (result != VK_SUCCESS)
+          return vk_startup_errorf(device->instance, result, "switch back amble");
+ 
++      if (rb_regs)
++         tu7_emit_rb_regs_restore(device, &preamble_cs);
+       device->autotune->emit_switch_back_amble(&preamble_cs);
+       device->switch_back_amble_entry = tu_cs_end_sub_stream(&device->sub_cs, &preamble_cs);
+    }
+@@ -2592,10 +2661,13 @@ tu_init_hw(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+                             (1u << TU_PREDICATE_VTX_STATS_NOT_RUNNING));
+    }
+ 
+-   if (dev->switch_back_amble_entry.size > 0 && track_preempt_latency) {
++   const struct tu_cs_entry *back =
++      dev->switch_back_amble_entry.size > 0 && track_preempt_latency ?
++      &dev->switch_back_amble_entry : &dev->rb_regs_restore_entry;
++   if (back->size > 0) {
+       tu_cs_emit_pkt7(cs, CP_SET_AMBLE, 3);
+-      tu_cs_emit_qw(cs, dev->switch_back_amble_entry.bo->iova + dev->switch_back_amble_entry.offset);
+-      tu_cs_emit(cs, CP_SET_AMBLE_2_DWORDS(dev->switch_back_amble_entry.size / sizeof(uint32_t)) |
++      tu_cs_emit_qw(cs, back->bo->iova + back->offset);
++      tu_cs_emit(cs, CP_SET_AMBLE_2_DWORDS(back->size / sizeof(uint32_t)) |
+                         CP_SET_AMBLE_2_TYPE(PREAMBLE_AMBLE_TYPE));
+    } else {
+       tu_cs_emit_pkt7(cs, CP_SET_AMBLE, 3);
+@@ -5784,6 +5856,20 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
+          tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DYNAMIC + i, pipeline->dynamic_state[i]);
+    }
+ 
++   /* A draw state the previous pipeline set statically and this one takes
++    * from dynamic state: its slot still holds the previous pipeline's group,
++    * and nothing re-emits it unless the dynamic value changes. That misses
++    * the case where the static group's values never reached the dynamic
++    * state, which happens when the application declared the state dynamic but
++    * the pipeline did not need it (blend constants in a pipeline that blends
++    * nothing get a static group of zeros). The next pipeline that blends with
++    * a constant then reads zeros. Mark the dynamic state dirty so that every
++    * group this pipeline does not set is emitted again from dynamic state.
++    */
++   if (cmd->state.pipeline_draw_states & ~set_state_mask)
++      BITSET_SET_RANGE(cmd->vk.dynamic_graphics_state.dirty, 0,
++                       MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX - 1);
++
+    cmd->state.pipeline_draw_states = set_state_mask;
+    u_foreach_bit(i, set_state_mask)
+       cmd->state.dynamic_state[i] = pipeline->dynamic_state[i];
+@@ -8383,9 +8469,14 @@ tu6_build_depth_plane_z_mode(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+ 
+    /* If there is explicit depth direction in FS writing gl_FragDepth
+     * may be compatible with LRZ test.
++    *
++    * Without LRZ the same holds for the per-pixel test: a shader whose
++    * declared depth direction is safe for the compare op (force_late_z is
++    * false, see tu6_calculate_lrz_state) is tested early to reject and
++    * tested and written again late with the depth it writes.
+     */
+-   if (cmd->state.lrz.enabled && fs->variant->writes_pos &&
+-       zmode == A6XX_EARLY_Z) {
++   if (fs->variant->writes_pos && zmode == A6XX_EARLY_Z &&
++       (cmd->state.lrz.enabled || !cmd->state.lrz.force_late_z)) {
+       zmode = A6XX_EARLY_Z_LATE_Z;
+    }
+ 
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+index 6f20de1b316..fcdee7fb952 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -1024,6 +1024,65 @@ _tu_create_fdm_bin_patchpoint(struct tu_cmd_buffer *cmd,
+ 
+ VkResult tu_init_bin_preamble(struct tu_device *device);
+ 
++/* a7xx registers that the switch-back amble restores, and their slots in
++ * tu6_global::preempt_rb_regs. See tu7_emit_rb_regs_restore().
++ */
++enum tu7_rb_shadow_slot {
++   TU7_RB_SHADOW_CLEAR_TARGET,
++   TU7_RB_SHADOW_BUFFER_CNTL,
++   TU7_RB_SHADOW_CCU_CACHE_CNTL,
++};
++
++/* The register restore (shadow writes and the switch-back amble) is skipped on
++ * two chips that lose the device on the first GPU job with it:
++ *  - 0x43050a00, FDA32, the Adreno 740 variant in the Snapdragon G3x Gen 2
++ *    (AYANEO Pocket S). The same build boots with the restore skipped.
++ *  - 0x07030002, FD725, in the Snapdragon 8+ Gen 1 and 7+ Gen 2. Lost the
++ *    same way on every build with the restore; not yet run with it skipped.
++ * These are the only two chips in freedreno_devices.py with the
++ * QCTDD09112208 quirk (a dummy compute dispatch at the start of every command
++ * buffer, emitted in tu_init_hw() before the amble is installed). That is a
++ * lead, not a known cause. Which of the two parts of the restore the chips
++ * cannot take is not known either.
++ */
++static inline bool
++tu7_rb_restore_enabled(const struct tu_device *dev)
++{
++   uint32_t chip_id = dev->physical_device->dev_id.chip_id & 0xffffffff;
++   return chip_id != 0x43050a00 && chip_id != 0x07030002;
++}
++
++/* Record the value about to be written to a shadowed register. It goes
++ * before the register write, so that a switch between the two writes
++ * restores the new value and the register write then repeats it. BR only:
++ * BV can run ahead of BR into a later render pass.
++ */
++static inline void
++tu7_rb_shadow_write(struct tu_cs *cs, enum tu7_rb_shadow_slot slot,
++                    uint32_t value)
++{
++   if (!tu7_rb_restore_enabled(cs->device))
++      return;
++
++   tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) |
++                          CP_COND_REG_EXEC_0_BR);
++   tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 3);
++   tu_cs_emit_qw(cs, cs->device->global_bo->iova +
++                     gb_offset(preempt_rb_regs) + 4 * slot);
++   tu_cs_emit(cs, value);
++   tu_cond_exec_end(cs);
++}
++
++/* Write a shadowed register and its copy. */
++static inline void
++tu7_emit_shadowed_rb_reg(struct tu_cs *cs, enum tu7_rb_shadow_slot slot,
++                         struct tu_reg_value reg)
++{
++   tu7_rb_shadow_write(cs, slot, (uint32_t) reg.value);
++   tu_cs_emit_pkt4(cs, reg.reg, 1);
++   tu_cs_emit(cs, (uint32_t) reg.value);
++}
++
+ template <chip CHIP>
+ void tu_init_hw_rp(struct tu_cs *cs);
+ 
+diff --git a/src/freedreno/vulkan/tu_cs.cc b/src/freedreno/vulkan/tu_cs.cc
+index a6f15622d5e..8d9f150a92e 100644
+--- a/src/freedreno/vulkan/tu_cs.cc
++++ b/src/freedreno/vulkan/tu_cs.cc
+@@ -82,12 +82,12 @@ tu_cs_init_suballoc(struct tu_cs *cs, struct tu_device *device,
+ void
+ tu_cs_finish(struct tu_cs *cs)
+ {
+-   for (uint32_t i = 0; i < cs->read_only.bo_count; ++i) {
++   for (uint32_t i = 0; i < cs->read_only.kept_count; ++i) {
+       TU_RMV(resource_destroy, cs->device, cs->read_only.bos[i]);
+       tu_bo_finish(cs->device, cs->read_only.bos[i]);
+    }
+ 
+-   for (uint32_t i = 0; i < cs->read_write.bo_count; ++i) {
++   for (uint32_t i = 0; i < cs->read_write.kept_count; ++i) {
+       TU_RMV(resource_destroy, cs->device, cs->read_write.bos[i]);
+       tu_bo_finish(cs->device, cs->read_write.bos[i]);
+    }
+@@ -157,8 +157,27 @@ tu_cs_add_bo(struct tu_cs *cs, uint32_t size)
+ 
+    struct tu_bo_array *bos = cs->writeable ? &cs->read_write : &cs->read_only;
+ 
++   /* Take a BO kept by tu_cs_reset() if one is large enough. Its contents
++    * are stale, like those of the BO a reset stream starts in.
++    */
++   for (uint32_t i = bos->bo_count; i < bos->kept_count; ++i) {
++      struct tu_bo *kept_bo = bos->bos[i];
++      if (kept_bo->size < (uint64_t) size * sizeof(uint32_t))
++         continue;
++
++      bos->bos[i] = bos->bos[bos->bo_count];
++      bos->bos[bos->bo_count++] = kept_bo;
++
++      cs->start = cs->cur = cs->reserved_end =
++         static_cast<uint32_t *>(kept_bo->map);
++      cs->end = cs->start +
++                tu_sanitize_ib_size(kept_bo->size / sizeof(uint32_t));
++
++      return VK_SUCCESS;
++   }
++
+    /* grow cs->bos if needed */
+-   if (bos->bo_count == bos->bo_capacity) {
++   if (bos->kept_count == bos->bo_capacity) {
+       uint32_t new_capacity = MAX2(4, 2 * bos->bo_capacity);
+       struct tu_bo **new_bos = static_cast<struct tu_bo **>(
+          realloc(bos->bos, new_capacity * sizeof(struct tu_bo *)));
+@@ -190,6 +209,12 @@ tu_cs_add_bo(struct tu_cs *cs, uint32_t size)
+ 
+    TU_RMV(cmd_buffer_bo_create, cs->device, new_bo);
+ 
++   /* The new BO goes after the ones in use; the kept BO in its place moves
++    * to the end.
++    */
++   if (bos->bo_count < bos->kept_count)
++      bos->bos[bos->kept_count] = bos->bos[bos->bo_count];
++   bos->kept_count++;
+    bos->bos[bos->bo_count++] = new_bo;
+ 
+    cs->start = cs->cur = cs->reserved_end = static_cast<uint32_t *>(new_bo->map);
+@@ -530,6 +555,61 @@ tu_cs_reserve_space(struct tu_cs *cs, uint32_t reserved_size)
+    return VK_SUCCESS;
+ }
+ 
++/**
++ * Make the BOs of one array of \a cs ready for the next recording. \a cur is
++ * where the array's next packet would have gone.
++ *
++ * The last BO the recording used is kept and comes first, as it always did:
++ * it is the largest while the stream is still growing. The others are kept
++ * too if tu_cs_add_bo() can hand them out again, that is if they are as large
++ * as the next BO the stream would ask for. A recording that needs more than
++ * one BO of the largest size then takes the rest back instead of allocating
++ * them, and taking the kernel's page faults on them, every time.
++ *
++ * Kept BOs that TU_CS_KEPT_BO_RECORDINGS recordings in a row did not reach
++ * are freed. A reset with nothing recorded is not counted.
++ */
++static void
++tu_cs_reset_bos(struct tu_cs *cs, struct tu_bo_array *bos, uint32_t *cur)
++{
++   if (!bos->bo_count)
++      return;
++
++   const bool recorded =
++      bos->bo_count > 1 || cur != static_cast<uint32_t *>(bos->bos[0]->map);
++   bool free_unused = false;
++
++   if (bos->bo_count == bos->kept_count) {
++      if (recorded)
++         bos->unused_recordings = 0;
++   } else if (recorded &&
++              ++bos->unused_recordings >= TU_CS_KEPT_BO_RECORDINGS) {
++      free_unused = true;
++      bos->unused_recordings = 0;
++   }
++
++   struct tu_bo *last = bos->bos[bos->bo_count - 1];
++   bos->bos[bos->bo_count - 1] = bos->bos[0];
++   bos->bos[0] = last;
++
++   const uint64_t next_size = (uint64_t) cs->next_bo_size * sizeof(uint32_t);
++   uint32_t kept_count = 1;
++   for (uint32_t i = 1; i < bos->kept_count; ++i) {
++      struct tu_bo *bo = bos->bos[i];
++      const bool unused = i >= bos->bo_count;
++
++      if (bo->size < next_size || (unused && free_unused)) {
++         TU_RMV(resource_destroy, cs->device, bo);
++         tu_bo_finish(cs->device, bo);
++      } else {
++         bos->bos[kept_count++] = bo;
++      }
++   }
++
++   bos->kept_count = kept_count;
++   bos->bo_count = 1;
++}
++
+ /**
+  * Reset a command stream to its initial state.  This discards all comand
+  * packets in \a cs, but does not necessarily release all resources.
+@@ -546,33 +626,20 @@ tu_cs_reset(struct tu_cs *cs)
+       return;
+    }
+ 
+-   for (uint32_t i = 0; i + 1 < cs->read_only.bo_count; ++i) {
+-      TU_RMV(resource_destroy, cs->device, cs->read_only.bos[i]);
+-      tu_bo_finish(cs->device, cs->read_only.bos[i]);
+-   }
+-
+-   for (uint32_t i = 0; i + 1 < cs->read_write.bo_count; ++i) {
+-      TU_RMV(resource_destroy, cs->device, cs->read_write.bos[i]);
+-      tu_bo_finish(cs->device, cs->read_write.bos[i]);
+-   }
+-
+    assert(!cs->writeable);
+ 
+-   if (cs->read_only.bo_count) {
+-      cs->read_only.bos[0] = cs->read_only.bos[cs->read_only.bo_count - 1];
+-      cs->read_only.bo_count = 1;
++   /* cs->cur is the read-only array's while the stream is not writeable. */
++   tu_cs_reset_bos(cs, &cs->read_only, cs->cur);
++   tu_cs_reset_bos(cs, &cs->read_write, cs->read_write.start);
+ 
++   if (cs->read_only.bo_count) {
+       cs->start = cs->cur = cs->reserved_end = static_cast<uint32_t *>(cs->read_only.bos[0]->map);
+       cs->end = cs->start + tu_sanitize_ib_size(cs->read_only.bos[0]->size /
+                                                 sizeof(uint32_t));
+    }
+ 
+-   if (cs->read_write.bo_count) {
+-      cs->read_write.bos[0] = cs->read_write.bos[cs->read_write.bo_count - 1];
+-      cs->read_write.bo_count = 1;
+-
++   if (cs->read_write.bo_count)
+       cs->read_write.start = static_cast<uint32_t *>(cs->read_write.bos[0]->map);
+-   }
+ 
+    cs->entry_count = 0;
+ }
+diff --git a/src/freedreno/vulkan/tu_cs.h b/src/freedreno/vulkan/tu_cs.h
+index 8f0d6eadb89..8098eb73673 100644
+--- a/src/freedreno/vulkan/tu_cs.h
++++ b/src/freedreno/vulkan/tu_cs.h
+@@ -71,10 +71,22 @@ struct tu_draw_state {
+    bool writeable;
+ };
+ 
++/* A stream that keeps BOs it is not using frees them after this many
++ * recordings in a row that did not need them.
++ */
++#define TU_CS_KEPT_BO_RECORDINGS 128
++
+ struct tu_bo_array {
+    struct tu_bo **bos;
++   /* BOs holding the current recording. */
+    uint32_t bo_count;
++   /* BOs owned: the first bo_count in use, the rest kept from earlier
++    * recordings for tu_cs_add_bo() to hand out again.
++    */
++   uint32_t kept_count;
+    uint32_t bo_capacity;
++   /* Recordings in a row that left kept BOs unused. */
++   uint32_t unused_recordings;
+    uint32_t *start;
+ };
+ 
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index 891ebc15375..7dd73880448 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -1789,7 +1789,19 @@ tu_physical_device_init(struct tu_physical_device *device,
+          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+          VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+ 
+-      if (instance->drirc.misc.override_uncached_as_cache_coherent) {
++      /* ARMSX2: on the Adreno 722 (KGSL chip id 0x43020100) allocate the
++       * uncached host-visible type as cached-coherent memory too, as
++       * Qualcomm's own driver allocates every object there (KGSL
++       * IOCOHERENT with a cached CPU mapping). KGSL only maps memory
++       * IO-coherent for the GPU when the CPU mapping is cached, and
++       * replaying 17 ARMSX2 GS dumps on a Retroid Pocket Duo the GPU time
++       * per frame drops by 7% (median) and up to 27% (God of War II) with
++       * identical pixels. The win comes from the application's
++       * allocations (render targets, textures, buffers); the driver's own
++       * buffers alone change nothing measurable.
++       */
++      const bool a722 = (device->dev_id.chip_id & 0xffffffff) == 0x43020100;
++      if (instance->drirc.misc.override_uncached_as_cache_coherent || a722) {
+           /* Retain this memory type index to override later. */
+           device->preferred_uncached_as_cached_index = device->memory.type_count;
+       }
+diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+index 5ef943a684d..3e5b9a53aca 100644
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -292,6 +292,12 @@ struct tu6_global
+    uint64_t preemption_latency_cmp_scratch;
+    uint64_t zero_64b;
+ 
++   /* a7xx: the last values this device wrote to RB_CLEAR_TARGET,
++    * RB_BUFFER_CNTL and RB_CCU_CACHE_CNTL, which the switch-back amble writes
++    * back (see tu7_emit_rb_regs_restore()). Indexed by tu7_rb_shadow_slot.
++    */
++   uint32_t preempt_rb_regs[4];
++
+    struct bcolor_entry bcolor_builtin[TU_BORDER_COLOR_BUILTIN];
+    struct bcolor_entry bcolor[];
+ };
+@@ -443,6 +449,10 @@ struct tu_device
+    struct tu_cs_entry bin_preamble_entry, bin_preamble_bv_entry;
+ 
+    struct tu_cs_entry switch_away_amble_entry, switch_back_amble_entry;
++   /* a7xx: tu7_emit_rb_regs_restore() alone, the switch-back amble of
++    * command buffers that do not track preemption latency.
++    */
++   struct tu_cs_entry rb_regs_restore_entry;
+ 
+    struct tu_bo *vis_stream_bo;
+    mtx_t vis_stream_mtx;
+diff --git a/src/freedreno/vulkan/tu_lrz.cc b/src/freedreno/vulkan/tu_lrz.cc
+index 1ae27c2475f..36c0e8305b6 100644
+--- a/src/freedreno/vulkan/tu_lrz.cc
++++ b/src/freedreno/vulkan/tu_lrz.cc
+@@ -1286,6 +1286,33 @@ tu_lrz_track_stencil_tag_state(struct tu_cmd_buffer *cmd, uint32_t a)
+       tu_lrz_disable_write_for_rp(cmd, "stencil write based on depth test");
+ }
+ 
++/* A fragment shader that writes depth in a declared direction keeps the
++ * early depth test when the compare op makes that direction safe: with a
++ * LESS layout under GREATER or GREATER_OR_EQUAL (or GREATER under LESS or
++ * LESS_OR_EQUAL), a fragment that fails with its interpolated depth also
++ * fails with the depth the shader writes. UNCHANGED is safe under any op.
++ */
++static bool
++tu_fs_depth_direction_allows_early_z(const struct tu_cmd_buffer *cmd,
++                                     const struct tu_shader *fs,
++                                     VkCompareOp op)
++{
++   if (cmd->device->instance->drirc.misc.ignore_frag_depth_direction)
++      return false;
++
++   switch (fs->variant->fs.depth_layout) {
++   case FRAG_DEPTH_LAYOUT_UNCHANGED:
++      return true;
++   case FRAG_DEPTH_LAYOUT_GREATER:
++      return op == VK_COMPARE_OP_LESS || op == VK_COMPARE_OP_LESS_OR_EQUAL;
++   case FRAG_DEPTH_LAYOUT_LESS:
++      return op == VK_COMPARE_OP_GREATER ||
++             op == VK_COMPARE_OP_GREATER_OR_EQUAL;
++   default:
++      return false;
++   }
++}
++
+ template <chip CHIP>
+ static struct __GRAS_LRZ_CNTL
+ tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
+@@ -1300,8 +1327,13 @@ tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
+ 
+    struct __GRAS_LRZ_CNTL gras_lrz_cntl = { 0 };
+ 
++   /* Decided here, before the LRZ checks below, because the depth plane's
++    * z_mode uses it whether or not LRZ is valid (sysmem passes never have
++    * valid LRZ).
++    */
+    cmd->state.lrz.force_late_z =
+-      fs->variant->writes_pos && !fs->variant->fs.early_fragment_tests;
++      fs->variant->writes_pos && !fs->variant->fs.early_fragment_tests &&
++      !tu_fs_depth_direction_allows_early_z(cmd, fs, depth_compare_op);
+ 
+    if (!cmd->state.lrz.valid) {
+       return gras_lrz_cntl;
+@@ -1358,29 +1390,10 @@ tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
+     * make fragment to NOT pass with GREATER depth test. We just have to
+     * enable late Z test.
+     */
+-   if (!disable_lrz_due_to_fs && fs->variant->writes_pos &&
+-       !fs->variant->fs.early_fragment_tests &&
+-       !cmd->device->instance->drirc.misc.ignore_frag_depth_direction) {
+-      if (fs->variant->fs.depth_layout == FRAG_DEPTH_LAYOUT_NONE ||
+-          fs->variant->fs.depth_layout == FRAG_DEPTH_LAYOUT_ANY) {
++   if (fs->variant->writes_pos && !fs->variant->fs.early_fragment_tests) {
++      if (!tu_fs_depth_direction_allows_early_z(cmd, fs, depth_compare_op))
+          disable_lrz_due_to_fs = true;
+-      } else {
+-         if (fs->variant->fs.depth_layout == FRAG_DEPTH_LAYOUT_GREATER) {
+-            disable_lrz_due_to_fs =
+-               depth_compare_op != VK_COMPARE_OP_LESS &&
+-               depth_compare_op != VK_COMPARE_OP_LESS_OR_EQUAL;
+-         } else if (fs->variant->fs.depth_layout == FRAG_DEPTH_LAYOUT_LESS) {
+-            disable_lrz_due_to_fs =
+-               depth_compare_op != VK_COMPARE_OP_GREATER &&
+-               depth_compare_op != VK_COMPARE_OP_GREATER_OR_EQUAL;
+-         }
+-         /* FRAG_DEPTH_LAYOUT_UNCHANGED is always OK.*/
+-      }
+-
+       cmd->state.lrz.force_late_z = disable_lrz_due_to_fs;
+-   } else if (fs->variant->writes_pos && !fs->variant->fs.early_fragment_tests) {
+-      disable_lrz_due_to_fs = true;
+-      cmd->state.lrz.force_late_z = true;
+    } else {
+       cmd->state.lrz.force_late_z = false;
+    }
+diff --git a/src/vulkan/runtime/vk_graphics_state.c b/src/vulkan/runtime/vk_graphics_state.c
+index e11d9d36cd5..a9aa5f101df 100644
+--- a/src/vulkan/runtime/vk_graphics_state.c
++++ b/src/vulkan/runtime/vk_graphics_state.c
+@@ -1,5 +1,7 @@
+ #include "vk_graphics_state.h"
+ 
++#include <math.h>
++
+ #include "vk_alloc.h"
+ #include "vk_android.h"
+ #include "vk_command_buffer.h"
+@@ -2194,6 +2196,26 @@ vk_dynamic_graphics_state_fill(struct vk_dynamic_graphics_state *dyn,
+    }                                                              \
+ } while(0)
+ 
++/* Byte equality for the small fixed-size substructures below, in 8-byte words so
++ * the compiler unrolls it inline instead of calling memcmp.
++ */
++static inline bool
++dyn_bytes_equal(const void *a, const void *b, size_t size)
++{
++   const uint8_t *pa = a, *pb = b;
++   uint64_t diff = 0;
++   size_t i = 0;
++   for (; i + 8 <= size; i += 8) {
++      uint64_t wa, wb;
++      memcpy(&wa, pa + i, 8);
++      memcpy(&wb, pb + i, 8);
++      diff |= wa ^ wb;
++   }
++   for (; i < size; i++)
++      diff |= pa[i] ^ pb[i];
++   return diff == 0;
++}
++
+ void
+ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
+                                const struct vk_dynamic_graphics_state *src)
+@@ -2210,6 +2232,16 @@ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
+ #define COPY_IF_SET(STATE, state) \
+    if (IS_SET_IN_SRC(STATE)) SET_DYN_VALUE(dst, STATE, state, src->state)
+ 
++   /* Pipelines bound back to back usually carry the same values for most of
++    * the states below, so most of this function's compares find nothing to
++    * do.  Where a group's bytes are identical in src and dst, the group is
++    * skipped: every per-member copy in it would write the value dst already
++    * holds, and the set and dirty bits it would have set for a state dst did
++    * not have yet are set by the loop at the end of this function anyway.
++    * Bytes that differ, padding included, only send a group down the normal
++    * path.  NaN floats are excluded, because NaN != NaN makes the normal path
++    * mark dirty even when the bits match.
++    */
+    if (IS_SET_IN_SRC(VI)) {
+       assert(dst->vi != NULL);
+       COPY_MEMBER(VI, vi->bindings_valid);
+@@ -2241,34 +2273,63 @@ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
+    COPY_IF_SET(TS_PATCH_CONTROL_POINTS, ts.patch_control_points);
+    COPY_IF_SET(TS_DOMAIN_ORIGIN, ts.domain_origin);
+ 
+-   COPY_IF_SET(VP_VIEWPORT_COUNT, vp.viewport_count);
++   /* The viewport and scissor arrays keep their own path: they are usually
++    * dynamic, so their contents differ between src and dst.
++    */
++   const bool vp_scalars_unchanged =
++      dst->vp.viewport_count == src->vp.viewport_count &&
++      dst->vp.scissor_count == src->vp.scissor_count &&
++      dst->vp.depth_clip_negative_one_to_one ==
++         src->vp.depth_clip_negative_one_to_one &&
++      dst->vp.depth_clamp_mode == src->vp.depth_clamp_mode &&
++      dyn_bytes_equal(&dst->vp.depth_clamp_range, &src->vp.depth_clamp_range,
++                      sizeof(src->vp.depth_clamp_range)) &&
++      !isnan(src->vp.depth_clamp_range.minDepthClamp) &&
++      !isnan(src->vp.depth_clamp_range.maxDepthClamp);
++
++   if (!vp_scalars_unchanged)
++      COPY_IF_SET(VP_VIEWPORT_COUNT, vp.viewport_count);
+    if (IS_SET_IN_SRC(VP_VIEWPORTS)) {
+       assert(IS_SET_IN_SRC(VP_VIEWPORT_COUNT));
+       COPY_ARRAY(VP_VIEWPORTS, vp.viewports, src->vp.viewport_count);
+    }
+ 
+-   COPY_IF_SET(VP_SCISSOR_COUNT, vp.scissor_count);
++   if (!vp_scalars_unchanged)
++      COPY_IF_SET(VP_SCISSOR_COUNT, vp.scissor_count);
+    if (IS_SET_IN_SRC(VP_SCISSORS)) {
+       assert(IS_SET_IN_SRC(VP_SCISSOR_COUNT));
+       COPY_ARRAY(VP_SCISSORS, vp.scissors, src->vp.scissor_count);
+    }
+ 
+-   COPY_IF_SET(VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE,
+-               vp.depth_clip_negative_one_to_one);
++   if (!vp_scalars_unchanged)
++      COPY_IF_SET(VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE,
++                  vp.depth_clip_negative_one_to_one);
+ 
+-   if (IS_SET_IN_SRC(VP_DEPTH_CLAMP_RANGE)) {
++   if (!vp_scalars_unchanged && IS_SET_IN_SRC(VP_DEPTH_CLAMP_RANGE)) {
+       COPY_MEMBER(VP_DEPTH_CLAMP_RANGE, vp.depth_clamp_mode);
+       COPY_MEMBER(VP_DEPTH_CLAMP_RANGE, vp.depth_clamp_range.minDepthClamp);
+       COPY_MEMBER(VP_DEPTH_CLAMP_RANGE, vp.depth_clamp_range.maxDepthClamp);
+    }
+ 
++   const bool dr_unchanged =
++      dyn_bytes_equal(&dst->dr, &src->dr, sizeof(src->dr));
++   if (!dr_unchanged) {
+    COPY_IF_SET(DR_ENABLE, dr.enable);
+    COPY_IF_SET(DR_MODE, dr.mode);
+    if (IS_SET_IN_SRC(DR_RECTANGLES)) {
+       COPY_MEMBER(DR_RECTANGLES, dr.rectangle_count);
+       COPY_ARRAY(DR_RECTANGLES, dr.rectangles, src->dr.rectangle_count);
+    }
++   }
+ 
++   const bool rs_unchanged =
++      dyn_bytes_equal(&dst->rs, &src->rs, sizeof(src->rs)) &&
++      !isnan(src->rs.extra_primitive_overestimation_size) &&
++      !isnan(src->rs.depth_bias.constant_factor) &&
++      !isnan(src->rs.depth_bias.clamp) &&
++      !isnan(src->rs.depth_bias.slope_factor) &&
++      !isnan(src->rs.line.width);
++   if (!rs_unchanged) {
+    COPY_IF_SET(RS_RASTERIZER_DISCARD_ENABLE, rs.rasterizer_discard_enable);
+    COPY_IF_SET(RS_DEPTH_CLAMP_ENABLE, rs.depth_clamp_enable);
+    COPY_IF_SET(RS_DEPTH_CLIP_ENABLE, rs.depth_clip_enable);
+@@ -2292,17 +2353,27 @@ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
+    COPY_IF_SET(RS_LINE_STIPPLE_ENABLE, rs.line.stipple.enable);
+    COPY_IF_SET(RS_LINE_STIPPLE, rs.line.stipple.factor);
+    COPY_IF_SET(RS_LINE_STIPPLE, rs.line.stipple.pattern);
++   }
+ 
++   if (!dyn_bytes_equal(&dst->fsr, &src->fsr, sizeof(src->fsr))) {
+    COPY_IF_SET(FSR, fsr.fragment_size.width);
+    COPY_IF_SET(FSR, fsr.fragment_size.height);
+    COPY_IF_SET(FSR, fsr.combiner_ops[0]);
+    COPY_IF_SET(FSR, fsr.combiner_ops[1]);
++   }
+ 
++   /* Everything in ms before the sample locations pointer, which differs
++    * between src and dst by construction and keeps its own path.
++    */
++   if (!dyn_bytes_equal(&dst->ms, &src->ms,
++                        offsetof(struct vk_dynamic_graphics_state, ms.sample_locations) -
++                        offsetof(struct vk_dynamic_graphics_state, ms))) {
+    COPY_IF_SET(MS_RASTERIZATION_SAMPLES, ms.rasterization_samples);
+    COPY_IF_SET(MS_SAMPLE_MASK, ms.sample_mask);
+    COPY_IF_SET(MS_ALPHA_TO_COVERAGE_ENABLE, ms.alpha_to_coverage_enable);
+    COPY_IF_SET(MS_ALPHA_TO_ONE_ENABLE, ms.alpha_to_one_enable);
+    COPY_IF_SET(MS_SAMPLE_LOCATIONS_ENABLE, ms.sample_locations_enable);
++   }
+ 
+    if (IS_SET_IN_SRC(MS_SAMPLE_LOCATIONS)) {
+       assert(dst->ms.sample_locations != NULL);
+@@ -2324,6 +2395,10 @@ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
+       COPY_MEMBER(DS_DEPTH_BOUNDS_TEST_BOUNDS, ds.depth.bounds_test.max);
+    }
+ 
++   const bool stencil_unchanged =
++      dyn_bytes_equal(&dst->ds.stencil, &src->ds.stencil,
++                      sizeof(src->ds.stencil));
++   if (!stencil_unchanged) {
+    COPY_IF_SET(DS_STENCIL_TEST_ENABLE, ds.stencil.test_enable);
+    if (IS_SET_IN_SRC(DS_STENCIL_OP)) {
+       COPY_MEMBER(DS_STENCIL_OP, ds.stencil.front.op.fail);
+@@ -2347,6 +2422,7 @@ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
+       COPY_MEMBER(DS_STENCIL_REFERENCE, ds.stencil.front.reference);
+       COPY_MEMBER(DS_STENCIL_REFERENCE, ds.stencil.back.reference);
+    }
++   }
+ 
+    COPY_IF_SET(CB_LOGIC_OP_ENABLE, cb.logic_op_enable);
+    COPY_IF_SET(CB_LOGIC_OP, cb.logic_op);
+@@ -2390,7 +2466,8 @@ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
+ 
+    COPY_IF_SET(RP_ATTACHMENTS, rp.attachments);
+ 
+-   if (IS_SET_IN_SRC(INPUT_ATTACHMENT_MAP)) {
++   if (IS_SET_IN_SRC(INPUT_ATTACHMENT_MAP) &&
++       !dyn_bytes_equal(&dst->ial, &src->ial, sizeof(src->ial))) {
+       COPY_MEMBER(INPUT_ATTACHMENT_MAP, ial.color_attachment_count);
+       COPY_ARRAY(INPUT_ATTACHMENT_MAP, ial.color_map,
+                  MESA_VK_MAX_COLOR_ATTACHMENTS);
