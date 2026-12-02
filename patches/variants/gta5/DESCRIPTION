@@ -1,1 +1,1 @@
--mixed for FivePocket (GTA V): sanitizes NaN/Inf on float fragment shader color outputs to prevent HDR bloom and water reflection NaN propagation (black tiles). Option: TU_Z_FS_NAN=0 disables it.
+-mixed + GTA V diagnostic A/B test (TU_DEBUG_FLUSHALL | TU_DEBUG_SYNCDRAW + tu_dont_care_as_load=True)
