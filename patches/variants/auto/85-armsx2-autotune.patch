@@ -1,0 +1,976 @@
+ARMSX2 Turnip autotune rework (okkyun7-cmd/armsx2-turnip, Brian Degenhardt) for the -auto variant (v7.26)
+
+- 00c56019 tu: default the autotuner to PREFER_SYSMEM on the Adreno 610
+- cb27f74e tu: default the autotuner to PREFER_SYSMEM on the Adreno 722 (unverified)
+- 6f41e279 tu: default the autotuner to BANDWIDTH with TUNE_SMALL on the Adreno 722
+- a1334444 tu/autotune: cut the per-render-pass bookkeeping cost
+- 2ad9f736 tu/autotune: add a SETTLE flag that stops re-measuring settled passes
+- 59ac1804 tu/autotune: log per-second counts with TU_AUTOTUNE_STATS
+- be653584 tu/autotune: add a per-GPU draw replay cost to the BANDWIDTH estimate
+- 196cc50e tu/autotune: log every render-pass decision with TU_AUTOTUNE_LOG
+- 71b19bf4 tu/autotune: add a per-draw constant to the replay cost
+- d4367209 tu/autotune: charge the replay cost only for bins after the first
+- 58c11899 tu/autotune: replay cost constants for the Adreno 650 and 740, and a default for other GPUs
+- Duo: replay-cost row for this tree's A722 name "Adreno (TM) 722"
+
+(README.ARMSX2.md hunks dropped; upstream ddccd844 not needed)
+
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index 30be7085d1d..8722418051d 100644
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -108,6 +108,7 @@ enum class tu_autotune::mod_flag : uint8_t {
+    BIG_GMEM = BIT(1),         /* All RPs with >= 10 draws use GMEM. */
+    TUNE_SMALL = BIT(2),       /* Try tuning all RPs with <= 5 draws, ignored by default. */
+    PREEMPT_OPTIMIZE = BIT(3),  /* Attempts to minimize the preemption latency. */
++   SETTLE = BIT(4),           /* BANDWIDTH: measure a pass only now and then once its decision is settled. */
+ };
+ 
+ /* Metric flags, for internal tracking of enabled metrics. */
+@@ -216,6 +217,7 @@ struct PACKED tu_autotune::config_t {
+       MODF_STR(BIG_GMEM);
+       MODF_STR(TUNE_SMALL);
+       MODF_STR(PREEMPT_OPTIMIZE);
++      MODF_STR(SETTLE);
+       str += ")";
+ 
+       str += ", Metric Flags: 0x" + std::to_string(metric_flags) + " (";
+@@ -274,6 +276,41 @@ tu_autotune::get_env_config()
+    static config_t at_config;
+    std::call_once(once, [&] {
+       algorithm algo = algorithm::DEFAULT;
++      uint32_t mod_flags = 0;
++
++      /* ARMSX2: default to PREFER_SYSMEM on the Adreno 610. Replaying a Black (PS2) GS dump on a Snapdragon 662,
++       * BANDWIDTH sent the frame's few large blended render passes (~4,800 draws each) to GMEM and the GPU took
++       * 50.3 ms per frame; TU_DEBUG=sysmem and TU_AUTOTUNE_ALGO=prefer_sysmem both took 23.0 ms, with identical
++       * pixels. Only the 610 was measured, so the other gen1-low parts (605, 608, 612, 613) keep BANDWIDTH.
++       * TU_AUTOTUNE_ALGO and the drirc option below still override this.
++       */
++      if (fd_dev_gpu_id(&device->physical_device->dev_id) == 610)
++         algo = algorithm::PREFER_SYSMEM;
++
++      /* ARMSX2: on the Adreno 722 (KGSL chip id 0x43020100; the msm kernel adds fuse bits above bit 31) default to
++       * BANDWIDTH with TUNE_SMALL, so the chooser also decides the passes of fewer than 5 draws. Measured 2026-10-22
++       * on a Retroid Pocket Duo: 17 ARMSX2 GS dumps at 2x, GPU-inclusive ms per drawn frame, 3 interleaved reps.
++       * Against PREFER_SYSMEM it was faster by more than 2% on 13 dumps (mean -6.7%, median -7.7%; God of War II
++       * -9.5%, Shadow of the Colossus -9 to -17%) and slower on Burnout 3 (+2.2%) and Jak II (+3.2%), where the GS
++       * thread's CPU time rose, not the GPU's. The output was pixel-identical on all 17 dumps (8,770 frames).
++       * Forcing GMEM everywhere was +93% on Burnout 3. Not covered: the app's own UI and post-processing passes,
++       * which a surfaceless replay never draws and which community drivers report glitching in GMEM.
++       * Record: ARMSX2 umbrella devs/bmdhacks/campaigns/duo-gmem-2026-10-22/.
++       *
++       *
++       * SETTLE is on as well: with TUNE_SMALL every pass is tuned, and Jak II and Burnout 3 have 324 and 142 passes a
++       * frame, so measuring every pass every frame cost them more GS-thread time than GMEM gained. SETTLE keeps the
++       * decision rule and measures a pass only once in a while after its decision stops depending on new results.
++       *
++       * TU_AUTOTUNE_ALGO and the drirc option replace the algorithm. TU_AUTOTUNE_FLAGS replaces the flags when it is
++       * set, so any value that does not name tune_small or settle drops it (TU_AUTOTUNE_FLAGS=none leaves no flags,
++       * TU_AUTOTUNE_FLAGS=tune_small is the previous default).
++       */
++      if ((device->physical_device->dev_id.chip_id & 0xffffffff) == 0x43020100) {
++         algo = algorithm::BANDWIDTH;
++         mod_flags = static_cast<uint32_t>(mod_flag::TUNE_SMALL) | static_cast<uint32_t>(mod_flag::SETTLE);
++      }
++
+       const char *algo_str = os_get_option("TU_AUTOTUNE_ALGO");
+       std::string_view algo_strv;
+ 
+@@ -303,12 +340,12 @@ tu_autotune::get_env_config()
+ 
+       /* Parse the flags from the environment variable. */
+       const char *flags_env_str = os_get_option("TU_AUTOTUNE_FLAGS");
+-      uint32_t mod_flags = 0;
+       if (flags_env_str) {
+          static const struct debug_control tu_at_flags_control[] = {
+             { "big_gmem", static_cast<uint32_t>(mod_flag::BIG_GMEM) },
+             { "tune_small", static_cast<uint32_t>(mod_flag::TUNE_SMALL) },
+             { "preempt_optimize", static_cast<uint32_t>(mod_flag::PREEMPT_OPTIMIZE) },
++            { "settle", static_cast<uint32_t>(mod_flag::SETTLE) },
+             { NULL, 0 }
+          };
+ 
+@@ -332,11 +369,98 @@ tu_autotune::get_env_config()
+    return at_config;
+ }
+ 
++/* ARMSX2: the replay cost of each GPU, in the BANDWIDTH algorithm's byte units (see bandwidth_algo). per_draw_bin is
++ * the cost per draw of each bin after the first. A GPU with no row gets replay_cost_default. TU_AUTOTUNE_REPLAY_DRAW,
++ * TU_AUTOTUNE_REPLAY_K and TU_AUTOTUNE_REPLAY_BIN override the row and the default.
++ *
++ * The three rows were measured with the term charging every bin. Charging bins after the first was scored offline on
++ * the same logs and has not been run on a device.
++ *
++ * Adreno 722 (FD722), Retroid Pocket Duo: 1,800 comes from the first smoke test. Two passes of about 1,030 small draws
++ * over 10 bins (NASCAR, Shadow of the Colossus) were tiled and took 3.73 and 3.39 ms where sysmem took 2.03 and 2.44
++ * ms, while passes of 28-100 larger draws over 8 bins gained up to 0.56 ms from tiling. 0.15 us per draw and bin at
++ * about 12 GB/s is 1.8 KB; it sends the 10,320 draw-bin passes to sysmem and leaves the 224-800 draw-bin winners in
++ * GMEM. Over 20 dumps at 2x the frame time is 0.980 of the time without the term (geometric mean). 6,800 scores better
++ * offline but times the same as 1,800 (1.005), so 1,800 stays.
++ *
++ * Adreno 650 (FD650), Retroid Flip 2 (Snapdragon 865, ROCKNIX): 17,000 is the geometric middle of the range 9,100 to
++ * 32,300 where the summed regret stays within 0.15 ms per frame of its minimum on 19 dumps (33.9 ms per frame at 0,
++ * 1.46 at 17,000). Over 20 dumps at 2x the frame time is 0.953 of the time without the term (FlatOut 2 0.532, Shadow of
++ * the Colossus 101255 0.874, SM3 0.915, OutRun 0.924). The frames match to within the device's run-to-run noise, about
++ * one pixel per frame: it does not draw the same frame twice with any pack.
++ *
++ * Adreno 740 (FD740), Retroid Pocket Nova (Snapdragon 8 Gen 2, KGSL chip id 0x43050a01): 72,000 is the geometric middle
++ * of the range 27,400 to 190,900 where the summed regret stays within 0.25 ms per frame of its minimum on 19 dumps
++ * (16.5 ms per frame at 0, 0.52 at 72,000). Over 20 dumps at 2x the frame time is 0.949 of the time without the term
++ * (Splashdown 0.689, FlatOut 2 0.809, OutRun 0.828, Shadow of the Colossus 101255 0.867) and the frames are identical.
++ * 20 of the 63 passes it flipped went to the slower mode; all were one-bin passes, which is why the term charges bins
++ * after the first. FD740v3 (Quest 3) and FD750 are other names and get the default.
++ *
++ * Default, 6,000: no device was measured for it. Scored from the recorded runs and the offline model across the four
++ * measured GPUs, it is the one default that takes the Flip 2's gains (FlatOut 2, SM3) and slows no title within 15% of
++ * its frame budget on the 610, 722 or 650 by more than the run-to-run noise. It is low for fast parts: the 740 prefers
++ * 72,000, and 6,000 keeps about two thirds of its regret gain.
++ *
++ * Adreno 610: no row. get_env_config() forces PREFER_SYSMEM on it, which takes the early return in the chooser before
++ * the bandwidth estimate is computed, so the term never applies there. With TU_AUTOTUNE_ALGO=bandwidth it gets the
++ * default, which timed 0.990 of the forced-sysmem time on 20 dumps on a Snapdragon 662.
++ *
++ * Record: ARMSX2 umbrella devs/bmdhacks/campaigns/duo-driver-next-2026-10-23/replay-cost/ (sections "Duo", "Flip 2",
++ * "Nova", and "Constant choice, budget-weighted" for the rows and the default).
++ */
++struct replay_cost_entry {
++   const char *name; /* fd_dev_name() */
++   uint32_t per_draw;
++   uint32_t per_draw_bin;
++   uint32_t per_bin;
++};
++
++static constexpr replay_cost_entry replay_cost_table[] = {
++   { "FD722", 0, 1800, 0 },
++   /* Turnip Duo: the A722 entry is named "Adreno (TM) 722" in this tree (56-fd722-blob.py). */
++   { "Adreno (TM) 722", 0, 1800, 0 },
++   { "FD650", 0, 17000, 0 },
++   { "FD740", 0, 72000, 0 },
++};
++
++static constexpr replay_cost_entry replay_cost_default = { nullptr, 0, 6000, 0 };
++
++tu_autotune::replay_cost_t
++tu_autotune::get_replay_cost() const
++{
++   const char *name = fd_dev_name(&device->physical_device->dev_id);
++   const replay_cost_entry *entry = &replay_cost_default;
++   for (const replay_cost_entry &row : replay_cost_table) {
++      if (name && !strcmp(name, row.name)) {
++         entry = &row;
++         break;
++      }
++   }
++
++   replay_cost_t cost;
++   cost.per_draw = entry->per_draw;
++   cost.per_draw_bin = entry->per_draw_bin;
++   cost.per_bin = entry->per_bin;
++
++   /* Calibration and A/B. On Android these are debug.mesa.tu.autotune.replay.draw, debug.mesa.tu.autotune.replay.k and
++    * debug.mesa.tu.autotune.replay.bin.
++    */
++   cost.per_draw = CLAMP(debug_get_num_option("TU_AUTOTUNE_REPLAY_DRAW", cost.per_draw), 0, UINT32_MAX);
++   cost.per_draw_bin = CLAMP(debug_get_num_option("TU_AUTOTUNE_REPLAY_K", cost.per_draw_bin), 0, UINT32_MAX);
++   cost.per_bin = CLAMP(debug_get_num_option("TU_AUTOTUNE_REPLAY_BIN", cost.per_bin), 0, UINT32_MAX);
++
++   if (TU_DEBUG(STARTUP))
++      mesa_logi("TU_AUTOTUNE: %s replay cost %" PRIu32 " per draw, %" PRIu32 " per draw and bin, %" PRIu32 " per bin",
++                name ? name : "?", cost.per_draw, cost.per_draw_bin, cost.per_bin);
++
++   return cost;
++}
++
+ uint32_t
+ tu_autotune::get_supported_mod_flags(tu_device *device) const
+ {
+-   uint32_t supported_mod_flags =
+-      static_cast<uint32_t>(mod_flag::BIG_GMEM) | static_cast<uint32_t>(mod_flag::TUNE_SMALL);
++   uint32_t supported_mod_flags = static_cast<uint32_t>(mod_flag::BIG_GMEM) |
++                                  static_cast<uint32_t>(mod_flag::TUNE_SMALL) | static_cast<uint32_t>(mod_flag::SETTLE);
+    if (device->physical_device->info->props.max_draw_states > TU_DRAW_STATE_AT_WRITE_RP_HASH &&
+        device->physical_device->is_perf_cntr_selectable) {
+       supported_mod_flags |= static_cast<uint32_t>(mod_flag::PREEMPT_OPTIMIZE);
+@@ -776,7 +900,7 @@ tu_autotune::rp_entry_batch::rp_entry_batch(struct tu_device *device, bool track
+ bool
+ tu_autotune::rp_entry_batch::requires_processing() const
+ {
+-   return !entries.empty() || (preempt_latency.allocated && !all_renderpasses.empty());
++   return !entries.empty() || (preempt_latency.allocated && has_renderpasses);
+ }
+ 
+ void
+@@ -1005,28 +1129,49 @@ struct tu_autotune::rp_history {
+    uint32_t duplicates; /* The amount of times we've seen this RP, used for identifying repeated RPs. */
+ 
+    std::atomic<uint32_t> refcount = 0; /* Reference count to prevent deletion when active. */
+-   std::atomic<uint64_t> last_use_ts;  /* Last time a reference was dropped, in monotonic nanoseconds. */
++   std::atomic<uint64_t> last_use_ts;  /* Last time the history was looked up, in monotonic nanoseconds. */
+ 
+-   rp_history(uint64_t hash): hash(hash), last_use_ts(os_time_get_nano()), profiled(hash)
++   rp_history(uint64_t hash, uint64_t now_ns): hash(hash), last_use_ts(now_ns), profiled(hash)
+    {
+    }
+ 
+    /** Bandwidth Estimation Algorithm **/
+    struct bandwidth_algo {
+     private:
++      /* With mod_flag::SETTLE, a pass with at least SETTLE_MIN_RESULTS results whose decision does not hinge on the
++       * next result is measured once every SETTLE_INTERVAL instances instead of every time. The decision itself is
++       * made the same way on every instance, from the mean of the results so far.
++       */
++      static constexpr uint32_t SETTLE_MIN_RESULTS = 4;
++      static constexpr uint32_t SETTLE_INTERVAL = 32;
++
+       exponential_average<uint32_t> mean_samples_passed;
++      /* Written only from on_submit (process()), read while recording. */
++      std::atomic<uint32_t> results = 0;
++      std::atomic<uint32_t> last_samples = 0;
++      /* Instances left to run unmeasured before the next measurement. Racing recorders can only make a pass be
++       * measured slightly more or less often.
++       */
++      std::atomic<uint32_t> unmeasured_left = 0;
+ 
+     public:
+       void update(uint32_t samples)
+       {
+          mean_samples_passed.add(samples);
++         last_samples.store(samples, std::memory_order_relaxed);
++         results.store(results.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+       }
+ 
++      /* Sets *measure to whether this instance should record samples-passed for a later update(). */
+       render_mode get_optimal_mode(rp_history &history,
+                                    const struct tu_cmd_state *cmd_state,
+                                    const struct tu_render_pass *pass,
+                                    const struct tu_framebuffer *framebuffer,
+-                                   const struct tu_render_pass_state *rp_state)
++                                   const struct tu_render_pass_state *rp_state,
++                                   replay_cost_t replay,
++                                   bool settle,
++                                   bool *measure,
++                                   cmd_buf_ctx::bandwidth_estimate *estimate)
+       {
+          uint32_t pass_pixel_count = 0;
+          if (cmd_state->per_layer_render_area) {
+@@ -1040,44 +1185,108 @@ struct tu_autotune::rp_history {
+                extent.width * extent.height * MAX2(cmd_state->pass->num_views, cmd_state->framebuffer->layers);
+          }
+ 
+-         uint64_t sysmem_bandwidth = static_cast<uint64_t>(pass->sysmem_bandwidth_per_pixel) * pass_pixel_count;
+-         uint64_t gmem_bandwidth = static_cast<uint64_t>(pass->gmem_bandwidth_per_pixel) * pass_pixel_count;
+-
+-         uint64_t total_draw_call_bandwidth = 0;
+-         uint64_t mean_samples = mean_samples_passed.get();
+-         if (rp_state->drawcall_count && mean_samples > 0.0) {
+-            /* The total draw call bandwidth is estimated as the average samples (collected via tracking samples passed
+-             * within the CS) multiplied by the drawcall bandwidth per sample, divided by the amount of draw calls.
+-             *
+-             * This is a rough estimate of the bandwidth used by the draw calls in the renderpass for FB writes which
+-             * is used to determine whether to use SYSMEM or GMEM.
+-             */
+-            total_draw_call_bandwidth =
+-               (mean_samples * rp_state->drawcall_bandwidth_per_sample_sum) / rp_state->drawcall_count;
+-         }
++         const uint64_t sysmem_attachment_bandwidth =
++            static_cast<uint64_t>(pass->sysmem_bandwidth_per_pixel) * pass_pixel_count;
++         const uint64_t gmem_attachment_bandwidth =
++            static_cast<uint64_t>(pass->gmem_bandwidth_per_pixel) * pass_pixel_count;
+ 
+-         /* Drawcalls access the memory in SYSMEM rendering (ignoring CCU). */
+-         sysmem_bandwidth += total_draw_call_bandwidth;
++         /* The total draw call bandwidth is estimated as the average samples (collected via tracking samples passed
++          * within the CS) multiplied by the drawcall bandwidth per sample, divided by the amount of draw calls.
++          *
++          * This is a rough estimate of the bandwidth used by the draw calls in the renderpass for FB writes which
++          * is used to determine whether to use SYSMEM or GMEM.
++          */
++         auto draw_call_bandwidth = [&](uint64_t samples) -> uint64_t {
++            if (!rp_state->drawcall_count || samples == 0)
++               return 0;
++            return (samples * rp_state->drawcall_bandwidth_per_sample_sum) / rp_state->drawcall_count;
++         };
+ 
+-         /* Drawcalls access GMEM in GMEM rendering, but we do not want to ignore them completely.  The state changes
++         /* ARMSX2: GMEM walks the whole draw stream once in the binning pass and once more for every bin, where
++          * SYSMEM walks it once. Draws outside a bin are skipped, but the command processor still reads their packets.
++          * That time grows with draws (the binning walk) and with draws times bins (the skips), not with any byte
++          * count above: a pass of 1,000 small draws over 10 bins can save a few MB and still lose 1.7 ms. It is
++          * converted into bytes with per-GPU constants (get_replay_cost()): a table row, or the default for a GPU
++          * with no row.
++          *
++          * The bin terms charge bins after the first. The first bin is the one SYSMEM would draw anyway, and a pass
++          * drawn as a single bin replays nothing, so it is charged nothing. Charging every bin sent small one-bin
++          * passes to SYSMEM for a cost the hardware does not have; offline, charging bins - 1 removed every
++          * wrong-way flip of a one-bin pass on the four GPUs measured.
++          */
++         const VkExtent2D &tiles = cmd_state->tiling->vsc.tile_count;
++         const uint64_t bins = static_cast<uint64_t>(tiles.width) * tiles.height;
++         const uint64_t replayed_bins = bins > 1 ? bins - 1 : 0;
++         const uint64_t replay_bandwidth =
++            rp_state->drawcall_count * (replay.per_draw + static_cast<uint64_t>(replay.per_draw_bin) * replayed_bins) +
++            static_cast<uint64_t>(replay.per_bin) * replayed_bins;
++
++         /* Drawcalls access the memory in SYSMEM rendering (ignoring CCU).
++          *
++          * Drawcalls access GMEM in GMEM rendering, but we do not want to ignore them completely.  The state changes
+           * between tiles also have an overhead.  The magic numbers of 11 and 10 are randomly chosen.
++          *
++          * The result only moves from SYSMEM to GMEM as samples grows.
+           */
+-         gmem_bandwidth = (gmem_bandwidth * 11 + total_draw_call_bandwidth) / 10;
++         auto mode_with = [&](uint64_t samples, uint64_t replay_bw) {
++            uint64_t draw_bandwidth = draw_call_bandwidth(samples);
++            uint64_t sysmem_bandwidth = sysmem_attachment_bandwidth + draw_bandwidth;
++            uint64_t gmem_bandwidth = (gmem_attachment_bandwidth * 11 + draw_bandwidth) / 10 + replay_bw;
++            return sysmem_bandwidth <= gmem_bandwidth ? render_mode::SYSMEM : render_mode::GMEM;
++         };
++         auto mode_for = [&](uint64_t samples) { return mode_with(samples, replay_bandwidth); };
+ 
+-         bool select_sysmem = sysmem_bandwidth <= gmem_bandwidth;
+-         render_mode mode = select_sysmem ? render_mode::SYSMEM : render_mode::GMEM;
++         uint64_t mean_samples = mean_samples_passed.get();
++         render_mode mode = mode_for(mean_samples);
++
++         uint64_t mean_draw_bandwidth = draw_call_bandwidth(mean_samples);
++         *estimate = {
++            .valid = true,
++            .measure = true, /* The caller settles this. */
++            .replay_flipped = replay_bandwidth && mode == render_mode::SYSMEM &&
++                              mode_with(mean_samples, 0) == render_mode::GMEM,
++            .hash = history.hash,
++            .mean_samples = mean_samples,
++            .sysmem_bandwidth = sysmem_attachment_bandwidth + mean_draw_bandwidth,
++            .gmem_bandwidth = (gmem_attachment_bandwidth * 11 + mean_draw_bandwidth) / 10,
++            .replay_bandwidth = replay_bandwidth,
++         };
++
++         *measure = true;
++         if (settle && results.load(std::memory_order_relaxed) >= SETTLE_MIN_RESULTS) {
++            uint64_t last = last_samples.load(std::memory_order_relaxed);
++            uint64_t lo = MIN2(mean_samples, last), hi = MAX2(mean_samples, last);
++
++            /* Settled if the decision would hold with half the smaller or twice the larger of the mean and the last
++             * result, or if the last result agrees with the mean's decision and is within 1/8 of the mean, in which
++             * case further results could only nudge the mean.
++             */
++            bool distant = mode_for(lo / 2) == mode && mode_for(hi * 2) == mode;
++            bool steady = mode_for(last) == mode && (hi - lo) * 8 <= mean_samples + 8;
++
++            if (distant || steady) {
++               uint32_t left = unmeasured_left.load(std::memory_order_relaxed);
++               if (left > 0) {
++                  unmeasured_left.store(left - 1, std::memory_order_relaxed);
++                  *measure = false;
++               } else {
++                  unmeasured_left.store(SETTLE_INTERVAL - 1, std::memory_order_relaxed);
++               }
++            } else {
++               unmeasured_left.store(0, std::memory_order_relaxed);
++            }
++         }
+ 
+          UNUSED const VkExtent2D &extent = cmd_state->render_areas[0].extent;
+          at_log_bandwidth_h(
+-            "%" PRIu32 " selecting %s\n"
++            "%" PRIu32 " selecting %s%s\n"
+             "   mean_samples=%" PRIu64 ", draw_bandwidth_per_sample=%.2f, total_draw_call_bandwidth=%" PRIu64
+             ", render_areas[0]=%" PRIu32 "x%" PRIu32 ", sysmem_bandwidth_per_pixel=%" PRIu32
+-            ", gmem_bandwidth_per_pixel=%" PRIu32 ", sysmem_bandwidth=%" PRIu64 ", gmem_bandwidth=%" PRIu64,
+-            history.hash, rp_state->drawcall_count, render_mode_str(mode), mean_samples,
+-            static_cast<float>(rp_state->drawcall_bandwidth_per_sample_sum) / rp_state->drawcall_count,
+-            total_draw_call_bandwidth,
+-            extent.width, extent.height, pass->sysmem_bandwidth_per_pixel, pass->gmem_bandwidth_per_pixel,
+-            sysmem_bandwidth, gmem_bandwidth);
++            ", gmem_bandwidth_per_pixel=%" PRIu32,
++            history.hash, rp_state->drawcall_count, render_mode_str(mode), *measure ? "" : " (settled)",
++            mean_samples, static_cast<float>(rp_state->drawcall_bandwidth_per_sample_sum) / rp_state->drawcall_count,
++            draw_call_bandwidth(mean_samples), extent.width, extent.height, pass->sysmem_bandwidth_per_pixel,
++            pass->gmem_bandwidth_per_pixel);
+ 
+          return mode;
+       }
+@@ -1365,8 +1574,6 @@ tu_autotune::rp_history_handle::~rp_history_handle()
+    if (!history)
+       return;
+ 
+-   history->last_use_ts.store(os_time_get_nano(), std::memory_order_relaxed);
+-
+    /* Release, so that the reaper can't free the history before the accesses through this handle. */
+    ASSERTED uint32_t old_refcount = history->refcount.fetch_sub(1, std::memory_order_release);
+    assert(old_refcount != 0); /* Underflow check. */
+@@ -1388,27 +1595,10 @@ tu_autotune::find_rp_history(const rp_key &key)
+    return rp_history_handle(nullptr);
+ }
+ 
+-tu_autotune::rp_history_handle
+-tu_autotune::find_or_create_rp_history(const rp_key &key)
+-{
+-   rp_history_handle existing = find_rp_history(key);
+-   if (existing)
+-      return existing;
+-
+-   /* If we reach here, we have to create a new history. */
+-   std::unique_lock lock(rp_mutex);
+-   auto it = rp_histories.find(key);
+-   if (it != rp_histories.end())
+-      return it->second; /* Another thread created the history while we were waiting for the lock. */
+-   auto history = rp_histories.emplace(std::make_pair(key, key.hash));
+-   return rp_history_handle(history.first->second);
+-}
+-
+ void
+-tu_autotune::reap_old_rp_histories()
++tu_autotune::reap_old_rp_histories(uint64_t now)
+ {
+    constexpr uint64_t REAP_INTERVAL_NS = 10'000'000'000; /* 10s */
+-   uint64_t now = os_time_get_nano();
+    if (last_reap_ts + REAP_INTERVAL_NS > now)
+       return;
+    last_reap_ts = now;
+@@ -1484,7 +1674,7 @@ tu_autotune::rp_latency_tracker::remove_old_timestamps(uint64_t now)
+ }
+ 
+ void
+-tu_autotune::cleanup_latency_tracking()
++tu_autotune::cleanup_latency_tracking(uint64_t now)
+ {
+    constexpr uint64_t CLEANUP_INTERVAL_NS = 10'000'000'000;         /* 10s */
+    constexpr uint64_t FORGET_ABOUT_DELAY_AFTER_NS = 20'000'000'000; /* 20s */
+@@ -1492,7 +1682,6 @@ tu_autotune::cleanup_latency_tracking()
+    if (!active_config.load().test(mod_flag::PREEMPT_OPTIMIZE))
+       return;
+ 
+-   uint64_t now = os_time_get_nano();
+    if (last_latency_cleanup_ts + CLEANUP_INTERVAL_NS > now)
+       return;
+    last_latency_cleanup_ts = now;
+@@ -1630,9 +1819,15 @@ tu_autotune::on_submit(struct tu_cmd_buffer **cmd_buffers, uint32_t cmd_buffer_c
+     * entries. It's also important that any entries are processed here because we always want to ensure that we've
+     * processed all entries from prior CBs before we submit any new CBs with the same RP to the GPU.
+     */
++   uint64_t now = os_time_get_nano();
++   coarse_now_ns.store(now, std::memory_order_relaxed);
++
++   if (stats_enabled)
++      log_stats(now);
++
+    process_entries();
+-   cleanup_latency_tracking();
+-   reap_old_rp_histories();
++   cleanup_latency_tracking(now);
++   reap_old_rp_histories(now);
+ 
+    bool has_results = false;
+    for (uint32_t i = 0; i < cmd_buffer_count; i++) {
+@@ -1669,11 +1864,66 @@ tu_autotune::on_submit(struct tu_cmd_buffer **cmd_buffers, uint32_t cmd_buffer_c
+    return fence_cs;
+ }
+ 
++void
++tu_autotune::log_stats(uint64_t now)
++{
++   constexpr uint64_t LOG_INTERVAL_NS = 1'000'000'000;
++
++   stats.submits++;
++   if (stats.last_log_ns == 0)
++      stats.last_log_ns = now;
++   if (now - stats.last_log_ns < LOG_INTERVAL_NS)
++      return;
++
++   size_t histories;
++   {
++      std::shared_lock lock(rp_mutex);
++      histories = rp_histories.size();
++   }
++
++   mesa_logi("autotune stats: %.2f s, %" PRIu32 " submits, %" PRIu32 " passes, %" PRIu32 " tuned, %" PRIu32
++             " measured, %" PRIu32 " gmem, %" PRIu32 " sysmem by replay cost, %" PRIu32 " new histories, %zu histories",
++             (now - stats.last_log_ns) / 1e9, stats.submits, stats.passes.exchange(0, std::memory_order_relaxed),
++             stats.tuned.exchange(0, std::memory_order_relaxed), stats.measured.exchange(0, std::memory_order_relaxed),
++             stats.gmem.exchange(0, std::memory_order_relaxed),
++             stats.replay_sysmem.exchange(0, std::memory_order_relaxed),
++             stats.new_histories.exchange(0, std::memory_order_relaxed), histories);
++
++   stats.submits = 0;
++   stats.last_log_ns = now;
++}
++
+ tu_autotune::tu_autotune(struct tu_device *device, VkResult &result)
+-    : device(device), supported_mod_flags(get_supported_mod_flags(device)), active_config(get_env_config())
++    : device(device), supported_mod_flags(get_supported_mod_flags(device)), active_config(get_env_config()),
++      coarse_now_ns(os_time_get_nano())
+ {
+    tu_bo_suballocator_init(&suballoc, device, 128 * 1024, TU_BO_ALLOC_INTERNAL_RESOURCE, "autotune_suballoc");
+ 
++   replay_cost = get_replay_cost();
++
++   stats_enabled = debug_get_bool_option("TU_AUTOTUNE_STATS", false);
++   if (stats_enabled)
++      mesa_logi("autotune: %s, replay cost %" PRIu32 " per draw, %" PRIu32 " per draw and bin, %" PRIu32 " per bin",
++                active_config.load().to_string().c_str(), replay_cost.per_draw, replay_cost.per_draw_bin,
++                replay_cost.per_bin);
++
++   const char *log_path = os_get_option("TU_AUTOTUNE_LOG");
++   if (log_path && *log_path) {
++      decision_log = fopen(log_path, "a");
++      if (decision_log) {
++         decision_log_start_ns = os_time_get_nano();
++         const char *name = fd_dev_name(&device->physical_device->dev_id);
++         fprintf(decision_log,
++                 "# tu autotune decision log: gpu=%s chip_id=0x%" PRIx64 " %s replay_draw=%" PRIu32 " replay_k=%" PRIu32
++                 " replay_bin=%" PRIu32 "\n",
++                 name ? name : "?", device->physical_device->dev_id.chip_id,
++                 active_config.load().to_string().c_str(), replay_cost.per_draw, replay_cost.per_draw_bin,
++                 replay_cost.per_bin);
++      } else {
++         mesa_logw("autotune: cannot open TU_AUTOTUNE_LOG=%s", log_path);
++      }
++   }
++
+    if (supports_preempt_latency_tracking()) {
+       const char *fail_reason = nullptr;
+ 
+@@ -1722,12 +1972,17 @@ tu_autotune::~tu_autotune()
+    active_batches.clear();
+    tu_bo_suballocator_finish(&suballoc);
+ 
++   if (decision_log)
++      fclose(decision_log);
++
+    fd_perfcntr_release(device->perfcntrs, preemption_latency_counter);
+    fd_perfcntr_release(device->perfcntrs, always_count_counter);
+ }
+ 
+ tu_autotune::cmd_buf_ctx::cmd_buf_ctx(struct tu_autotune &autotune): batch(autotune.create_batch())
+ {
++   if (autotune.decision_log)
++      serial = autotune.next_cb_serial.fetch_add(1, std::memory_order_relaxed);
+ }
+ 
+ tu_autotune::cmd_buf_ctx::~cmd_buf_ctx()
+@@ -1754,6 +2009,67 @@ void
+ tu_autotune::cmd_buf_ctx::reset(struct tu_autotune &autotune)
+ {
+    batch = autotune.create_batch();
++   clear_rp_instances();
++   if (autotune.decision_log) {
++      serial = autotune.next_cb_serial.fetch_add(1, std::memory_order_relaxed);
++      rp_index = 0;
++   }
++}
++
++void
++tu_autotune::cmd_buf_ctx::clear_rp_instances()
++{
++   rp_instances_used = 0;
++   if (++rp_instances_gen == 0) {
++      for (rp_instance_slot &slot : rp_instances)
++         slot.gen = 0;
++      rp_instances_gen = 1;
++   }
++}
++
++tu_autotune::cmd_buf_ctx::rp_instance_slot *
++tu_autotune::cmd_buf_ctx::find_rp_instance(uint64_t hash, bool insert)
++{
++   constexpr size_t INITIAL_SLOTS = 256;
++
++   if (rp_instances.empty()) {
++      if (!insert)
++         return nullptr;
++      rp_instances.assign(INITIAL_SLOTS, rp_instance_slot { 0, 0, 0 });
++   }
++
++   for (;;) {
++      size_t mask = rp_instances.size() - 1;
++      for (size_t i = hash & mask;; i = (i + 1) & mask) {
++         rp_instance_slot &slot = rp_instances[i];
++         if (slot.gen == rp_instances_gen) {
++            if (slot.hash == hash)
++               return &slot;
++            continue;
++         }
++
++         if (!insert)
++            return nullptr;
++         if ((rp_instances_used + 1) * 2 > rp_instances.size())
++            break; /* Keep the load under half, grow and probe again. */
++
++         slot = rp_instance_slot { hash, 0, rp_instances_gen };
++         rp_instances_used++;
++         return &slot;
++      }
++
++      std::vector<rp_instance_slot> old(rp_instances.size() * 2, rp_instance_slot { 0, 0, 0 });
++      old.swap(rp_instances);
++      mask = rp_instances.size() - 1;
++      for (const rp_instance_slot &slot : old) {
++         if (slot.gen != rp_instances_gen)
++            continue;
++         size_t i = slot.hash & mask;
++         while (rp_instances[i].gen == rp_instances_gen)
++            i = (i + 1) & mask;
++         rp_instances[i] = slot;
++      }
++   }
+ }
+ 
+ tu_autotune::rp_entry *
+@@ -1777,15 +2093,15 @@ tu_autotune::cmd_buf_ctx::generate_rp_key(const struct tu_render_pass *pass,
+    /* When nearly identical renderpasses appear multiple times within the same command buffer, we need to generate a
+     * unique hash for each instance to distinguish them. While this approach doesn't address identical renderpasses
+     * across different command buffers, it is good enough in most cases.
++    *
++    * The first instance keeps the plain hash, the n-th (n >= 1) is salted with n.
+     */
+-   auto it = this->batch->all_renderpasses.find(key.hash);
+-   if (it != this->batch->all_renderpasses.end()) {
+-      key = rp_key(key, it->second);
+-      if (record_instance)
+-         it->second++;
+-   } else {
+-      if (record_instance)
+-         this->batch->all_renderpasses[key.hash] = 1;
++   rp_instance_slot *slot = find_rp_instance(key.hash, record_instance);
++   if (slot && slot->count > 0)
++      key = rp_key(key, slot->count);
++   if (record_instance) {
++      slot->count++;
++      this->batch->has_renderpasses = true;
+    }
+ 
+    return key;
+@@ -1803,6 +2119,10 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+ 
+    /* Just to ensure a segfault for accesses, in case we don't set it. */
+    *rp_ctx = nullptr;
++   cb_ctx.estimate.valid = false;
++
++   if (stats_enabled)
++      stats.passes.fetch_add(1, std::memory_order_relaxed);
+ 
+    /* Records why the mode wasn't the autotuner's to pick, for the trace and for anything else that wants to tell a
+     * tuned RP apart from one whose mode was decided for it.
+@@ -1906,11 +2226,35 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+    else
+       key = cb_ctx.generate_rp_key(pass, framebuffer, cmd_buffer);
+ 
+-   rp_history_handle history_handle = find_or_create_rp_history(key);
+-   rp_history &history = *history_handle;
++   if (config.test(mod_flag::PREEMPT_OPTIMIZE) && !latency_info && !key_opt)
++      latency_info = get_rp_latency_info(key.hash, true);
++
++   /* rp_mutex is held from the lookup until the entry holds its own reference, so the reaper cannot free the history
++    * under us. Nothing below takes another lock (rp_latency_mutex is taken above, cleanup_latency_tracking() takes it
++    * before rp_mutex).
++    */
++   uint64_t now = coarse_now_ns.load(std::memory_order_relaxed);
++   std::shared_lock shared_lock(rp_mutex);
++   std::unique_lock<std::shared_mutex> unique_lock;
++   bool created = false;
++   auto it = rp_histories.find(key);
++   if (it == rp_histories.end()) {
++      shared_lock.unlock();
++      unique_lock = std::unique_lock<std::shared_mutex>(rp_mutex);
++      it = rp_histories.find(key); /* Another thread may have created it while we were waiting for the lock. */
++      if (it == rp_histories.end()) {
++         it = rp_histories
++                 .emplace(std::piecewise_construct, std::forward_as_tuple(key), std::forward_as_tuple(key.hash, now))
++                 .first;
++         created = true;
++         if (stats_enabled)
++            stats.new_histories.fetch_add(1, std::memory_order_relaxed);
++      }
++   }
++   rp_history &history = it->second;
++   history.last_use_ts.store(now, std::memory_order_relaxed);
++
+    if (config.test(mod_flag::PREEMPT_OPTIMIZE)) {
+-      if (!latency_info && !key_opt)
+-         latency_info = get_rp_latency_info(key.hash, true);
+       assert(latency_info); /* Should always have it at this point. */
+ 
+       if (!latency_info->seen_latency_spike) {
+@@ -1927,29 +2271,97 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+          history.preempt_optimize.mark_as_latency_sensitive();
+       }
+    }
+-   *rp_ctx = cb_ctx.attach_rp_entry(device, std::move(history_handle), config, rp_state->drawcall_count);
+ 
++   render_mode mode = default_mode;
++   const char *reason = nullptr;
++   bool measure = true;
+    if (config.test(mod_flag::PREEMPT_OPTIMIZE) && history.preempt_optimize.is_latency_sensitive()) {
+       /* Try to mitigate the risk of high preemption latency by always using GMEM, which should break up any larger
+        * draws into smaller ones with tiling.
+        */
+       at_log_base_h("high preemption latency risk, using GMEM", key.hash);
+-      return forced("High preemption latency risk", render_mode::GMEM);
+-   }
+-
+-   if (early_return_mode) {
++      mode = render_mode::GMEM;
++      reason = "High preemption latency risk";
++   } else if (early_return_mode) {
+       at_log_base_h("%" PRIu32 " draw calls, using %s (late)", key.hash, rp_state->drawcall_count,
+                     render_mode_str(*early_return_mode));
+-      return forced(early_return_reason, *early_return_mode);
++      mode = *early_return_mode;
++      reason = early_return_reason;
++   } else if (config.is_enabled(algorithm::PROFILED) || config.is_enabled(algorithm::PROFILED_IMM)) {
++      mode = history.profiled.get_optimal_mode(history);
++   } else if (config.is_enabled(algorithm::BANDWIDTH)) {
++      /* Preemption-latency tracking needs the per-RP timestamps of every instance, so it never settles. */
++      bool settle = config.test(mod_flag::SETTLE) && !config.test(mod_flag::PREEMPT_OPTIMIZE);
++      mode = history.bandwidth.get_optimal_mode(history, cmd_state, pass, framebuffer, rp_state, replay_cost, settle,
++                                                &measure, &cb_ctx.estimate);
++
++      /* A key seen for the first time may never come back (an image recreated every frame gets a new key every frame).
++       * Its first decision rests on the attachment traffic alone either way, so learning starts at the second instance.
++       */
++      if (settle && created)
++         measure = false;
++      cb_ctx.estimate.measure = measure;
++   }
++
++   /* An unmeasured pass gets no entry: no result buffer, no samples-passed events, nothing to process at submit. */
++   if (measure)
++      *rp_ctx = cb_ctx.attach_rp_entry(device, rp_history_handle(history), config, rp_state->drawcall_count);
++
++   if (stats_enabled) {
++      stats.tuned.fetch_add(1, std::memory_order_relaxed);
++      if (measure)
++         stats.measured.fetch_add(1, std::memory_order_relaxed);
++      if (mode == render_mode::GMEM)
++         stats.gmem.fetch_add(1, std::memory_order_relaxed);
++      if (cb_ctx.estimate.valid && cb_ctx.estimate.replay_flipped)
++         stats.replay_sysmem.fetch_add(1, std::memory_order_relaxed);
+    }
+ 
+-   if (config.is_enabled(algorithm::PROFILED) || config.is_enabled(algorithm::PROFILED_IMM))
+-      return history.profiled.get_optimal_mode(history);
++   return reason ? forced(reason, mode) : mode;
++}
++
++void
++tu_autotune::log_decision(struct tu_cmd_buffer *cmd_buffer, bool sysmem)
++{
++   if (!decision_log)
++      return;
++
++   const struct tu_cmd_state *cmd_state = &cmd_buffer->state;
++   const struct tu_render_pass *pass = cmd_state->pass;
++   const struct tu_framebuffer *framebuffer = cmd_state->framebuffer;
++   const struct tu_render_pass_state *rp_state = &cmd_state->rp;
++   cmd_buf_ctx &cb_ctx = cmd_buffer->autotune_ctx;
++   const VkExtent2D &area = cmd_state->render_areas[0].extent;
++   const VkExtent2D &tiles = cmd_state->tiling->vsc.tile_count;
++
++   /* The estimate fields are '-' when the BANDWIDTH estimate was not computed for this pass (mode forced, or another
++    * algorithm). sysmem_bw and gmem_bw are the two sides without replay_bw; GMEM won when sysmem_bw > gmem_bw +
++    * replay_bw. The pass's bytes per pixel and area let a forced pass's attachment traffic be computed offline.
++    */
++   const cmd_buf_ctx::bandwidth_estimate &e = cb_ctx.estimate;
++   char est[160];
++   if (e.valid) {
++      snprintf(est, sizeof(est),
++               "hash=%016" PRIx64 " samples=%" PRIu64 " sysmem_bw=%" PRIu64 " gmem_bw=%" PRIu64 " replay_bw=%" PRIu64
++               " measured=%d flip=%d",
++               e.hash, e.mean_samples, e.sysmem_bandwidth, e.gmem_bandwidth, e.replay_bandwidth, e.measure,
++               e.replay_flipped);
++   } else {
++      snprintf(est, sizeof(est), "hash=- samples=- sysmem_bw=- gmem_bw=- replay_bw=- measured=- flip=-");
++   }
+ 
+-   if (config.is_enabled(algorithm::BANDWIDTH))
+-      return history.bandwidth.get_optimal_mode(history, cmd_state, pass, framebuffer, rp_state);
++   fprintf(decision_log,
++           "cb=%" PRIu32 " rp=%" PRIu32 " t_ms=%.3f draws=%" PRIu32 " bins=%" PRIu32 "x%" PRIu32 " area=%" PRIu32
++           "x%" PRIu32 " fb=%" PRIu32 "x%" PRIu32 "x%" PRIu32 " sys_bpp=%" PRIu32 " gmem_bpp=%" PRIu32 " %s mode=%s"
++           " reason=%s\n",
++           cb_ctx.serial, cb_ctx.rp_index, (os_time_get_nano() - decision_log_start_ns) / 1e6,
++           rp_state->drawcall_count, tiles.width, tiles.height, area.width, area.height, framebuffer->width,
++           framebuffer->height, framebuffer->layers, pass->sysmem_bandwidth_per_pixel, pass->gmem_bandwidth_per_pixel,
++           est, sysmem ? "SYSMEM" : "GMEM",
++           rp_state->force_render_mode_reason ? rp_state->force_render_mode_reason : "-");
+ 
+-   return default_mode;
++   cb_ctx.rp_index++;
++   cb_ctx.estimate.valid = false;
+ }
+ 
+ uint32_t
+@@ -1977,6 +2389,7 @@ tu_autotune::get_tile_size_divisor(struct tu_cmd_buffer *cmd_buffer)
+       at_log_base_h("no RP history found, using tile_size_divisor=1", key.hash);
+       return 1;
+    }
++   history->last_use_ts.store(coarse_now_ns.load(std::memory_order_relaxed), std::memory_order_relaxed);
+ 
+    uint32_t tile_size_divisor = history->preempt_optimize.get_tile_size_divisor();
+ 
+diff --git a/src/freedreno/vulkan/tu_autotune.h b/src/freedreno/vulkan/tu_autotune.h
+index f2271ea7c47..af340b1f67a 100644
+--- a/src/freedreno/vulkan/tu_autotune.h
++++ b/src/freedreno/vulkan/tu_autotune.h
+@@ -7,6 +7,7 @@
+ #define TU_AUTOTUNE_H
+ 
+ #include <atomic>
++#include <cstdio>
+ #include <deque>
+ #include <memory>
+ #include <mutex>
+@@ -128,7 +129,7 @@ struct tu_autotune {
+       uint32_t fence; /* The fence value which is used to signal the completion of the CB submission. This is used to
+                          determine when the entries can be processed. */
+       std::vector<std::unique_ptr<rp_entry>> entries;
+-      std::unordered_map<uint64_t, uint32_t> all_renderpasses;
++      bool has_renderpasses = false; /* Whether any RP instance was recorded into this batch. */
+ 
+       rp_batch_preempt_latency preempt_latency;
+ 
+@@ -203,7 +204,7 @@ struct tu_autotune {
+     *
+     * Note: This should *NEVER* be used to calculate the hash itself as it would lead to the hash being calculated
+     *       multiple times, rather than being calculated once and reused when there's multiple successive lookups like
+-    *       with find_or_create_rp_history() and providing the hash to the rp_history constructor.
++    *       with get_optimal_mode() and providing the hash to the rp_history constructor.
+     */
+    struct rp_hash {
+       constexpr size_t operator()(const rp_key &key) const noexcept
+@@ -219,10 +220,50 @@ struct tu_autotune {
+    std::shared_mutex rp_mutex;
+    uint64_t last_reap_ts = 0;
+ 
+-   /* Note: These will internally lock rp_mutex internally, no need to lock it. */
++   /* Monotonic time sampled once per submit, used for the history usage timestamps so that recording a render pass
++    * does not read the clock. The reaping and latency windows it feeds are seconds long.
++    */
++   std::atomic<uint64_t> coarse_now_ns;
++
++   /* TU_AUTOTUNE_STATS: once a second, log how many render passes reached get_optimal_mode, how many were tuned,
++    * measured and sent to GMEM, and how many histories were created. Counted only when enabled.
++    */
++   struct stats_t {
++      std::atomic<uint32_t> passes = 0;
++      std::atomic<uint32_t> tuned = 0;
++      std::atomic<uint32_t> measured = 0;
++      std::atomic<uint32_t> gmem = 0;
++      std::atomic<uint32_t> replay_sysmem = 0; /* ARMSX2: SYSMEM only because of the replay cost. */
++      std::atomic<uint32_t> new_histories = 0;
++      uint32_t submits = 0;
++      uint64_t last_log_ns = 0;
++   } stats;
++   bool stats_enabled = false;
++   void log_stats(uint64_t now);
++
++   /* ARMSX2: the BANDWIDTH algorithm's cost, in its byte units, of GMEM walking the draw stream in the binning pass
++    * and once more per bin: draws * (per_draw + per_draw_bin * replayed_bins) + per_bin * replayed_bins is added to
++    * the GMEM side, where replayed_bins is the bin count minus the first bin (0 for a one-bin pass). Set per GPU in
++    * get_replay_cost(): a table row, or the default for a GPU with no row.
++    */
++   struct replay_cost_t {
++      uint32_t per_draw = 0;
++      uint32_t per_draw_bin = 0;
++      uint32_t per_bin = 0;
++   } replay_cost;
++   replay_cost_t get_replay_cost() const;
++
++   /* ARMSX2: TU_AUTOTUNE_LOG=<file> appends one line per render pass: who chose the mode and why, the pass's draws,
++    * bins and area, and the BANDWIDTH estimate's terms, so that a replay cost can be scored offline against per-pass
++    * timings. Null when the option is unset.
++    */
++   FILE *decision_log = nullptr;
++   uint64_t decision_log_start_ns = 0;
++   std::atomic<uint32_t> next_cb_serial = 0;
++
++   /* Note: This will internally lock rp_mutex internally, no need to lock it. */
+    rp_history_handle find_rp_history(const rp_key &key);
+-   rp_history_handle find_or_create_rp_history(const rp_key &key);
+-   void reap_old_rp_histories();
++   void reap_old_rp_histories(uint64_t now);
+ 
+    /** Preemption Latency Tracking **/
+ 
+@@ -253,7 +294,7 @@ struct tu_autotune {
+    struct tu_draw_state reset_rp_hash_draw_state;
+ 
+    bool supports_preempt_latency_tracking() const;
+-   void cleanup_latency_tracking();
++   void cleanup_latency_tracking(uint64_t now);
+    tu_autotune::rp_latency_info get_rp_latency_info(uint64_t rp_hash, bool unmark_sensitive);
+    void write_preempt_counters_to_iova(struct tu_cs *cs,
+                                        bool emit_selector,
+@@ -276,10 +317,44 @@ struct tu_autotune {
+     *       done through tu_autotune.
+     */
+    struct cmd_buf_ctx {
++    public:
++      /* ARMSX2: the BANDWIDTH terms of the pass being decided, written by get_optimal_mode() for TU_AUTOTUNE_STATS
++       * and read by log_decision() for the same pass.
++       */
++      struct bandwidth_estimate {
++         bool valid;
++         bool measure;
++         bool replay_flipped; /* SYSMEM only because of the replay cost. */
++         uint64_t hash;
++         uint64_t mean_samples;
++         uint64_t sysmem_bandwidth;
++         uint64_t gmem_bandwidth; /* Without the replay cost. */
++         uint64_t replay_bandwidth;
++      };
++
+     private:
+       /* A batch of all entries from RPs within this CB. */
+       std::shared_ptr<rp_entry_batch> batch;
+ 
++      /* How many times each RP hash was seen in this CB, for salting repeated instances. An open-addressed table that
++       * keeps its storage across resets; a slot is live only when its generation matches rp_instances_gen.
++       */
++      struct rp_instance_slot {
++         uint64_t hash;
++         uint32_t count;
++         uint32_t gen;
++      };
++      std::vector<rp_instance_slot> rp_instances;
++      uint32_t rp_instances_gen = 1;
++      uint32_t rp_instances_used = 0;
++
++      rp_instance_slot *find_rp_instance(uint64_t hash, bool insert);
++      void clear_rp_instances();
++
++      bandwidth_estimate estimate = {};
++      uint32_t serial = 0;   /* ARMSX2: TU_AUTOTUNE_LOG's command buffer number, new on every reset. */
++      uint32_t rp_index = 0; /* ARMSX2: render passes logged since the reset. */
++
+       /* Creates a new RP entry attached to this CB. */
+       rp_entry *
+       attach_rp_entry(struct tu_device *device, rp_history_handle &&history, config_t config, uint32_t draw_count);
+@@ -316,6 +391,9 @@ struct tu_autotune {
+    /* Note: For preemption latency tracking to work, key_opt from emit_preempt_latency_tracking_rp_hash() must be used. */
+    render_mode get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx, rp_key_opt key_opt);
+ 
++   /* ARMSX2: TU_AUTOTUNE_LOG. Called once per render pass once its mode is final, whatever decided it. */
++   void log_decision(struct tu_cmd_buffer *cmd_buffer, bool sysmem);
++
+    /* Returns the optimal tile size divisor for the given CB state. */
+    uint32_t get_tile_size_divisor(struct tu_cmd_buffer *cmd_buffer);
+ 
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index b2c7acdf761..2cbc2bd1bdc 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -4289,7 +4289,10 @@ tu_cmd_render(struct tu_cmd_buffer *cmd_buffer,
+    tu_autotune::rp_key_opt rp_key = cmd_buffer->device->autotune->emit_preempt_latency_tracking_rp_hash(cmd_buffer);
+ 
+    tu_autotune::rp_ctx_t rp_ctx = NULL;
+-   if (use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key))
++   bool sysmem = use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key);
++   /* ARMSX2: TU_AUTOTUNE_LOG, one line per render pass. */
++   cmd_buffer->device->autotune->log_decision(cmd_buffer, sysmem);
++   if (sysmem)
+       tu_cmd_render_sysmem<CHIP>(cmd_buffer, rp_ctx);
+    else
+       tu_cmd_render_tiles<CHIP>(cmd_buffer, rp_ctx, fdm_offsets);
