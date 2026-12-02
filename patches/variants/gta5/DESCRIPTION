@@ -1,1 +1,1 @@
--mixed for FivePocket (GTA V): same as -mixed, with enable_tp_ubwc_flag_hint=False (Qualcomm A722 blob TPL1_DBG_ECO_CNTL1=0x700) and TU_Z_BATCH_CLEARS=false. Meant to fix black tiles on water and interior doorways without losing -mixed speed.
+-mixed for FivePocket (GTA V): the same build as -mixed, but the Turnip-Z texture fast path (nearest mip filter, no anisotropy, +0.45 LOD bias) is off by default. Meant to fix black tiles on water and when looking outside from an interior. Option: TU_Z_TEXFAST=1 brings back the -mixed behaviour.
