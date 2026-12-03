@@ -68,6 +68,7 @@ Built on upstream Mesa 27.0.0-devel pinned to commit 74920caaa0be, using Android
 * 57: Duo profile check (num_ccu = 2, tile_align_h = 16, highest_bank_bit = 15, cs_shared_mem_size = 32 KiB). The build fails if num_ccu or tile_align_h drift.
 * 58: No forced per-sample FS interpolation under sample shading (Eden MSAA blits).
 * 65: Fourth upstream backport, fixes only (ir3 (ss)/(sy) kept on jumps removed by opt_jump, ir3 RA predicate live-in merge, no dynamic-offset upload for the empty FS). The commit list is at the top of the patch.
+* 66: Fifth upstream backport, fixes only (KGSL really keeps IB buffers below the 4 GB boundary for the firmware's preemption bug, only for IB1 buffers; ir3 integer division exact for large divisors; 4444/1555 MSAA resolves in GMEM). The commit list is at the top of the patch.
 
 ---
 
