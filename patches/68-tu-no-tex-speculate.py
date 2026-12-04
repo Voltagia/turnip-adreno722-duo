@@ -9,8 +9,11 @@ on the device with plain upstream builds: 267c46e4351 (the commit before) is
 fine, e14b425cb70 flickers; faux123's 26.3-devel build and the Qualcomm
 driver are fine. Turning off only the texture/image part did not help.
 
-TU_Z_SPECULATE is a bit mask of the parts to keep (default 0 = none, as
-before e14b425cb70):
+Tested on the Duo (shader caches off): UBO/SSBO speculation alone (2) or
+descriptor speculation alone (4) is fine; both together (6) flicker, as does
+upstream (7). Default 2 keeps UBO/SSBO speculation (UBO-to-const promotion).
+
+TU_Z_SPECULATE is a bit mask of the parts to keep (default 2):
   1  texture ops and image loads
   2  UBO/SSBO loads
   4  bindless descriptor prefetch
@@ -66,7 +69,7 @@ helper = (
     "static bool\ntu_z_speculate(unsigned bit)\n{\n"
     "   static int v = -1;\n"
     "   if (v < 0)\n"
-    "      v = (int) debug_get_num_option(\"TU_Z_SPECULATE\", 0);\n"
+    "      v = (int) debug_get_num_option(\"TU_Z_SPECULATE\", 2);\n"
     "   return (v & bit) != 0;\n}\n"
 )
 anchor = "static nir_def *\nbindless_resource_ir3("
