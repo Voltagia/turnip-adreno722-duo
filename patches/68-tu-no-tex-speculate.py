@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""Do not mark Vulkan texture and image loads as speculatable.
+"""Undo the speculation marks of upstream e14b425cb70 on Turnip.
 
-Upstream e14b425cb70 ("tu: Correctly set speculatability", 2026-08-26) sets
-tex->can_speculate = true on every Vulkan texture op in lower_tex() (vtn
-leaves it false for Vulkan) and adds ACCESS_CAN_SPECULATE to image loads.
-With it, the semi-transparent guide box at the start of Super Mario 3D World
-+ Bowser's Fury flickers in Eden on the Adreno 722. Bisected on the device
-with plain upstream builds: 267c46e4351 (the commit before) is fine,
-e14b425cb70 flickers; faux123's 26.3-devel build and the Qualcomm driver are
-fine.
+Upstream e14b425cb70 ("tu: Correctly set speculatability", 2026-08-26) marks
+Vulkan texture ops, image loads, UBO/SSBO loads and bindless descriptors as
+speculatable. With it, the semi-transparent guide box at the start of Super
+Mario 3D World + Bowser's Fury flickers in Eden on the Adreno 722. Bisected
+on the device with plain upstream builds: 267c46e4351 (the commit before) is
+fine, e14b425cb70 flickers; faux123's 26.3-devel build and the Qualcomm
+driver are fine. Turning off only the texture/image part did not help.
 
-This keeps the descriptor and UBO/SSBO parts of the commit (ir3 relies on
-them for UBO-to-const promotion) and only turns texture/image speculation
-back off. TU_Z_TEX_SPECULATE=1 restores upstream behaviour.
+TU_Z_SPECULATE is a bit mask of the parts to keep (default 0 = none, as
+before e14b425cb70):
+  1  texture ops and image loads
+  2  UBO/SSBO loads
+  4  bindless descriptor prefetch
+7 restores upstream behaviour.
 
 Run from the Mesa source root.
 """
@@ -24,28 +26,32 @@ PATH = "src/freedreno/vulkan/tu_shader.cc"
 with open(PATH, encoding="utf-8") as f:
     text = f.read()
 
-if "tu_z_tex_speculate" in text:
+if "tu_z_speculate" in text:
     print(f"{NAME}: already applied")
     sys.exit(0)
 
 edits = [
-    (
-        "static bool\nlower_tex(nir_builder *b, nir_tex_instr *tex, struct tu_device *dev,\n"
-        "          struct tu_shader *shader, const struct tu_pipeline_layout *layout,\n"
-        "          uint32_t read_only_input_attachments, bool dynamic_renderpass)\n"
-        "{\n   tex->can_speculate = true;\n",
-        "static bool\nlower_tex(nir_builder *b, nir_tex_instr *tex, struct tu_device *dev,\n"
-        "          struct tu_shader *shader, const struct tu_pipeline_layout *layout,\n"
-        "          uint32_t read_only_input_attachments, bool dynamic_renderpass)\n"
-        "{\n   /* Turnip Duo (68-tu-no-tex-speculate.py): off unless TU_Z_TEX_SPECULATE=1. */\n"
-        "   tex->can_speculate = tu_z_tex_speculate();\n",
-    ),
-    (
-        "        instr->intrinsic == nir_intrinsic_image_deref_samples) &&\n"
-        "       descriptor_valid) {\n",
-        "        instr->intrinsic == nir_intrinsic_image_deref_samples) &&\n"
-        "       descriptor_valid && tu_z_tex_speculate()) {\n",
-    ),
+    # textures
+    ("{\n   tex->can_speculate = true;\n",
+     "{\n   /* Turnip Duo (68): TU_Z_SPECULATE bit 1. */\n"
+     "   tex->can_speculate = tu_z_speculate(1);\n"),
+    # images
+    ("        instr->intrinsic == nir_intrinsic_image_deref_samples) &&\n"
+     "       descriptor_valid) {\n",
+     "        instr->intrinsic == nir_intrinsic_image_deref_samples) &&\n"
+     "       descriptor_valid && tu_z_speculate(1)) {\n"),
+    # image/texture descriptors
+    ("   return bindless_resource_ir3(b, set, desc_offset, can_speculate_descriptor);\n}\n",
+     "   return bindless_resource_ir3(b, set, desc_offset,\n"
+     "                                can_speculate_descriptor && tu_z_speculate(4));\n}\n"),
+    # UBO/SSBO loads and their descriptors
+    ("   default:\n      return false;\n   }\n\n"
+     "   if ((intrin->intrinsic == nir_intrinsic_load_ubo ||\n",
+     "   default:\n      return false;\n   }\n\n"
+     "   /* Turnip Duo (68): TU_Z_SPECULATE bits 2 and 4. */\n"
+     "   can_speculate = can_speculate && tu_z_speculate(2);\n"
+     "   can_speculate_descriptor = can_speculate_descriptor && tu_z_speculate(4);\n\n"
+     "   if ((intrin->intrinsic == nir_intrinsic_load_ubo ||\n"),
 ]
 
 for old, new in edits:
@@ -54,13 +60,14 @@ for old, new in edits:
     text = text.replace(old, new)
 
 helper = (
-    "\n/* Turnip Duo (68-tu-no-tex-speculate.py): texture/image speculation from\n"
-    " * upstream e14b425cb70 makes semi-transparent UI flicker on the A722 in Eden. */\n"
-    "static bool\ntu_z_tex_speculate(void)\n{\n"
+    "\n/* Turnip Duo (68-tu-no-tex-speculate.py): the speculation marks from\n"
+    " * upstream e14b425cb70 make semi-transparent UI flicker on the A722 in Eden.\n"
+    " * TU_Z_SPECULATE: 1 textures/images, 2 UBO/SSBO loads, 4 descriptors. */\n"
+    "static bool\ntu_z_speculate(unsigned bit)\n{\n"
     "   static int v = -1;\n"
     "   if (v < 0)\n"
-    "      v = debug_get_bool_option(\"TU_Z_TEX_SPECULATE\", false);\n"
-    "   return v;\n}\n"
+    "      v = (int) debug_get_num_option(\"TU_Z_SPECULATE\", 0);\n"
+    "   return (v & bit) != 0;\n}\n"
 )
 anchor = "static nir_def *\nbindless_resource_ir3("
 if text.count(anchor) != 1:
