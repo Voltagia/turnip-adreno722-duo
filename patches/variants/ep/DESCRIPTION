@@ -1,0 +1,1 @@
+Test build: -auto with the early preamble back on for the A722, guarded by the Qualcomm QCTDD11168486 workaround (upstream c6032750c90, A740-only there). Not in the default build list.
