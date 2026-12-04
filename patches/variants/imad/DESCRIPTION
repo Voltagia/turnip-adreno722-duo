@@ -1,0 +1,1 @@
+Test build: -auto plus upstream MR 46978 (ir3 integer multiply-add fusing) and its NIR range-analysis prerequisites. Not in the default build list.
