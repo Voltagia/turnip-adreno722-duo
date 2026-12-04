@@ -1,0 +1,1 @@
+Test build: -auto with the early preamble back on for the A722, except for preambles with branches (Mesa MR 45752 ac532f96, a7xx gen1) and VS/tess/GS with constlen > 256 (MR 47042). Not in the default build list.

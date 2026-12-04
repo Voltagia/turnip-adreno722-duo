@@ -1,0 +1,1 @@
+Test build: -auto plus three a7xx gen1 fixes from Mesa MR 45752 (Danylo Piliaiev, draft): SUBPASS_FENCE only on gen2+, QCTDD07824087 alias.tex half/full registers, no GPR reuse for alias.tex groups. Not in the default build list.
