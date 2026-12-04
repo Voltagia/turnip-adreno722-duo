@@ -70,7 +70,7 @@ index e4cf29e8..e0d58a68 100644
          # Turnip Duo (71): generic clears, see Mesa MR 47041.
          has_generic_clear = True,
          QCTDD12766770 = True,
-+        # Turnip Duo gen1fix test: Mesa MR 45752 (QCTDD07824087, alias.tex no GPR reuse).
++        # Turnip Duo (73): Mesa MR 45752 (QCTDD07824087, alias.tex no GPR reuse).
 +        QCTDD07824087 = True,
 +        alias_tex_no_gpr_reuse_quirk = True,
      )
