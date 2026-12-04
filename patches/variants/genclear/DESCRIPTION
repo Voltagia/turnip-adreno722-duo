@@ -1,1 +1,0 @@
-Test build: -auto plus generic (hardware) clears on the A722 (has_generic_clear, as proposed upstream in MR 47041 for all A7XX) and the QCTDD12766770 r8g8 fast-clear workaround that goes with them. Not in the default build list.
