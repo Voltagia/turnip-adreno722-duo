@@ -1,7 +1,119 @@
-From 8a6d3838cba704ab334c4c1681dfc81f766d9666 Mon Sep 17 00:00:00 2001
+From ca301cf4e8d3d4707006eb183a637edb4143dc34 Mon Sep 17 00:00:00 2001
 From: Job Noorman <jnoorman@igalia.com>
 Date: Fri, 6 Nov 2026 17:20:20 +0100
-Subject: [PATCH 1/5] ir3: only fold fsat to (sat) on cat2/3 float instructions
+Subject: [PATCH 1/6] ir3: move is_cat[23]_float helper up in their file
+
+We need them higher up in the next commit.
+
+Signed-off-by: Job Noorman <jnoorman@igalia.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46027>
+(cherry picked from commit 87afb02bc7e54e6b47da4339a7b805e77751c9b7)
+---
+ src/freedreno/ir3/instr-a3xx.h | 76 +++++++++++++++++-----------------
+ 1 file changed, 38 insertions(+), 38 deletions(-)
+
+diff --git a/src/freedreno/ir3/instr-a3xx.h b/src/freedreno/ir3/instr-a3xx.h
+index 6f6e6a41..f4cf75e8 100644
+--- a/src/freedreno/ir3/instr-a3xx.h
++++ b/src/freedreno/ir3/instr-a3xx.h
+@@ -609,6 +609,44 @@ typedef enum {
+    CAT6_BINDLESS_NONUNIFORM = 6,
+ } cat6_desc_mode_t;
+ 
++static inline bool
++is_cat2_float(opc_t opc)
++{
++   switch (opc) {
++   case OPC_ADD_F:
++   case OPC_MIN_F:
++   case OPC_MAX_F:
++   case OPC_MUL_F:
++   case OPC_SIGN_F:
++   case OPC_CMPS_F:
++   case OPC_ABSNEG_F:
++   case OPC_CMPV_F:
++   case OPC_FLOOR_F:
++   case OPC_CEIL_F:
++   case OPC_RNDNE_F:
++   case OPC_RNDAZ_F:
++   case OPC_TRUNC_F:
++      return true;
++
++   default:
++      return false;
++   }
++}
++
++static inline bool
++is_cat3_float(opc_t opc)
++{
++   switch (opc) {
++   case OPC_MAD_F16:
++   case OPC_MAD_F32:
++   case OPC_SEL_F16:
++   case OPC_SEL_F32:
++      return true;
++   default:
++      return false;
++   }
++}
++
+ static inline bool
+ is_sat_compatible(opc_t opc)
+ {
+@@ -792,44 +830,6 @@ is_isam(opc_t opc)
+    }
+ }
+ 
+-static inline bool
+-is_cat2_float(opc_t opc)
+-{
+-   switch (opc) {
+-   case OPC_ADD_F:
+-   case OPC_MIN_F:
+-   case OPC_MAX_F:
+-   case OPC_MUL_F:
+-   case OPC_SIGN_F:
+-   case OPC_CMPS_F:
+-   case OPC_ABSNEG_F:
+-   case OPC_CMPV_F:
+-   case OPC_FLOOR_F:
+-   case OPC_CEIL_F:
+-   case OPC_RNDNE_F:
+-   case OPC_RNDAZ_F:
+-   case OPC_TRUNC_F:
+-      return true;
+-
+-   default:
+-      return false;
+-   }
+-}
+-
+-static inline bool
+-is_cat3_float(opc_t opc)
+-{
+-   switch (opc) {
+-   case OPC_MAD_F16:
+-   case OPC_MAD_F32:
+-   case OPC_SEL_F16:
+-   case OPC_SEL_F32:
+-      return true;
+-   default:
+-      return false;
+-   }
+-}
+-
+ static inline bool
+ is_cat3_alt(opc_t opc)
+ {
+-- 
+2.43.0
+
+
+From 9f264ea2ce97d618e9eab1e45b7f9fa55af9b61e Mon Sep 17 00:00:00 2001
+From: Job Noorman <jnoorman@igalia.com>
+Date: Fri, 6 Nov 2026 17:20:20 +0100
+Subject: [PATCH 2/6] ir3: only fold fsat to (sat) on cat2/3 float instructions
 
 We use is_sat_compatible to fold fsat into a (sat) on its src. (sat)
 only performs floating point saturation (fsat) on  floating point
@@ -18,10 +130,10 @@ Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46027>
  1 file changed, 1 insertion(+), 18 deletions(-)
 
 diff --git a/src/freedreno/ir3/instr-a3xx.h b/src/freedreno/ir3/instr-a3xx.h
-index 6f6e6a41..9ffbe56a 100644
+index f4cf75e8..92a39b57 100644
 --- a/src/freedreno/ir3/instr-a3xx.h
 +++ b/src/freedreno/ir3/instr-a3xx.h
-@@ -613,24 +613,7 @@ static inline bool
+@@ -651,24 +651,7 @@ static inline bool
  is_sat_compatible(opc_t opc)
  {
     /* On a6xx saturation doesn't work on cat4 */
@@ -51,10 +163,10 @@ index 6f6e6a41..9ffbe56a 100644
 2.43.0
 
 
-From 3194472bb2eea3cbc0b0224c0d2a3b935ed2db86 Mon Sep 17 00:00:00 2001
+From 0c29117bd8fbb2328f7c84db04e69f131e25374e Mon Sep 17 00:00:00 2001
 From: Job Noorman <jnoorman@igalia.com>
 Date: Tue, 10 Nov 2026 12:41:04 +0100
-Subject: [PATCH 2/5] ir3: add has_valid_alias_flags helper
+Subject: [PATCH 3/6] ir3: add has_valid_alias_flags helper
 
 This prevents some duplication between can_alias_src and
 can_alias_srcs_of_def.
@@ -111,10 +223,10 @@ index 80543d84..13862b7a 100644
 2.43.0
 
 
-From faa8d845d08c9072178e056d63182934691dbe0a Mon Sep 17 00:00:00 2001
+From 5806eab4432064be4c00e689eb752496e5ae4fe6 Mon Sep 17 00:00:00 2001
 From: Job Noorman <jnoorman@igalia.com>
 Date: Tue, 10 Nov 2026 12:48:49 +0100
-Subject: [PATCH 3/5] ir3: check src flags of aliased collects
+Subject: [PATCH 4/6] ir3: check src flags of aliased collects
 
 We assumed that checking the dst flags of collects is enough because the
 only src flags we'd reject were SHARED (which is equal for the dst) and
@@ -171,10 +283,10 @@ index 13862b7a..bb9edfc8 100644
 2.43.0
 
 
-From ce560c422de60a708be427eefd29ba928b65195b Mon Sep 17 00:00:00 2001
+From af1457005286bbece864ba5174f1d82768c86ffd Mon Sep 17 00:00:00 2001
 From: Job Noorman <jnoorman@igalia.com>
 Date: Tue, 10 Nov 2026 12:54:25 +0100
-Subject: [PATCH 4/5] ir3: don't create aliases for array srcs
+Subject: [PATCH 5/6] ir3: don't create aliases for array srcs
 
 This is not supported by alias.tex.
 
@@ -205,10 +317,10 @@ index bb9edfc8..cb709b12 100644
 2.43.0
 
 
-From 557f88a73c086be34121e250ad316103c599f2e4 Mon Sep 17 00:00:00 2001
+From f72ca43795919386e0721d2cf06abca5a20a45cb Mon Sep 17 00:00:00 2001
 From: Artem Peshkov <slimstalker@gmail.com>
 Date: Sat, 21 Nov 2026 19:04:32 +0500
-Subject: [PATCH 5/5] tu: mark dynamic descriptor sizes of empty shaders
+Subject: [PATCH 6/6] tu: mark dynamic descriptor sizes of empty shaders
  unknown
 
 tu_emit_program_state() merges dynamic_descriptor_sizes[] from all

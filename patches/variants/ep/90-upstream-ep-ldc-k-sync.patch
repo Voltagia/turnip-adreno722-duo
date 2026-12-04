@@ -1,4 +1,4 @@
-From bdde9228c896e58324e4a6764124f5d15075fd11 Mon Sep 17 00:00:00 2001
+From c930b97e6eca4541da93810c1ee10064c75ae78b Mon Sep 17 00:00:00 2001
 From: Danylo Piliaiev <dpiliaiev@igalia.com>
 Date: Thu, 3 Dec 2026 13:55:18 +0100
 Subject: [PATCH] ir3/a7xx: Add and handle QCTDD11168486_ep_ldc_k_sync quirk
@@ -21,7 +21,6 @@ Closes: https://gitlab.freedesktop.org/mesa/mesa/-/work_items/12957
 Assisted-by: LLM
 Signed-off-by: Danylo Piliaiev <dpiliaiev@igalia.com>
 Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47044>
-(cherry picked from commit c6032750c902c6b23806aa22c7f262f0c8183181)
 ---
  src/freedreno/common/freedreno_dev_info.h  | 5 +++++
  src/freedreno/common/freedreno_dev_info.py | 1 +
