@@ -1,0 +1,269 @@
+From 8a6d3838cba704ab334c4c1681dfc81f766d9666 Mon Sep 17 00:00:00 2001
+From: Job Noorman <jnoorman@igalia.com>
+Date: Fri, 6 Nov 2026 17:20:20 +0100
+Subject: [PATCH 1/5] ir3: only fold fsat to (sat) on cat2/3 float instructions
+
+We use is_sat_compatible to fold fsat into a (sat) on its src. (sat)
+only performs floating point saturation (fsat) on  floating point
+instructions and produces a wrong result (e.g., integer saturation) or
+is ignored (e.g., bitwise ops) on other instructions. Fix this by only
+marking floating point instructions as is_sat_compatible.
+
+Signed-off-by: Job Noorman <jnoorman@igalia.com>
+Fixes: 942341bcd01 ("freedreno/ir3: don't lower fsat")
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46027>
+(cherry picked from commit 5a9db0be64e090164930593c6cd13d08ad45123f)
+---
+ src/freedreno/ir3/instr-a3xx.h | 19 +------------------
+ 1 file changed, 1 insertion(+), 18 deletions(-)
+
+diff --git a/src/freedreno/ir3/instr-a3xx.h b/src/freedreno/ir3/instr-a3xx.h
+index 6f6e6a41..9ffbe56a 100644
+--- a/src/freedreno/ir3/instr-a3xx.h
++++ b/src/freedreno/ir3/instr-a3xx.h
+@@ -613,24 +613,7 @@ static inline bool
+ is_sat_compatible(opc_t opc)
+ {
+    /* On a6xx saturation doesn't work on cat4 */
+-   if (opc_cat(opc) != 2 && opc_cat(opc) != 3)
+-      return false;
+-
+-   switch (opc) {
+-   /* On a3xx and a6xx saturation doesn't work on bary.f/flat.b */
+-   case OPC_BARY_F:
+-   case OPC_FLAT_B:
+-   /* On a6xx saturation doesn't work on sel.* */
+-   case OPC_SEL_B16:
+-   case OPC_SEL_B32:
+-   case OPC_SEL_S16:
+-   case OPC_SEL_S32:
+-   case OPC_SEL_F16:
+-   case OPC_SEL_F32:
+-      return false;
+-   default:
+-      return true;
+-   }
++   return is_cat2_float(opc) || is_cat3_float(opc);
+ }
+ 
+ static inline bool
+-- 
+2.43.0
+
+
+From 3194472bb2eea3cbc0b0224c0d2a3b935ed2db86 Mon Sep 17 00:00:00 2001
+From: Job Noorman <jnoorman@igalia.com>
+Date: Tue, 10 Nov 2026 12:41:04 +0100
+Subject: [PATCH 2/5] ir3: add has_valid_alias_flags helper
+
+This prevents some duplication between can_alias_src and
+can_alias_srcs_of_def.
+
+Signed-off-by: Job Noorman <jnoorman@igalia.com>
+Fixes: 3fb0f54d706 ("ir3: add support for alias.tex")
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46138>
+(cherry picked from commit 79cb506512518d76c25c9995a7789c4a6a75321c)
+---
+ src/freedreno/ir3/ir3_alias.c | 18 ++++++++++++------
+ 1 file changed, 12 insertions(+), 6 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3_alias.c b/src/freedreno/ir3/ir3_alias.c
+index 80543d84..13862b7a 100644
+--- a/src/freedreno/ir3/ir3_alias.c
++++ b/src/freedreno/ir3/ir3_alias.c
+@@ -24,10 +24,20 @@ supports_alias_srcs(struct ir3_instruction *instr)
+    return true;
+ }
+ 
++static bool
++has_valid_alias_flags(struct ir3_register *src)
++{
++   /* We haven't seen any indication that aliasing supports the address
++    * register, nor does it seem important to do so based on how many fossils
++    * it took to find a case of it being attempted during alias setup.
++    */
++   return !(src->flags & (IR3_REG_SHARED | IR3_REG_RELATIV));
++}
++
+ static bool
+ can_alias_src(struct ir3_register *src)
+ {
+-   return is_reg_gpr(src) && !(src->flags & IR3_REG_SHARED);
++   return is_reg_gpr(src) && has_valid_alias_flags(src);
+ }
+ 
+ static bool
+@@ -44,12 +54,8 @@ can_alias_srcs_of_def(struct ir3_register *src)
+       return true;
+    }
+    if (def_instr->opc == OPC_MOV) {
+-      /* We haven't seen any indication that aliasing supports the address
+-       * register, nor does it seem important to do so based on how many fossils
+-       * it took to find a case of it being attempted during alias setup.
+-       */
+       return is_same_type_mov(def_instr) &&
+-             !(def_instr->srcs[0]->flags & (IR3_REG_SHARED | IR3_REG_RELATIV));
++             has_valid_alias_flags(def_instr->srcs[0]);
+    }
+ 
+    return false;
+-- 
+2.43.0
+
+
+From faa8d845d08c9072178e056d63182934691dbe0a Mon Sep 17 00:00:00 2001
+From: Job Noorman <jnoorman@igalia.com>
+Date: Tue, 10 Nov 2026 12:48:49 +0100
+Subject: [PATCH 3/5] ir3: check src flags of aliased collects
+
+We assumed that checking the dst flags of collects is enough because the
+only src flags we'd reject were SHARED (which is equal for the dst) and
+RELATIVE (impossible for collect srcs). However, we also have to check
+for ARRAY and that is possible for collect srcs to have so we have to
+start checking those.
+
+Signed-off-by: Job Noorman <jnoorman@igalia.com>
+Fixes: 3fb0f54d706 ("ir3: add support for alias.tex")
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46138>
+(cherry picked from commit 2bbd85f5484dac24b9e41ea1af8469a0af879f93)
+---
+ src/freedreno/ir3/ir3_alias.c | 18 ++++++++++--------
+ 1 file changed, 10 insertions(+), 8 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3_alias.c b/src/freedreno/ir3/ir3_alias.c
+index 13862b7a..bb9edfc8 100644
+--- a/src/freedreno/ir3/ir3_alias.c
++++ b/src/freedreno/ir3/ir3_alias.c
+@@ -43,22 +43,24 @@ can_alias_src(struct ir3_register *src)
+ static bool
+ can_alias_srcs_of_def(struct ir3_register *src)
+ {
+-   if (!can_alias_src(src)) {
++   if (!(src->flags & IR3_REG_SSA)) {
+       return false;
+    }
+ 
+-   assert(src->flags & IR3_REG_SSA);
+    struct ir3_instruction *def_instr = src->def->instr;
+ 
+-   if (def_instr->opc == OPC_META_COLLECT) {
+-      return true;
++   if (def_instr->opc != OPC_MOV && def_instr->opc != OPC_META_COLLECT) {
++      return false;
+    }
+-   if (def_instr->opc == OPC_MOV) {
+-      return is_same_type_mov(def_instr) &&
+-             has_valid_alias_flags(def_instr->srcs[0]);
++
++   foreach_src (def_src, def_instr) {
++      if (!has_valid_alias_flags(def_src)) {
++         return false;
++      }
+    }
+ 
+-   return false;
++   return def_instr->opc == OPC_META_COLLECT ||
++          is_same_type_mov(def_instr);
+ }
+ 
+ static bool
+-- 
+2.43.0
+
+
+From ce560c422de60a708be427eefd29ba928b65195b Mon Sep 17 00:00:00 2001
+From: Job Noorman <jnoorman@igalia.com>
+Date: Tue, 10 Nov 2026 12:54:25 +0100
+Subject: [PATCH 4/5] ir3: don't create aliases for array srcs
+
+This is not supported by alias.tex.
+
+Fixes a validation error in Enshrouded.
+
+Signed-off-by: Job Noorman <jnoorman@igalia.com>
+Fixes: 3fb0f54d706 ("ir3: add support for alias.tex")
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46138>
+(cherry picked from commit 1446d7f9e755475745419617147f0979c92903d9)
+---
+ src/freedreno/ir3/ir3_alias.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/freedreno/ir3/ir3_alias.c b/src/freedreno/ir3/ir3_alias.c
+index bb9edfc8..cb709b12 100644
+--- a/src/freedreno/ir3/ir3_alias.c
++++ b/src/freedreno/ir3/ir3_alias.c
+@@ -31,7 +31,7 @@ has_valid_alias_flags(struct ir3_register *src)
+     * register, nor does it seem important to do so based on how many fossils
+     * it took to find a case of it being attempted during alias setup.
+     */
+-   return !(src->flags & (IR3_REG_SHARED | IR3_REG_RELATIV));
++   return !(src->flags & (IR3_REG_SHARED | IR3_REG_RELATIV | IR3_REG_ARRAY));
+ }
+ 
+ static bool
+-- 
+2.43.0
+
+
+From 557f88a73c086be34121e250ad316103c599f2e4 Mon Sep 17 00:00:00 2001
+From: Artem Peshkov <slimstalker@gmail.com>
+Date: Sat, 21 Nov 2026 19:04:32 +0500
+Subject: [PATCH 5/5] tu: mark dynamic descriptor sizes of empty shaders
+ unknown
+
+tu_emit_program_state() merges dynamic_descriptor_sizes[] from all
+stages, accepting any non-negative value. Empty TCS/TES/GS shaders
+start with zeroed metadata, so they claim that every set has zero
+dynamic descriptor size and overwrite sizes from real shaders.
+
+With graphics pipeline libraries and independent sets, a fragment
+shader that loads its dynamic descriptor base from the driver UBO
+then gets the wrong base and can read another set's dynamic buffer.
+
+Mark every entry unknown (-1) in tu_shader_init(), and drop the
+redundant initialization in tu_empty_fs_create(). Shader creation
+fills in the sizes for known sets. Empty shaders have no layout
+information and must not contribute authoritative zeros to the merge.
+
+A840 CTS independent-set tests change from 12 Fail to 480/480 Pass.
+The 20% pipeline-library selection (23692 tests) and dynamic
+binding-model selection (7262 tests) have 0 Fail.
+
+Fixes failures in the following CTS test family:
+dEQP-VK.pipeline.pipeline_library.graphics_library.independent_sets_random.fast_lib.{vert_frag,vert_tesc_tese_frag}.case_{1,4,5,8}*
+
+Fixes: 88db736472b ("tu: Rework dynamic offset handling")
+Generated-by: LLM
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46592>
+(cherry picked from commit 245fb9d0b813641fae90fd89eec82b3ab8262657)
+---
+ src/freedreno/vulkan/tu_shader.cc | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index 39dbcc27..cf4a47e2 100644
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -3458,6 +3458,9 @@ tu_shader_init(struct tu_device *dev, const void *key_data, size_t key_size)
+    shader->const_state.inline_uniforms_ubo.idx = -1;
+    shader->const_state.bindless_base_addrs_ubo.idx = -1;
+ 
++   for (unsigned i = 0; i < MAX_SETS; i++)
++      shader->dynamic_descriptor_sizes[i] = -1;
++
+    return shader;
+ }
+ 
+@@ -4236,9 +4239,6 @@ tu_empty_fs_create(struct tu_device *dev, struct tu_shader **shader,
+    if (fragment_density_map && dev->physical_device->info->chip < 7)
+       (*shader)->fs.lrz.status = TU_LRZ_FORCE_DISABLE_LRZ;
+ 
+-   for (unsigned i = 0; i < MAX_SETS; i++)
+-      (*shader)->dynamic_descriptor_sizes[i] = -1;
+-
+    struct ir3_shader *ir3_shader =
+       ir3_shader_from_nir(dev->compiler, fs_b.shader, &options);
+    (*shader)->variant = ir3_shader_create_variant(ir3_shader, &key, false);
+-- 
+2.43.0
+
