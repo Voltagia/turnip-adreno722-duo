@@ -1,6 +1,7 @@
 Upstream Mesa MR 46978 (Georg Lehmann, merged 2026-12-04): integer
 multiply-add fusing in ir3, with its NIR prerequisites (range analysis /
 opt_uub series from 2026-11-10..12-01). Commits, oldest first:
+  e2c53b3e70c util/dynarray: Add util_dynarray_grow_zero(..)
   acdc92ace4f nir/uub: fix imul by constant with overflow
   4f240778343 nir/uub: use a few helpers
   52409e83975 nir/range_analysis: improve uub for imax(a, not_negative)
@@ -12,6 +13,7 @@ opt_uub series from 2026-11-10..12-01). Commits, oldest first:
   63a0f2fa2ba nir/range_analysis: prepare get_phi_query for larger results
   c296eb716cc nir: add basic signed range analysis
   2f052e90bfc nir/range_analysis: track visited components when walking loop phis
+  d1e58e6a127 nir: Add has_imad16 and has_imad8 options and imad fusion rules
   c1ba9c5c98d nir/opt_uub: don't reuse hash tables across function implementations
   c7f4c6cbe89 nir/opt_uub: use signed range analysis to select special imuls
   0f2159fabad nir: replace lower_mul_32x16 with has_imul_32x16 and has_umul_32x16
@@ -35,7 +37,7 @@ index 8b88a32..f0dbf8c 100644
     options->has_ldexp = true;
     options->has_bfe = true;
 diff --git a/src/compiler/nir/nir_opt_algebraic.py b/src/compiler/nir/nir_opt_algebraic.py
-index d041d60..d80c239 100644
+index d041d60..51d4f33 100644
 --- a/src/compiler/nir/nir_opt_algebraic.py
 +++ b/src/compiler/nir/nir_opt_algebraic.py
 @@ -2529,8 +2529,8 @@ optimizations.extend([
@@ -49,6 +51,15 @@ index d041d60..d80c239 100644
  
     (('uadd_sat@64', a, b), ('bcsel', ('ult', ('iadd', a, b), a), -1, ('iadd', a, b)),
      'options->lower_uadd_sat || (options->lower_int64_options & (nir_lower_iadd64 | nir_lower_uadd_sat64)) != 0'),
+@@ -3748,6 +3748,8 @@ late_optimizations = [
+ 
+    # combine imul and iadd to imad
+    (('iadd@32', ('imul(is_only_used_by_iadd)', a, b), c), ('imad', a, b, c), 'options->has_imad32'),
++   (('iadd@16', ('imul(is_only_used_by_iadd)', a, b), c), ('imad', a, b, c), 'options->has_imad16'),
++   (('iadd@8', ('imul(is_only_used_by_iadd)', a, b), c), ('imad', a, b, c), 'options->has_imad8'),
+ 
+    # Drivers do not actually implement udiv_aligned_4, it is just used to
+    # optimize scratch lowering.
 diff --git a/src/compiler/nir/nir_opt_uub.c b/src/compiler/nir/nir_opt_uub.c
 index b8b4885..4ee88a3 100644
 --- a/src/compiler/nir/nir_opt_uub.c
@@ -1145,7 +1156,7 @@ index ed62d7a..c57bc01 100644
  nir_gather_type_uses_of_float_def(nir_def *def,
                                    nir_component_mask_t *float_uses,
 diff --git a/src/compiler/nir/nir_shader_compiler_options.h b/src/compiler/nir/nir_shader_compiler_options.h
-index 0b5a961..5d11b54 100644
+index 0b5a961..07cbf14 100644
 --- a/src/compiler/nir/nir_shader_compiler_options.h
 +++ b/src/compiler/nir/nir_shader_compiler_options.h
 @@ -525,12 +525,6 @@ typedef struct nir_shader_compiler_options {
@@ -1161,7 +1172,7 @@ index 0b5a961..5d11b54 100644
     /**
      * Set if bf2f and f2bf should be lowered to arithmetic.
      */
-@@ -626,6 +620,12 @@ typedef struct nir_shader_compiler_options {
+@@ -626,9 +620,21 @@ typedef struct nir_shader_compiler_options {
     /** Backend supports umul_16x16. */
     bool has_umul_16x16;
  
@@ -1174,6 +1185,15 @@ index 0b5a961..5d11b54 100644
     /** Backend supports 32-bit imad */
     bool has_imad32;
  
++   /** Backend supports 16-bit imad */
++   bool has_imad16;
++
++   /** Backend supports 8-bit imad */
++   bool has_imad8;
++
+    /** Backend supports umad24, if not set  umad24 will automatically be lowered
+     * to imul with masked inputs and iadd */
+    bool has_umad24;
 diff --git a/src/freedreno/ir3/ir3_compiler.c b/src/freedreno/ir3/ir3_compiler.c
 index 05e10a1..fe6e73d 100644
 --- a/src/freedreno/ir3/ir3_compiler.c
@@ -1346,3 +1366,64 @@ index ac6f43f..a63e407 100644
          discard_is_demote: true,
          has_udot_4x8: true,
          has_udot_4x8_sat: true,
+diff --git a/src/util/tests/u_dynarray_test.cpp b/src/util/tests/u_dynarray_test.cpp
+index e6d63b5..b82cd3e 100644
+--- a/src/util/tests/u_dynarray_test.cpp
++++ b/src/util/tests/u_dynarray_test.cpp
+@@ -57,3 +57,26 @@ TEST(util_dynarray, grow_overflow)
+    EXPECT_EQ(array.size, 0);
+    EXPECT_EQ(array.capacity, 0);
+ }
++
++TEST(util_dynarray, grow_zero_after_clear)
++{
++   struct util_dynarray array;
++   util_dynarray_init(&array, nullptr);
++
++   uint8_t *first = static_cast<uint8_t *>(
++      util_dynarray_grow_zero(&array, uint8_t, 16));
++   ASSERT_NE(first, nullptr);
++   for (unsigned i = 0; i < 16; i++)
++      EXPECT_EQ(first[i], 0);
++
++   memset(first, 0xff, 16);
++   util_dynarray_clear(&array);
++
++   uint8_t *second = static_cast<uint8_t *>(
++      util_dynarray_grow_zero(&array, uint8_t, 16));
++   ASSERT_EQ(second, first);
++   for (unsigned i = 0; i < 16; i++)
++      EXPECT_EQ(second[i], 0);
++
++   util_dynarray_fini(&array);
++}
+diff --git a/src/util/u_dynarray.h b/src/util/u_dynarray.h
+index 948db26..79de40f 100644
+--- a/src/util/u_dynarray.h
++++ b/src/util/u_dynarray.h
+@@ -182,6 +182,17 @@ util_dynarray_grow_bytes(struct util_dynarray *buf, unsigned ngrow, size_t eltsi
+    return util_dynarray_grow_bytes_slow(buf, growbytes);
+ }
+ 
++static inline void *
++util_dynarray_grow_bytes_zero(struct util_dynarray *buf, unsigned ngrow, size_t eltsize)
++{
++   void *p = util_dynarray_grow_bytes(buf, ngrow, eltsize);
++
++   if (p)
++      memset(p, 0, ngrow * eltsize);
++
++   return p;
++}
++
+ static inline void
+ util_dynarray_trim(struct util_dynarray *buf)
+ {
+@@ -224,6 +235,7 @@ util_dynarray_append_dynarray(struct util_dynarray *buf,
+ #define util_dynarray_resize(buf, type, nelts) util_dynarray_resize_bytes(buf, (nelts), sizeof(type))
+ #define util_dynarray_resize_zero(buf, type, nelts) util_dynarray_resize_bytes_zero(buf, (nelts), sizeof(type))
+ #define util_dynarray_grow(buf, type, ngrow) util_dynarray_grow_bytes(buf, (ngrow), sizeof(type))
++#define util_dynarray_grow_zero(buf, type, ngrow) util_dynarray_grow_bytes_zero(buf, (ngrow), sizeof(type))
+ #define util_dynarray_top_ptr(buf, type) ((type*)((char*)(buf)->data + (buf)->size - sizeof(type)))
+ #define util_dynarray_top(buf, type) *util_dynarray_top_ptr(buf, type)
+ #define util_dynarray_pop_ptr(buf, type) ((type*)((char*)(buf)->data + ((buf)->size -= sizeof(type))))
