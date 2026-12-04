@@ -1,0 +1,131 @@
+diff --git a/src/freedreno/common/freedreno_dev_info.h b/src/freedreno/common/freedreno_dev_info.h
+index cfc7fc0a..772d1c51 100644
+--- a/src/freedreno/common/freedreno_dev_info.h
++++ b/src/freedreno/common/freedreno_dev_info.h
+@@ -517,6 +517,13 @@ struct fd_dev_info {
+       uint32_t max_desc_prefetches_non_fs;
+       uint32_t max_desc_prefetches_binning_vs;
+ 
++      /* On a7xx gen1 alias.tex gives wrong results when the alias registers
++       * are GPRs that the shader also uses, as happens when an alias group
++       * reuses the GPRs of some of its sources. The blob only uses r40+ for
++       * alias registers there.
++       */
++      bool alias_tex_no_gpr_reuse_quirk;
++
+       /* On a750+ SUBPASS_FENCE also implicitly does CCU_RESOLVE_CLEAN */
+       bool subpass_fence_cleans_resolve;
+    } props;
+@@ -530,6 +537,10 @@ struct fd_dev_info {
+        * of dst_type
+        */
+       bool QCTDD06363318_movs_half : 1;
++      /* alias.tex gives wrong results when a tex instruction has a half and
++       * a full alias register with the same number, e.g. hr40.x and r40.x.
++       */
++      bool QCTDD07824087_alias_fp_hp : 1;
+       /* On a7xx gen1/gen2, when the FS varyings in VPC take an odd number of
+        * vec4 slots (+ some conditions about number of contexts and visible
+        * prims that are impossible to detect), VPC_PS_CNTL::NUMNONPOSVAR has to
+diff --git a/src/freedreno/common/freedreno_dev_info.py b/src/freedreno/common/freedreno_dev_info.py
+index d793396c..b15dd12a 100644
+--- a/src/freedreno/common/freedreno_dev_info.py
++++ b/src/freedreno/common/freedreno_dev_info.py
+@@ -41,6 +41,7 @@ class CCUColorCacheFraction(Enum):
+ 
+ quirk_names = {
+     "QCTDD06363318": "movs_half",
++    "QCTDD07824087": "alias_fp_hp",
+     "QCTDD08049535": "numnonposvar_alignment",
+     "QCTDD08407086": "cs_lock_unlock",
+     "QCTDD08517960": "fs_constlen",
+diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
+index e4cf29e8..2cb3b83f 100644
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -838,6 +838,9 @@ a7xx_gen1 = GPUProps(
+         # Turnip Duo (71): generic clears, see Mesa MR 47041.
+         has_generic_clear = True,
+         QCTDD12766770 = True,
++        # Turnip Duo (73): Mesa MR 45752 (QCTDD07824087, alias.tex no GPR reuse).
++        QCTDD07824087 = True,
++        alias_tex_no_gpr_reuse_quirk = True,
+     )
+ 
+ a7xx_gen2 = GPUProps(
+diff --git a/src/freedreno/ir3/ir3_alias.c b/src/freedreno/ir3/ir3_alias.c
+index cb709b12..69ed3874 100644
+--- a/src/freedreno/ir3/ir3_alias.c
++++ b/src/freedreno/ir3/ir3_alias.c
+@@ -222,6 +222,9 @@ struct alias_table_state {
+     */
+    reg_bitset full_alloc;
+    reg_bitset half_alloc;
++
++   /* QCTDD07824087: allocate half registers from full_alloc as well. */
++   bool share_half_full_alloc;
+ };
+ 
+ static void
+@@ -242,6 +245,14 @@ clear_table(struct alias_table_state *state)
+    state->num_entries = 0;
+ }
+ 
++static reg_bitset *
++get_alloc_regs(struct alias_table_state *state, struct ir3_register *reg)
++{
++   if ((reg->flags & IR3_REG_HALF) && !state->share_half_full_alloc)
++      return &state->half_alloc;
++   return &state->full_alloc;
++}
++
+ static unsigned
+ lookup_alias(struct alias_table_state *state, struct ir3_register *alias)
+ {
+@@ -363,8 +374,7 @@ alloc_alias(struct alias_table_state *state, struct ir3_instruction *instr,
+ 
+    assert(num_aliases > 0);
+ 
+-   reg_bitset *alloc_regs =
+-      (src0->flags & IR3_REG_HALF) ? &state->half_alloc : &state->full_alloc;
++   reg_bitset *alloc_regs = get_alloc_regs(state, src0);
+ 
+    /* All the GPRs used by this alias group that aren't already allocated by
+     * previous alias groups.
+@@ -385,8 +395,13 @@ alloc_alias(struct alias_table_state *state, struct ir3_instruction *instr,
+     */
+    unsigned best_reg = INVALID_REG;
+    unsigned best_num_reused = 0;
++   bool can_reuse =
++      !instr->block->shader->compiler->info->props.alias_tex_no_gpr_reuse_quirk;
+ 
+    foreach_src_in_alias_group_n (alias, alias_n, instr, first_src_n) {
++      if (!can_reuse)
++         break;
++
+       if (used_regs[alias_n] == INVALID_REG) {
+          /* No (free) GPR is used by this alias. */
+          continue;
+@@ -540,9 +555,7 @@ alloc_aliases(struct alias_table_state *state, struct ir3_instruction *instr,
+     */
+    foreach_src (src, instr) {
+       if (can_alias_src(src) && !(src->flags & IR3_REG_ALIAS)) {
+-         reg_bitset *alloc_regs = (src->flags & IR3_REG_HALF)
+-                                     ? &state->half_alloc
+-                                     : &state->full_alloc;
++         reg_bitset *alloc_regs = get_alloc_regs(state, src);
+          BITSET_SET(*alloc_regs, src->num);
+       }
+    }
+@@ -573,7 +586,10 @@ insert_aliases(struct ir3_instruction *instr)
+ {
+    bool progress = false;
+ 
+-   struct alias_table_state state = {0};
++   struct alias_table_state state = {
++      .share_half_full_alloc =
++         IR3_QUIRK(instr->block->shader->compiler, QCTDD07824087_alias_fp_hp),
++   };
+    struct ir3_cursor cursor = ir3_before_instr(instr);
+ 
+    unsigned regs[instr->srcs_count];

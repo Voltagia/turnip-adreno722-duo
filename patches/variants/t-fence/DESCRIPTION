@@ -1,0 +1,1 @@
+Test: v7.37-auto + only the SUBPASS_FENCE gen2+ part of patch 73 (build with patch 73 excluded).
