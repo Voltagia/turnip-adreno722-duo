@@ -1,0 +1,1 @@
+Test (FivePocket ocean waves): -auto with ir3 never lowering mediump math to fp16 (IR3_SHADER_DEBUG=nofp16 always on).
