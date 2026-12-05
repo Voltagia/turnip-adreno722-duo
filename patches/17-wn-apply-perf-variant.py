@@ -21,7 +21,7 @@ BUILD_VARIANT = os.environ.get("BUILD_VARIANT", "p2")
 # stays in charge, so the GPU slows down when a frame leaves it idle; the
 # autotune changes below are kept. The app running the driver can still ask
 # for a clock floor of its own (for example a KGSL power constraint per frame).
-COOL = BUILD_VARIANT == "cool"
+COOL = BUILD_VARIANT == "cool" or BUILD_VARIANT.startswith("cool-")
 if BUILD_VARIANT not in {"p", "p1", "p2"}:
     BUILD_VARIANT = "p2"
 if COOL:
