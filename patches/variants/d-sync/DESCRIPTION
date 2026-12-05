@@ -1,1 +1,0 @@
-Test (FivePocket water/mirror): -auto with a full sync and cache flush around every draw (TU_DEBUG=syncdraw,flushall). Slow; for diagnosis only.
