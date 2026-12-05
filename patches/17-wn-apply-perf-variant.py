@@ -17,8 +17,16 @@ KGSL_FILE = "src/freedreno/vulkan/tu_knl_kgsl.cc"
 AUTOTUNE_FILE = "src/freedreno/vulkan/tu_autotune.cc"
 
 BUILD_VARIANT = os.environ.get("BUILD_VARIANT", "p2")
+# "cool" (patches/variants/cool): no clock forcing at all. The KGSL governor
+# stays in charge, so the GPU slows down when a frame leaves it idle; the
+# autotune changes below are kept. The app running the driver can still ask
+# for a clock floor of its own (for example a KGSL power constraint per frame).
+COOL = BUILD_VARIANT == "cool"
 if BUILD_VARIANT not in {"p", "p1", "p2"}:
     BUILD_VARIANT = "p2"
+if COOL:
+    BUILD_VARIANT = "cool"
+    print("apply_perf_variant.py: cool variant, no GPU clock forcing")
 
 
 def replace_once(content: str, old: str, new: str, label: str) -> tuple[str, bool]:
