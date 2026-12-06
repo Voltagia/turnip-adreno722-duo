@@ -59,7 +59,7 @@ Built on upstream Mesa 27.0.0-devel pinned to commit 74920caaa0be, using Android
 * 15: Android 16 IMapper5 stable-C SP-HAL gralloc backend.
 * 16: Requests UBWC-compressed swapchain buffers from gralloc.
 * 17: GPU clock boost. Standard build: KGSL governor off (KGSL_PROP_PWRCTRL) while a queue is open. `-p1` build: per-context KGSL PWR_MAX constraint instead.
-* 29: MUTABLE_FORMAT images stay tiled with UBWC on A722 (v5.1 Turnip-Z behaviour, back in v7.7 for speed). `TU_Z_MUTABLE=0` restores upstream (linear, no UBWC), `1` keeps them tiled without UBWC.
+* 29: MUTABLE_FORMAT images stay tiled on A722 (v5.1 Turnip-Z behaviour, back in v7.7 for speed). Since v7.40 without UBWC by default (`TU_Z_MUTABLE=1`): with UBWC (`2`, the old default) BotW's Magnesis overlay smeared. `TU_Z_MUTABLE=0` restores upstream (linear, no UBWC).
 * 30: Keeps DRM_FORMAT_MOD_QCOM_COMPRESSED images tiled (TILE6_3) so UBWC swapchains are not corrupted.
 * 32: texfast, on by default (as in v5.1): anisotropic filtering off, nearest mip filter and +0.45 LOD bias on ordinary samplers, for less texture bandwidth. `TU_Z_TEXFAST=0` turns it off; `TU_Z_LODBIAS` sets the bias in 1/100 steps.
 * 33 + 37: Real B8G8R8A8 colour order on tiled images, needed by 29 so BGRA/RGBA views of the same image do not swap red and blue. `TU_Z_BGRA_SWAP=0` turns both off.

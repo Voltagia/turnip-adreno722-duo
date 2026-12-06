@@ -2,10 +2,15 @@
 """Turnip-Z port: keep MUTABLE_FORMAT images tiled (and UBWC) on GPUs without
 ubwc_all_formats_compatible (a6xx, a7xx gen1/gen2 such as FD710).
 
-Env TU_Z_MUTABLE (default 2):
+Env TU_Z_MUTABLE (default 1 since v7.40):
   0  upstream behavior (linear + no UBWC when the format list has swaps)
-  1  stay tiled, UBWC off
-  2  stay tiled, UBWC kept (Turnip-Z default)
+  1  stay tiled, UBWC off (default)
+  2  stay tiled, UBWC kept (Turnip-Z default, the default up to v7.39)
+
+v7.40: default 1. With 2, BotW's Magnesis overlay smeared into large dark red
+bands on the A722 (also in sherft v5.1, which has the same patch; fine in
+faux123 and with 0 or 1): a7xx gen1 cannot read a UBWC image through a view of
+another format. 1 keeps the tiling and drops only the compression.
 R8G8<->R16 reinterpretation always falls back to linear, as upstream.
 
 v7.7: brought back from v5.1 (where it was 30-tu-z-mutable.py) together with
@@ -26,7 +31,7 @@ EDITS = [
      '#include "tu_wsi.h"\n',
      '#include "tu_wsi.h"\n'
      '\n'
-     'DEBUG_GET_ONCE_NUM_OPTION(tu_z_mutable, "TU_Z_MUTABLE", 2)\n',
+     'DEBUG_GET_ONCE_NUM_OPTION(tu_z_mutable, "TU_Z_MUTABLE", 1)\n',
      1),
     (IMAGE,
      '         } else if (!mutable_ubwc_fc) {\n'
@@ -64,7 +69,7 @@ def main():
     for path, s in files.items():
         with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write(s)
-    print(f"{NAME}: applied (TU_Z_MUTABLE, default 2)")
+    print(f"{NAME}: applied (TU_Z_MUTABLE, default 1)")
     return 0
 
 
