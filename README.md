@@ -72,6 +72,7 @@ Built on upstream Mesa 27.0.0-devel pinned to commit 74920caaa0be, using Android
 * 67: A722 UCHE_CACHE_WAYS = 0x00040004 (the A7xx value; A710, A720, A740 and Qualcomm's A722 driver use it, only the A730 table has 0x00840004). The A722 gets its own copy of the A730 table that differs only in this register.
 * 74: Off by default. `TU_AUTOTUNE_GENERIC_CLEAR_COST=1` makes the GMEM/direct-to-memory choice (`-mixed`, `-auto`) count pass-start clears of UBWC-capable attachments as free when rendering to memory, because with generic clears (patch 71) they are fast clears (faux123 v1.2.8 did the same for the Duo). Read at device creation, so it can change per game.
 * 75: Off by default. `TU_DUO_FLUSHALL=1` cleans and invalidates every GPU cache before each draw, as `TU_DEBUG=flushall` does, but it is read when the Vulkan device is created, so an emulator can set it per game (`TU_DEBUG` is read once per process). A workaround for decals that read depth written earlier in their pass and draw 16-pixel blocks (found by Peanuts Native); costs GPU time.
+* 76: On by default. A render pass that attaches one image twice (same mip level and first layer) renders in system memory: in GMEM each attachment gets its own area and the copy the pass did not write is stored over the one it did. Breath of the Wild's G-buffer passes attach the albedo twice (found by Peanuts Native), which lost it now and then on `-auto`/`-mixed` (Link black, walls flat grey). `TU_DUO_ALIAS_SYSMEM=0` turns it off.
 
 ---
 
