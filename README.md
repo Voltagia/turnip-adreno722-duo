@@ -70,6 +70,7 @@ Built on upstream Mesa 27.0.0-devel pinned to commit 74920caaa0be, using Android
 * 65: Fourth upstream backport, fixes only (ir3 (ss)/(sy) kept on jumps removed by opt_jump, ir3 RA predicate live-in merge, no dynamic-offset upload for the empty FS). The commit list is at the top of the patch.
 * 66: Fifth upstream backport, fixes only (KGSL really keeps IB buffers below the 4 GB boundary for the firmware's preemption bug, only for IB1 buffers; ir3 integer division exact for large divisors; 4444/1555 MSAA resolves in GMEM). The commit list is at the top of the patch.
 * 67: A722 UCHE_CACHE_WAYS = 0x00040004 (the A7xx value; A710, A720, A740 and Qualcomm's A722 driver use it, only the A730 table has 0x00840004). The A722 gets its own copy of the A730 table that differs only in this register.
+* 74: Off by default. `TU_AUTOTUNE_GENERIC_CLEAR_COST=1` makes the GMEM/direct-to-memory choice (`-mixed`, `-auto`) count pass-start clears of UBWC-capable attachments as free when rendering to memory, because with generic clears (patch 71) they are fast clears (faux123 v1.2.8 did the same for the Duo). Read at device creation, so it can change per game.
 
 ---
 
