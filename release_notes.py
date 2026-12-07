@@ -231,26 +231,29 @@ def main():
     lines = []
     add = lines.append
 
-    add("> Experimental build based on Mesa (main branch).")
-    add("> Not officially supported — do **not** report issues to Mesa upstream.")
+    repo = os.environ.get("GITHUB_REPOSITORY") or "Voltagia/turnip-adreno722-duo"
+    add(f"**Turnip Duo {version}** is a Turnip (Mesa) Vulkan driver for the **Retroid Pocket Duo** (Adreno 722),"
+        " made for [Peanuts Native DUO](https://github.com/Voltagia/pn-DUO).")
     add("")
-    add("## Support")
-    add("- Need help? https://t.me/vauzi_17")
+    add("> An unofficial, experimental build of Mesa. Report problems in"
+        f" [this repository's issues](https://github.com/{repo}/issues), not to Mesa or to the patches' authors.")
     add("")
-    add("---")
+    add("## Install")
+    add("Download the zip below and don't unzip it. In Peanuts Native DUO, open **GPU driver** (in Settings, or in a"
+        " game's own settings), tap **Install…** › **Pick a zip…**, choose the file, then pick the driver from the list."
+        " Apps that take AdrenoTools drivers, such as Eden, install it the same way.")
     add("")
 
-    # Changes: manual notes first, then the notes file, then the default line.
-    add(f"## Changes in v{version}")
+    # Changes: manual notes first, then the notes file; without either, the section is left out
     changes = [c.strip() for c in os.environ.get("CHANGES", "").split(";") if c.strip()]
-    for c in changes:
-        add(f"- {c}")
     notes_file = ROOT / "release_notes" / f"v{version}.md"
-    if notes_file.exists():
-        add(notes_file.read_text().strip())
-    if not changes and not notes_file.exists():
-        add("- Synced with the latest Mesa main branch")
-    add("")
+    if changes or notes_file.exists():
+        add(f"## Changes in {version}")
+        for c in changes:
+            add(f"- {c}")
+        if notes_file.exists():
+            add(notes_file.read_text().strip())
+        add("")
 
     add("## Build Info")
     add("| | |")
@@ -320,16 +323,12 @@ def main():
                 add("")
         add("")
 
-    add("## GPU Support")
-    add("Supports all GPUs currently supported by Mesa, including Adreno 6xx, 7xx, and 8xx series.")
-    add("For the complete and up-to-date device list, see:")
-    add(f"{MESA_WEB}/-/blob/main/src/freedreno/common/freedreno_devices.py")
-    add("")
     add("## Notes")
-    add("- Graphics issues may still occur depending on the game or emulator.")
-    add("- Performance and compatibility vary by device, firmware, emulator version, and game.")
-    add("- Recommended memory mode: **sysmem** (`TU_DEBUG=sysmem`).")
-    add("- Experimental build.")
+    add("- Made and tested for the Retroid Pocket Duo's Adreno 722. Other Adreno GPUs may run it, untested.")
+    add("- It renders in system memory by default (patch 36). `TU_Z_SYSMEM_ONLY=0`, in a game's Extra environment,"
+        " lets it use the GPU's on-chip memory where it can: faster or cooler in some games, broken in others.")
+    add("- Don't set `TU_DEBUG=sysmem`: on the Duo it corrupts the screen's buffers (vertical lines, GPU hangs).")
+    add("- Graphics problems can still happen, depending on the game.")
     if glibc:
         add("- The `.tzst` is a glibc build with X11 presentation, for Winlator and similar"
             " containers. Extract it into the rootfs. The ICD file points to"
