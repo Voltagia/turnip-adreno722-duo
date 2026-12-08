@@ -50,6 +50,11 @@ on:
         required: false
         type: boolean
         default: false
+      prerelease:
+        description: 'Mark the release as a pre-release (test builds)'
+        required: false
+        type: boolean
+        default: false
       replace:
         description: 'Replace an existing release with the same version (deleted only after the new build succeeds)'
         required: false
@@ -66,7 +71,7 @@ env:
   # Adrenotools package metadata and zip name for this fork.
   DRIVER_NAME: Turnip Duo
   DRIVER_DESCRIPTION: 'Turnip for the Retroid Pocket Duo (Adreno 722), clean upstream from-scratch build'
-  DRIVER_AUTHOR: 'vauzi, Duo tuning by sherft2607'
+  DRIVER_AUTHOR: 'vauzi, Duo tuning by sherft2607 and okkyun7-cmd, cool builds by Voltagia'
   ZIP_PREFIX: Turnip-Duo
 
 jobs:
@@ -425,5 +430,7 @@ jobs:
         name: Turnip Duo v${{ env.BUILD_VERSION }} (Adreno 722)
         body_path: RELEASE_NOTES.md
         draft: ${{ inputs.draft || false }}
+        prerelease: ${{ inputs.prerelease || false }}
+        target_commitish: ${{ github.sha }}
         files: release/*
         fail_on_unmatched_files: true

@@ -1,0 +1,1 @@
+cool-fix: no GPU clock forcing (the GPU clocks down when frames leave it idle), plus the A722 texture-unit setting from Qualcomm's driver (no TP UBWC flag hint)

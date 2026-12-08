@@ -8,7 +8,8 @@ Supported BUILD_VARIANT modes:
 - p2: Experimental KGSL_PROP_PWRCTRL governor disable / turbo forcing
       (default; used by the base build)
 
-Any other BUILD_VARIANT, including "base", falls back to p2. The p1 zip is
+"cool" and "cool-*" variants skip clock forcing entirely. Any other
+BUILD_VARIANT, including "base", falls back to p2. The p1 zip is
 built from patches/variants/p1/.
 """
 
@@ -19,6 +20,13 @@ import sys
 KGSL_FILE = "src/freedreno/vulkan/tu_knl_kgsl.cc"
 
 BUILD_VARIANT = os.environ.get("BUILD_VARIANT", "p2")
+
+# Voltagia/turnip-adreno722-duo: "cool" and "cool-*" variants force no clocks,
+# so the KGSL governor stays on and the GPU clocks down when frames leave it idle.
+if BUILD_VARIANT == "cool" or BUILD_VARIANT.startswith("cool-"):
+    print(f"apply_perf_variant.py: no GPU clock forcing for BUILD_VARIANT={BUILD_VARIANT}")
+    sys.exit(0)
+
 if BUILD_VARIANT not in {"p", "p1", "p2"}:
     BUILD_VARIANT = "p2"
 
