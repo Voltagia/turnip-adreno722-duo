@@ -1,0 +1,1 @@
+cool-mixed: cool-fix (no GPU clock forcing, no TP UBWC flag hint) on okkyun's -mixed build: upstream autotune picks GMEM or direct-to-memory per render pass, with faux123's A722 limits (passes of 25+ tiles or too many vertices x tiles render to memory). Options: TU_Z_MIXED, TU_Z_MIXED_TILES, TU_Z_MIXED_VXB, TU_Z_MIXED_LRZ.

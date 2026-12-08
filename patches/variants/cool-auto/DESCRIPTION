@@ -1,0 +1,1 @@
+cool-auto: cool-fix (no GPU clock forcing, no TP UBWC flag hint) on okkyun's -auto build: ARMSX2's autotune picks GMEM or direct-to-memory rendering per render pass instead of always rendering to memory, which saves memory bandwidth. Options: TU_AUTOTUNE_ALGO, TU_AUTOTUNE_FLAGS (none / tune_small / settle).

@@ -1,0 +1,1 @@
+cool-lrz: cool-fix (no GPU clock forcing, no TP UBWC flag hint) on okkyun's -lrz build: still renders to memory, but keeps LRZ (early depth rejection) in more passes, so fewer fragment shader runs in depth-heavy scenes. TU_LRZ_REUSE_DONT_CARE=0 / TU_Z_LRZ_RESCUE=0 turn the two parts off.
