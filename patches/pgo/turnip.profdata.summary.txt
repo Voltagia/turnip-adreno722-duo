@@ -1,0 +1,23 @@
+Instrumentation level: IR  entry_first = 0  instrument_loop_entries = 0
+Total functions: 6250
+Maximum function count: 15335925029
+Maximum internal block count: 15346183705
+Total number of blocks: 92585
+Total count: 743124645742
+Detailed summary:
+1 blocks (0.00%) with count >= 15346183705 account for 1% of the total counts.
+10 blocks (0.01%) with count >= 4141744507 account for 10% of the total counts.
+32 blocks (0.03%) with count >= 2686546154 account for 20% of the total counts.
+69 blocks (0.07%) with count >= 1664123894 account for 30% of the total counts.
+115 blocks (0.12%) with count >= 1535838837 account for 40% of the total counts.
+176 blocks (0.19%) with count >= 976025121 account for 50% of the total counts.
+266 blocks (0.29%) with count >= 677314480 account for 60% of the total counts.
+398 blocks (0.43%) with count >= 489684908 account for 70% of the total counts.
+636 blocks (0.69%) with count >= 196696139 account for 80% of the total counts.
+1323 blocks (1.43%) with count >= 66021845 account for 90% of the total counts.
+2145 blocks (2.32%) with count >= 32177449 account for 95% of the total counts.
+4544 blocks (4.91%) with count >= 4436000 account for 99% of the total counts.
+8872 blocks (9.58%) with count >= 386524 account for 99.9% of the total counts.
+12940 blocks (13.98%) with count >= 59062 account for 99.99% of the total counts.
+15491 blocks (16.73%) with count >= 6895 account for 99.999% of the total counts.
+17946 blocks (19.38%) with count >= 764 account for 99.9999% of the total counts.
