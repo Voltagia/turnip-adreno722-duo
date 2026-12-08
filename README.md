@@ -47,8 +47,9 @@ change that. Set them in a game's **Extra environment** in Peanuts Native DUO:
 * **A722 blob registers**: `patches/56-fd722-blob.py`, from vauzi's [`14298e1`](https://github.com/Vauzi-17/710/commit/14298e1).
   It defines a standalone `a722_raw_magic_regs` with 12 registers corrected against Qualcomm blob traces, and sets
   `has_lpac = False`.
-* **Duo-specific**: `patches/57-fd722-duo.py` pins FD722 to `num_ccu = 1`, `tile_align_h = 16` and `highest_bank_bit = 15`
-  (upstream's own values), and sets `cs_shared_mem_size` to 32 KiB. The build fails if upstream ever moves them.
+* **Duo-specific guard**: `patches/57-fd722-duo.py` checks FD722's `num_ccu = 1`, `tile_align_h = 16`,
+  `highest_bank_bit = 15` and 32 KiB `cs_shared_mem_size` (the Duo's real limit). Patch 56 already sets these values, so
+  57 normally changes nothing and isn't listed as applied in the release notes. It fails the build if anything moves them.
 * **Variants** in `patches/variants/`: `cool` turns off the GPU clock forcing of `17-wn-apply-perf-variant.py`; `cool-fix`
   adds `25-tu-fix-subpass-fence-sysmem.py` and `60-fd722-tp-ubwc-hint-off.py`. Each folder's README says more.
 
