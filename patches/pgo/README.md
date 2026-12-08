@@ -1,8 +1,12 @@
 # PGO profile
 
-`turnip.profdata` is the clang profile for `-fprofile-use`. It is used by
-variants whose folder holds a `PGO_USE` file (`variants/pgo`), or by every
-Android build when `ANDROID_PGO=1`.
+`turnip.profdata` is the clang profile for `-fprofile-use`. Since v7.45 every
+Android build uses it (standard, `-auto`, `-mixed`), except variants whose
+folder holds a `NO_PGO` file (`variants/nopgo`) and builds run with
+`ANDROID_PGO=0`.
+
+Measured on the Duo (Eden Duo, Skyrim, same scene and clocks, simpleperf):
+`libvulkan_freedreno.so` CPU cycles 3.51B -> 3.14B (-10%) against v7.44-auto.
 
 Trained 2026-12-08 on the Retroid Pocket Duo (Adreno 722) with the v7.43
 `-pgo-train` build (-auto with `-fprofile-generate`):

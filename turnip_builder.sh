@@ -514,11 +514,11 @@ compile_mesa(){
 		ANDROID_PGO_CFLAGS="-fprofile-generate -mllvm -static-func-full-module-prefix=false"
 		ANDROID_PGO_LDFLAGS="-fprofile-generate $pgo_o -llog -Xlinker -znodelete"
 		info "PGO training build: -fprofile-generate, writer $pgo_c"
-	# The trained profile is used only by variants whose folder holds a PGO_USE
-	# file (variants/pgo for now), or by every build with ANDROID_PGO=1, so the
-	# release builds stay as they are until the PGO build has been compared.
-	elif [ -f "$pgo_profdata" ] && { [ "${ANDROID_PGO:-0}" = "1" ] ||
-	     { [ "$variant" != "base" ] && [ -f "$PATCH_DIR/variants/$variant/PGO_USE" ]; }; }; then
+	# Every build uses the trained profile (since v7.45), except variants whose
+	# folder holds a NO_PGO file (variants/nopgo: -auto without PGO) and builds
+	# run with ANDROID_PGO=0.
+	elif [ -f "$pgo_profdata" ] && [ "${ANDROID_PGO:-1}" != "0" ] &&
+	     { [ "$variant" = "base" ] || [ ! -f "$PATCH_DIR/variants/$variant/NO_PGO" ]; }; then
 		local pgo_abs
 		pgo_abs="$(cd "$(dirname "$pgo_profdata")" && pwd)/$(basename "$pgo_profdata")"
 		local pgo_probe_c="$workdir/pgo-probe.c"

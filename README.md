@@ -76,13 +76,14 @@ Built on upstream Mesa 27.0.0-devel pinned to commit 74920caaa0be, using Android
 * 77: Sixth upstream backport (v7.43). ir3 no longer folds a 16-bit value's conversion when its uses convert to different sizes: a u16 value with both a u16->u8 and a u16->u32 use lost its upper 8 bits (71b1ea63, shaderInt8). ir3 register allocation keeps one dominance stack per merge set, so a merge no longer retests a set against itself: same generated code, faster compiles of very large shaders (df4ac901). The commit list is in the patch's mail headers.
 * 78: Seventh upstream backport (v7.44). ir3's scheduler orders a kill after the bary.f's that read its source, through DAG edges, so a fragment shader with an interpolateAtOffset after a demote no longer fails to schedule (c0eb605a).
 * 79: The Adreno 722 takes Qualcomm's A722 values for the 11 registers of 56 that v7.19 had put back to the A730 table (TPL1_DBG_ECO_CNTL, TPL1_DBG_ECO_CNTL1, SP_CHICKEN_BITS, SP_CHICKEN_BITS_1, SP_CHICKEN_BITS_2, SP_HLSQ_DBG_ECO_CNTL, SP_DBG_ECO_CNTL, PC_DBG_ECO_CNTL, PC_UNKNOWN_9E24, UCHE_UNKNOWN_0E11, RB_CCU_DBG_ECO_CNTL); with 67, all 12 blob values (v7.44). On the Duo with the v7.43 tree, each group alone and all 11 together (the -test-* builds) left Super Mario 3D World + Bowser's Fury's semi-transparent UI and GTA V's water right.
+* PGO (v7.45): the standard build, `-auto` and `-mixed` are compiled with clang `-fprofile-use=patches/pgo/turnip.profdata`, a profile trained on the Duo in Eden Duo (Skyrim, Yo-kai Watch 4, Dark Souls, Batman: Arkham City) and Peanuts Duo (BotW). Same patches and same GPU behaviour; the driver's CPU code is laid out for the paths games use (Skyrim: about 10% fewer driver CPU cycles). `-nopgo` is `-auto` without it.
 
 ---
 
 ## Installation
 
 1. Open the Releases section of this repository.
-2. Download `Turnip-Duo-v<version>.zip` (standard build) or `-mixed.zip` (picks GMEM or direct-to-memory rendering pass by pass, faux123's rules) or `-auto.zip` (the same choice with ARMSX2's autotune rework for the Adreno 722). The p1 and lrz variants are still in `patches/variants/` but are no longer built by default.
+2. Download `Turnip-Duo-v<version>.zip` (standard build) or `-mixed.zip` (picks GMEM or direct-to-memory rendering pass by pass, faux123's rules) or `-auto.zip` (the same choice with ARMSX2's autotune rework for the Adreno 722). `-nopgo.zip` is `-auto` built without PGO, for comparison. The p1 and lrz variants are still in `patches/variants/` but are no longer built by default.
 3. Open your emulator of choice (Eden, Cemu, Azahar).
 4. In its GPU driver manager, install the .zip package.
 

@@ -1,0 +1,1 @@
+The same as -auto but built without PGO (no clang -fprofile-use), as -auto was up to v7.44. Since v7.45 the standard build, -auto and -mixed use the trained profile in patches/pgo; -nopgo is there to compare against, or to fall back to if a game behaves differently on the PGO builds.
