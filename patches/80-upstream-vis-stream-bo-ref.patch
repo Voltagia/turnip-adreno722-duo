@@ -1,0 +1,20 @@
+Backport of upstream Mesa 4f6314dc (MR 45369) onto 74920caaa0be: a leaked
+reference in resolve_vis_stream_patchpoints. Each submission that patches a
+binning visibility stream took a reference to the sub-stream's BO and never
+dropped it, so those BOs were never freed. Seen in TotK Native's Turnip
+(its patch 0005); only the local tu_cs is finished, the command buffer keeps
+its own references to fence_bo and cs_bo.
+
+Signed-off-by: Karmjit Mahil <karmjit.mahil@igalia.com>
+
+diff --git a/src/freedreno/vulkan/tu_queue.cc b/src/freedreno/vulkan/tu_queue.cc
+--- a/src/freedreno/vulkan/tu_queue.cc
++++ b/src/freedreno/vulkan/tu_queue.cc
+@@ -288,6 +288,7 @@ resolve_vis_stream_patchpoints(struct tu_queue *queue,
+ 
+          struct tu_cs_entry entry = tu_cs_end_sub_stream(&cs, &sub_cs);
+          submit_add_entries(queue->device, submit, dump_cmds, &entry, 1);
++         tu_cs_finish(&cs);
+       }
+ 
+       render_pass_idx += cmd_buffers[i]->state.tile_render_pass_count;
