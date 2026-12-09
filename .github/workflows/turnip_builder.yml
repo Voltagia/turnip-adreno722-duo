@@ -390,9 +390,11 @@ jobs:
       env:
         GH_TOKEN: ${{ github.token }}
         CHANGES: ${{ inputs.changes }}
+        PRERELEASE: ${{ inputs.prerelease || false }}
       run: |
         ls -l out/
         python3 release_notes.py > RELEASE_NOTES.md
+        python3 release_notes.py --report >> "$GITHUB_STEP_SUMMARY"
         # Only the packages go into the release.
         mkdir -p release
         cp out/*.zip release/
