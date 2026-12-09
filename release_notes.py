@@ -2,36 +2,42 @@
 """
 Writes the GitHub release notes for a build made by turnip_builder.sh.
 
-Reads out/build-info.env, out/patches-<variant>.txt and the zips in out/.
-Optional inputs (environment variables):
-  CHANGES       "Changes in vX" lines, separated by ";"
-  GITHUB_REPOSITORY, GH_TOKEN
-                used to find the previous release, so the notes can list the
-                upstream freedreno commits that landed since then
-  MESA_SRC      Mesa checkout used for the build (default: turnip_workdir/mesa)
-  OUT_DIR       default: out
-Also reads release_notes/v<version>.md if it exists and adds it under
-"Changes in v<version>".
+The notes say only what is new in this release, compared with the previous one
+(release_notes/README.md has the rules):
+  - a release compares with the newest earlier release that is not a draft or a
+    pre-release;
+  - a pre-release (PRERELEASE=true) compares with the newest earlier release of
+    any kind, test builds included.
+The new items come from the CHANGES input and release_notes/v<version>.md. A
+release must have at least one: without, this script stops the build.
 
-Usage: python3 release_notes.py > RELEASE_NOTES.md
+Reads out/build-info.env and the zips in out/.
+Environment variables:
+  CHANGES       new items, separated by ";" (optional)
+  PRERELEASE    "true" for a test build
+  GITHUB_REPOSITORY, GH_TOKEN
+                used to find the previous release
+  OUT_DIR       default: out
+
+Usage:
+  python3 release_notes.py > RELEASE_NOTES.md
+  python3 release_notes.py --report   applied patches per build, for the
+                                      workflow's run summary (not the notes)
 """
 
 import hashlib
 import json
 import os
 import re
-import subprocess
 import sys
 import urllib.request
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 OUT_DIR = Path(os.environ.get("OUT_DIR", ROOT / "out"))
 PATCH_DIR = Path(os.environ.get("PATCH_DIR", ROOT / "patches"))
-MESA_SRC = Path(os.environ.get("MESA_SRC", ROOT / "turnip_workdir" / "mesa"))
 MESA_WEB = "https://gitlab.freedesktop.org/mesa/mesa"
-MAX_UPSTREAM_COMMITS = 200
+DEFAULT_REPO = "Voltagia/turnip-adreno722-duo"
 
 
 def log(msg):
@@ -45,31 +51,6 @@ def read_env_file(path):
             key, value = line.split("=", 1)
             info[key.strip()] = value.strip()
     return info
-
-
-def patch_description(path):
-    """First line of a .py docstring/comment or the Subject of a .patch."""
-    try:
-        text = path.read_text(errors="replace")
-    except OSError:
-        return ""
-
-    if path.suffix in (".patch", ".diff"):
-        m = re.search(r"^Subject:\s*(?:\[[^\]]*\]\s*)?(.+)$", text, re.M)
-        return m.group(1).strip() if m else ""
-
-    if path.suffix == ".py":
-        m = re.search(r'^\s*(?:"""|\'\'\')\s*\n?\s*(.+)$', text, re.M)
-        if m:
-            return m.group(1).strip().rstrip("\"'").rstrip(".")
-
-    for line in text.splitlines():
-        line = line.strip()
-        if line.startswith("#") and not line.startswith("#!"):
-            desc = line.lstrip("#").strip()
-            if desc:
-                return desc.rstrip(".")
-    return ""
 
 
 def read_patch_log(variant):
@@ -99,16 +80,15 @@ def sha256(path):
     return h.hexdigest()
 
 
-def previous_release(version):
-    """Newest published release of this repo other than `version`, or None.
+def previous_release(version, prerelease):
+    """The release this one is compared with, or None for the first release.
 
-    Skipping `version` matters when a release is rebuilt in place: the old
-    copy of it must not count as "previous".
+    The release being rebuilt (same tag) never counts.
     """
     repo = os.environ.get("GITHUB_REPOSITORY")
     if not repo:
         return None
-    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases?per_page=30")
+    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases?per_page=100")
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if token:
         req.add_header("Authorization", f"Bearer {token}")
@@ -117,89 +97,44 @@ def previous_release(version):
         with urllib.request.urlopen(req, timeout=30) as resp:
             releases = json.load(resp)
     except Exception as e:  # no network, rate limit, ...
-        log(f"could not read previous release: {e}")
-        return None
-    published = [r for r in releases
-                 if not r.get("draft") and not r.get("prerelease") and r.get("tag_name") != version]
-    published.sort(key=lambda r: r.get("published_at") or "", reverse=True)
-    return published[0] if published else None
+        sys.exit(f"could not read the earlier releases to compare with: {e}")
+    earlier = [r for r in releases
+               if not r.get("draft") and r.get("tag_name") != version
+               and (prerelease or not r.get("prerelease"))]
+    earlier.sort(key=lambda r: r.get("published_at") or "", reverse=True)
+    return earlier[0] if earlier else None
 
 
-def git(*args):
-    return subprocess.run(["git", "-C", str(MESA_SRC), *args],
-                          capture_output=True, text=True)
+def zips(version):
+    """(file, variant, target) for every package in out/, standard build first."""
+    files = list(OUT_DIR.glob("*.zip")) + list(OUT_DIR.glob("*.tzst"))
+    rows = []
+    for f in files:
+        rest = f.stem.rsplit(f"v{version}", 1)[-1].lstrip("-")
+        target = "android"
+        if f.suffix == ".tzst":
+            target = "glibc"
+            rest = rest[:-len("glibc")].rstrip("-") if rest.endswith("glibc") else rest
+        rows.append((f, rest or "base", target))
+    rows.sort(key=lambda r: (r[2] != "android", r[1] != "base", r[0].name))
+    return rows
 
 
-def upstream_commits(prev, mesa_commit, mesa_ref, mesa_repo):
-    """freedreno commits between the previous release's Mesa commit and ours."""
-    if not prev:
-        return None
-    if not (MESA_SRC / ".git").exists():
-        # Release job without a build tree: history only, no file contents.
-        MESA_SRC.mkdir(parents=True, exist_ok=True)
-        git("init", "-q")
-        git("remote", "add", "origin", mesa_repo)
-        git("config", "remote.origin.partialclonefilter", "blob:none")
-        git("config", "remote.origin.promisor", "true")
-
-    m = re.search(r"mesa/-/commit/([0-9a-f]{40})", prev.get("body") or "")
-    prev_commit = m.group(1) if m else None
-    published = prev.get("published_at")
-    if not published:
-        return None
-    since = datetime.fromisoformat(published.replace("Z", "+00:00"))
-
-    # The build clone is shallow; fetch enough history to reach the old commit.
-    fetch_since = (since - timedelta(days=14)).strftime("%Y-%m-%d")
-    if git("fetch", "-q", "--filter=blob:none", f"--shallow-since={fetch_since}",
-           "origin", mesa_ref).returncode != 0:
-        git("fetch", "-q", "--filter=blob:none", "--depth=1000", "origin", mesa_ref)
-
-    if prev_commit and prev_commit == mesa_commit:
-        return prev, []
-
-    if prev_commit and git("merge-base", "--is-ancestor", prev_commit, mesa_commit).returncode == 0:
-        rev_args = [f"{prev_commit}..{mesa_commit}"]
-    else:
-        # Older releases do not record their Mesa commit; fall back to the date.
-        rev_args = [f"--since={since.isoformat()}", mesa_commit]
-
-    res = git("log", "--no-merges", "--format=%H%x09%s", *rev_args, "--", "src/freedreno")
-    if res.returncode != 0:
-        log(f"git log failed: {res.stderr.strip()}")
-        return None
-    commits = [line.split("\t", 1) for line in res.stdout.splitlines() if "\t" in line]
-    return prev, commits
-
-
-A7XX_RE = re.compile(r"\ba7(xx|\d\d)\b", re.I)
-
-
-def group_commits(commits):
-    """Split commits into display groups, based on the commit title only.
-
-    Anything mentioning A7xx comes first, whatever its prefix. The rest is
-    sorted by the "prefix:" part of the title, so a commit with an unusual
-    prefix can land in the wrong group.
-    """
-    groups = {"A7xx": [], "Turnip (tu)": [], "Compiler (ir3)": [], "Other": []}
-    for sha, subject in commits:
-        prefix = subject.split(":", 1)[0].strip().lower() if ":" in subject else ""
-        if A7XX_RE.search(subject):
-            key = "A7xx"
-        elif re.match(r"(tu|turnip)\b", prefix):
-            key = "Turnip (tu)"
-        elif re.match(r"ir3\b", prefix):
-            key = "Compiler (ir3)"
-        else:
-            key = "Other"
-        groups[key].append((sha, subject))
-    return [(title, group) for title, group in groups.items() if group]
-
-
-def escape(text):
-    """Keep commit titles from being read as HTML inside <details>."""
-    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+def report(info):
+    """Applied patches per build: the build record, kept out of the notes."""
+    version = info["BUILD_VERSION"]
+    variants = list(dict.fromkeys(v for _, v, _ in zips(version)))
+    print(f"## Build record for {version}")
+    print(f"Mesa [`{info['MESA_COMMIT'][:12]}`]({MESA_WEB}/-/commit/{info['MESA_COMMIT']})"
+          f" ({info.get('MESA_COMMIT_DATE', '')}), Mesa {info.get('MESA_VERSION', '')},"
+          f" Vulkan {info.get('VULKAN_VERSION', '')}")
+    for v in ["base"] + [v for v in variants if v != "base"]:
+        rows = read_patch_log(v)
+        if not rows:
+            continue
+        print(f"\n### {v}")
+        for name, status in rows:
+            print(f"- `{name}`: {status}")
 
 
 def main():
@@ -207,159 +142,69 @@ def main():
     if not info_path.exists():
         sys.exit(f"{info_path} not found, run turnip_builder.sh first")
     info = read_env_file(info_path)
+    if "--report" in sys.argv[1:]:
+        report(info)
+        return
 
     version = info["BUILD_VERSION"]
-    mesa_commit = info["MESA_COMMIT"]
-    android = read_env_file(OUT_DIR / "android-info.env") if (OUT_DIR / "android-info.env").exists() else {}
-    glibc = read_env_file(OUT_DIR / "glibc-info.env") if (OUT_DIR / "glibc-info.env").exists() else {}
-    ndk = android.get("NDK_VERSION", "").replace("android-ndk-", "")
+    prerelease = os.environ.get("PRERELEASE", "").lower() == "true"
+    repo = os.environ.get("GITHUB_REPOSITORY") or DEFAULT_REPO
 
-    # File name: <prefix>-v<version>[-<variant>][-glibc].zip|.tzst
-    files = list(OUT_DIR.glob("*.zip")) + list(OUT_DIR.glob("*.tzst"))
-    kind_of = {}
-    for f in files:
-        rest = f.stem.rsplit(f"v{version}", 1)[-1].lstrip("-")
-        target = "android"
-        if f.suffix == ".tzst":
-            target = "glibc"
-            rest = rest[:-len("glibc")].rstrip("-") if rest.endswith("glibc") else rest
-        kind_of[f] = (rest or "base", target)
-    # Android first, then glibc; standard build before variants.
-    files.sort(key=lambda f: (kind_of[f][1] != "android", kind_of[f][0] != "base", f.name))
-    variants = list(dict.fromkeys(kind_of[f][0] for f in files))
+    changes = [c.strip() for c in os.environ.get("CHANGES", "").split(";") if c.strip()]
+    notes_file = ROOT / "release_notes" / f"v{version}.md"
+    notes = notes_file.read_text().strip() if notes_file.exists() else ""
+    if not changes and not notes:
+        sys.exit(f"No changes for {version}: write release_notes/v{version}.md (or fill the 'changes'"
+                 " input) with what is new since the previous release. See release_notes/README.md.")
 
     lines = []
     add = lines.append
-
-    repo = os.environ.get("GITHUB_REPOSITORY") or "Voltagia/turnip-adreno722-duo"
     add(f"**Turnip Duo {version}** is a Turnip (Mesa) Vulkan driver for the **Retroid Pocket Duo** (Adreno 722),"
         " made for [Peanuts Native DUO](https://github.com/Voltagia/pn-DUO).")
     add("")
     add("> An unofficial, experimental build of Mesa. Report problems in"
         f" [this repository's issues](https://github.com/{repo}/issues), not to Mesa or to the patches' authors.")
     add("")
+
+    prev = previous_release(version, prerelease)
+    add(f"## New in {version}")
+    head = "A test build. " if prerelease else ""
+    if prev:
+        tag = prev["tag_name"]
+        add(f"{head}Compared with [Turnip Duo {tag}](https://github.com/{repo}/releases/tag/{tag}):")
+    else:
+        add(f"{head}The first release of this fork.")
+    add("")
+    for c in changes:
+        add(f"- {c}")
+    if notes:
+        add(notes)
+    add("")
+
     add("## Install")
     add("Download the zip below and don't unzip it. In Peanuts Native DUO, open **GPU driver** (in Settings, or in a"
         " game's own settings), tap **Install…** › **Pick a zip…**, choose the file, then pick the driver from the list."
         " Apps that take AdrenoTools drivers, such as Eden, install it the same way.")
     add("")
 
-    # Changes: manual notes first, then the notes file; without either, the section is left out
-    changes = [c.strip() for c in os.environ.get("CHANGES", "").split(";") if c.strip()]
-    notes_file = ROOT / "release_notes" / f"v{version}.md"
-    if changes or notes_file.exists():
-        add(f"## Changes in {version}")
-        for c in changes:
-            add(f"- {c}")
-        if notes_file.exists():
-            add(notes_file.read_text().strip())
-        add("")
-
-    add("## Build Info")
-    add("| | |")
-    add("|---|---|")
-    add(f"| Mesa | {info['MESA_VERSION']} |")
-    add(f"| Mesa commit | [`{mesa_commit[:12]}`]({MESA_WEB}/-/commit/{mesa_commit}) ({info['MESA_COMMIT_DATE']}) |")
-    add(f"| Vulkan | {info['VULKAN_VERSION']} |")
-    if ndk:
-        add(f"| Android NDK | {ndk} |")
-    if glibc:
-        add(f"| glibc build host | {glibc.get('GLIBC_BUILD_HOST', '')} |")
-        add(f"| glibc build requires | glibc {glibc.get('GLIBC_REQUIRED', '?')} or newer in the rootfs |")
-    add(f"| Build date | {datetime.now(timezone.utc).strftime('%Y-%m-%d')} |")
-    add("")
-
-    # Patches, per build. Section is left out for a plain upstream build.
-    base = [n for n, s in read_patch_log("base") if s == "applied"]
-    extras = {v: [n for n, s in read_patch_log(v) if s == "applied" and n not in base]
-              for v in variants if v != "base"}
-    glibc_only = list(dict.fromkeys(
-        n for v in variants for n, s in read_patch_log(f"glibc-{v}") if s == "applied"))
-    if base or any(extras.values()) or glibc_only:
-        add("## Applied Patches")
-    if not base and (any(extras.values()) or glibc_only):
-        add("None in the standard build.")
-    for name in base:
-        desc = patch_description(PATCH_DIR / name)
-        add(f"- `{name}`" + (f" — {desc}" if desc else ""))
-    for variant, extra in extras.items():
-        if not extra:
-            continue
-        add("")
-        add(f"Only in the `{variant}` variant:")
-        for name in extra:
-            desc = patch_description(PATCH_DIR / name)
-            add(f"- `{Path(name).name}`" + (f" — {desc}" if desc else ""))
-    if glibc_only:
-        add("")
-        add("Only in the glibc build:")
-        for name in glibc_only:
-            desc = patch_description(PATCH_DIR / name)
-            add(f"- `{Path(name).name}`" + (f" — {desc}" if desc else ""))
-    if base or any(extras.values()) or glibc_only:
-        add("")
-
-    result = upstream_commits(previous_release(version), mesa_commit, info.get("MESA_REF", "main"),
-                              info.get("MESA_REPO", MESA_WEB))
-    if result:
-        prev, commits = result
-        prev_name = prev.get("tag_name", "previous release")
-        add(f"## Upstream Freedreno Changes Since {prev_name}")
-        if not commits:
-            add("No new commits under `src/freedreno`.")
-        else:
-            add(f"{len(commits)} commits under `src/freedreno`, grouped by commit title.")
-            add("")
-            for title, group in group_commits(commits):
-                add("<details>")
-                add(f"<summary>{title} ({len(group)})</summary>")
-                add("")
-                for sha, subject in group[:MAX_UPSTREAM_COMMITS]:
-                    add(f"- [`{sha[:10]}`]({MESA_WEB}/-/commit/{sha}) {escape(subject)}")
-                if len(group) > MAX_UPSTREAM_COMMITS:
-                    add(f"- ... and {len(group) - MAX_UPSTREAM_COMMITS} more")
-                add("")
-                add("</details>")
-                add("")
-        add("")
-
-    add("## Notes")
-    add("- Made and tested for the Retroid Pocket Duo's Adreno 722. Other Adreno GPUs may run it, untested.")
-    add("- It renders in system memory by default (patch 36). `TU_Z_SYSMEM_ONLY=0`, in a game's Extra environment,"
-        " lets it use the GPU's on-chip memory where it can: faster or cooler in some games, broken in others.")
-    add("- Don't set `TU_DEBUG=sysmem`: on the Duo it corrupts the screen's buffers (vertical lines, GPU hangs).")
-    add("- Graphics problems can still happen, depending on the game.")
-    if glibc:
-        add("- The `.tzst` is a glibc build with X11 presentation, for Winlator and similar"
-            " containers. Extract it into the rootfs. The ICD file points to"
-            f" `{glibc.get('GLIBC_ICD_LIBRARY_PATH', '')}`; edit it if your app uses another path.")
-        extra = glibc.get("GLIBC_EXTRA_LIBS", "").split()
-        if extra:
-            add(f"- The `.tzst` also contains {', '.join(f'`{e}`' for e in extra)} from the build host.")
-    add("")
-
+    files = zips(version)
     add("## Files")
-    for f in files:
-        variant, target = kind_of[f]
-        if variant == "base":
-            desc = "standard build"
-        else:
-            desc = variant_description(variant) or f"{variant} variant"
-        if target == "glibc":
-            desc = f"glibc (Winlator), {desc}"
-        else:
-            desc = f"Android (AdrenoTools), {desc}"
-        add(f"- `{f.name}` — {desc}")
+    for f, variant, target in files:
+        desc = "standard build" if variant == "base" else (variant_description(variant) or f"{variant} variant")
+        desc = f"glibc (Winlator), {desc}" if target == "glibc" else f"Android (AdrenoTools), {desc}"
+        add(f"- `{f.name}` - {desc}")
     add("")
     add("<details>")
     add("<summary>SHA-256</summary>")
     add("")
     add("```")
-    for f in files:
+    for f, _, _ in files:
         add(f"{sha256(f)}  {f.name}")
     add("```")
     add("")
     add("</details>")
+    add("")
+    add(f"<!-- turnip-duo version={version} mesa={info['MESA_COMMIT']} -->")
 
     print("\n".join(lines))
 
