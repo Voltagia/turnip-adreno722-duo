@@ -240,30 +240,30 @@ def main():
     lines = []
     add = lines.append
 
-    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    repo = os.environ.get("GITHUB_REPOSITORY") or "Voltagia/turnip-adreno722-duo"
     pinned = re.fullmatch(r"[0-9a-f]{40}", info.get("MESA_REF", "")) is not None
-    add("> Turnip (Mesa Vulkan) build for the **Retroid Pocket Duo (Adreno 722)**,"
-        + (f" built from pinned Mesa commit `{mesa_commit[:12]}`." if pinned
-           else f" built from Mesa `{info.get('MESA_REF', 'main')}`."))
-    add("> Not an official Mesa release - do **not** report issues to Mesa upstream.")
-    if repo:
-        add(f"> Problems with this build: https://github.com/{repo}/issues")
+    add(f"**Turnip Duo {version}** is a Turnip (Mesa) Vulkan driver for the **Retroid Pocket Duo** (Adreno 722),"
+        " made for [Peanuts Native DUO](https://github.com/Voltagia/pn-DUO).")
     add("")
-    add("---")
+    add("> An unofficial, experimental build of Mesa. Report problems in"
+        f" [this repository's issues](https://github.com/{repo}/issues), not to Mesa or to the patches' authors.")
+    add("")
+    add("## Install")
+    add("Download the zip below and don't unzip it. In Peanuts Native DUO, open **GPU driver** (in Settings, or in a"
+        " game's own settings), tap **Install…** › **Pick a zip…**, choose the file, then pick the driver from the list."
+        " Apps that take AdrenoTools drivers, such as Eden, install it the same way.")
     add("")
 
-    # Changes: manual notes first, then the notes file, then the default line.
-    add(f"## Changes in v{version}")
+    # Changes: manual notes first, then the notes file; without either, the section is left out.
     changes = [c.strip() for c in os.environ.get("CHANGES", "").split(";") if c.strip()]
-    for c in changes:
-        add(f"- {c}")
     notes_file = ROOT / "release_notes" / f"v{version}.md"
-    if notes_file.exists():
-        add(notes_file.read_text().strip())
-    if not changes and not notes_file.exists():
-        add("- Rebuilt from the same patch set" if pinned
-            else "- Synced with the latest Mesa main branch")
-    add("")
+    if changes or notes_file.exists():
+        add(f"## Changes in {version}")
+        for c in changes:
+            add(f"- {c}")
+        if notes_file.exists():
+            add(notes_file.read_text().strip())
+        add("")
 
     add("## Build Info")
     add("| | |")
@@ -338,19 +338,14 @@ def main():
                 add("")
         add("")
 
-    add("## Target Device")
-    add("Built and tuned for the Retroid Pocket Duo (Adreno 722, chip id 0x43020100)."
-        " The A722-specific patches only touch that GPU's entry, so other Adreno GPUs"
-        " will load the driver, but it is not tested on them.")
-    add("")
     add("## Notes")
-    add("- Sysmem rendering is already the default (`tu_autotune` PREFER_SYSMEM), so no"
-        " `TU_DEBUG=sysmem` is needed. To try the upstream heuristic instead:"
-        " `adb shell setprop debug.mesa.tu_autotune_algo bandwidth`.")
-    add("- The standard build turns the KGSL GPU governor off while the emulator has a"
-        " queue open. If the emulator is killed, the governor can stay off until reboot."
-        " The `-p1` build boosts clocks per GPU context instead, which should end with the emulator.")
-    add("- Graphics issues may still occur depending on the game, emulator version and firmware.")
+    add("- Made and tested for the Retroid Pocket Duo's Adreno 722. Other Adreno GPUs may run it, untested.")
+    add("- The `cool` builds leave the GPU's clock to the system: they never force it to the top speed, so it"
+        " clocks down when frames leave it idle.")
+    add("- It renders in system memory by default (patch 36). The `-auto` and `-mixed` builds choose the GPU's"
+        " on-chip memory per render pass instead: faster or cooler in some games, slower in others.")
+    add("- Don't set `TU_DEBUG=sysmem`: on the Duo it corrupts the screen's buffers (vertical lines, GPU hangs).")
+    add("- Graphics problems can still happen, depending on the game.")
     if glibc:
         add("- The `.tzst` is a glibc build with X11 presentation, for Winlator and similar"
             " containers. Extract it into the rootfs. The ICD file points to"

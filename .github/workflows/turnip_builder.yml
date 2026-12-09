@@ -427,7 +427,7 @@ jobs:
       uses: softprops/action-gh-release@v2
       with:
         tag_name: ${{ env.BUILD_VERSION }}
-        name: Turnip Duo v${{ env.BUILD_VERSION }} (Adreno 722)
+        name: Turnip Duo ${{ env.BUILD_VERSION }}
         body_path: RELEASE_NOTES.md
         draft: ${{ inputs.draft || false }}
         prerelease: ${{ inputs.prerelease || false }}
