@@ -40,7 +40,7 @@ The results below were measured on v5.x builds (which still had the KGSL governo
 ### 1. Eden (Nintendo Switch)
 * Mario Kart 8 Deluxe: Locked 55 to 60 FPS in 1080p docked mode, locked 60 FPS in 720p handheld mode with zero stability crashes.
 * Display Pipeline: Android 16 IMapper5 stable-C SP-HAL gralloc backend (Patch 15), eliminating the 30 FPS swapchain limitation.
-* GPU clocks: from v8 the driver no longer disables the KGSL governor (the old patch 17). GPU power management is left to the kernel and the app; Peanuts Native, for example, sets its own GPU clock floor.
+* GPU clocks: from v8 the driver no longer disables the KGSL governor (the pre-v8 governor patch). GPU power management is left to the kernel and the app; Peanuts Native, for example, sets its own GPU clock floor.
 * In-Race Item Roulette Note: Static 2D HUD components (minimap, coin counter, lap counter, position rank, and item container outline) and 3D geometry render cleanly. The spinning item texture inside the top-left circle was stale on older builds; patch 25 targets it (stale UCHE lines after SUBPASS_FENCE), not yet confirmed on v8.
 
 ### 2. Cemu (Nintendo Wii U)
@@ -62,12 +62,21 @@ Built on upstream Mesa 27.0.0-devel pinned to commit 74920caaa0be, using Android
   per-GPU descriptor prefetch limits (8d91b023), KGSL FORCE_32BIT and IB1 rollover (df911094, cc656a6c),
   KGSL wait_any and VA-size fallback (baa85bd0, b10b47de), and s/r-chain pending flushes (8a494f24).
 * Patch 16: UBWC-compressed swapchain framebuffers.
+* Patches 17-24 and 26-28 (v8.1): further upstream ir3/tu fixes, each with its upstream header: ir3 opt_jump keeps sync (a4a7807c),
+  local atomic ss producer (046f0aea), cf original opcode (175382d0), cf same-size uses (71b1ea63),
+  array-to-ssa deleted phi (df84ca3e), empty FS dynamic offset (5de9701e), late algebraic fixed point (3fb7bed4),
+  cat2/3 float helper move (87afb02b), fsat only on float (5a9db0be), descriptor set UAF (09a0d205)
+  and descriptor set alignment after pool reset (cd38201d).
 * Patch 25: emits the cache invalidate + WFI unconditionally instead of SUBPASS_FENCE, which only invalidates the GMEM aperture (stale UCHE lines in sysmem render-to-texture).
 * Patch 30: keeps QCOM_COMPRESSED (UBWC) swapchain images tiled.
-* Patch 36: tu_autotune defaults to PREFER_SYSMEM.
+* Patch 36: tu_autotune defaults to PREFER_SYSMEM; the build now fails if it cannot apply.
+* Patch 37: driconf entry so Peanuts Native (engine `nxnative`) keeps sysmem autotune even if patch 36 is ever dropped.
 * Patch 56 (56-fd722-blob.py): the A722 magic register table and enable_tp_ubwc_flag_hint = False, edited into the upstream FD722 entry without touching anything else.
 * Patch 57 (57-fd722-duo.py): read-only guard; the build fails unless FD722 has num_ccu = 2, tile_align_h = 16, cs_shared_mem_size = 32 KiB and the A722 register table.
 * Patch 58: no forced per-sample interpolation under sample shading.
+* Patch 59: in deferred queue mode (always the case on KGSL), QueueSignalReleaseImageANDROID waits up to 50 ms for a held-back release signal
+  to reach the driver before it exports the fence. After that it exports as before and logs one warning.
+  `MESA_VK_ANB_DEFERRED_WAIT_MS=<ms>` changes the limit; `0` turns the wait off (v8.0 behaviour).
 
 Earlier experiments (inactive `.off` patches, legacy patches, bisect workflows) were removed in v8; they remain in the git history.
 

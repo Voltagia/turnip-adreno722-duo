@@ -1,0 +1,26 @@
+From: Turnip Duo
+Subject: tu: prefer sysmem autotune for Peanuts Native (engine nxnative)
+
+---
+ src/freedreno/vulkan/00-turnip-defaults.conf | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/src/freedreno/vulkan/00-turnip-defaults.conf b/src/freedreno/vulkan/00-turnip-defaults.conf
+--- a/src/freedreno/vulkan/00-turnip-defaults.conf
++++ b/src/freedreno/vulkan/00-turnip-defaults.conf
+@@ -73,6 +73,15 @@
+              -->
+             <option name="tu_allow_oob_indirect_ubo_loads" value="true" />
+         </engine>
++        <engine engine_name_match="^nxnative$">
++            <!-- Peanuts Native. Both its game instance and its readiness probe pass
++                 pEngineName "nxnative"; the autotune algorithm is fixed per process by
++                 the first VkDevice (the probe's), so match the engine. Guest-Vulkan
++                 titles inherit it only through that. Patch 36 already makes this the
++                 default for every app; this keeps it for Peanuts if 36 is ever dropped.
++            -->
++            <option name="tu_autotune_algorithm" value="prefer_sysmem" />
++        </engine>
+         <application name="Sons Of The Forest" application_name_match="SonsOfTheForest.exe">
+             <option name="tu_ignore_frag_depth_direction" value="true" />
+         </application>

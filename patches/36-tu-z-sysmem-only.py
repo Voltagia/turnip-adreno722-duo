@@ -23,16 +23,16 @@ def main():
     try:
         s = open(AUTOTUNE, encoding="utf-8").read()
     except OSError as e:
-        print(f"{NAME}: WARNING cannot read {AUTOTUNE}: {e}; skipped")
-        return 0
+        print(f"{NAME}: ERROR cannot read {AUTOTUNE}: {e}")
+        return 1
 
     if NEW in s:
         print(f"{NAME}: already applied")
         return 0
 
     if s.count(OLD) != 1:
-        print(f"{NAME}: WARNING anchor matched {s.count(OLD)}x in {AUTOTUNE}; skipped")
-        return 0
+        print(f"{NAME}: ERROR anchor matched {s.count(OLD)}x in {AUTOTUNE}")
+        return 1
 
     s = s.replace(OLD, NEW, 1)
     with open(AUTOTUNE, "w", encoding="utf-8", newline="\n") as f:
