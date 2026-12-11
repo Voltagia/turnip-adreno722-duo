@@ -13,7 +13,7 @@ Files directly in this folder, sorted by name, applied to every build:
 | `.py` | `python3 <file>`, run from the Mesa source root |
 | `.sh` | `bash <file>`, run from the Mesa source root |
 
-Anything else is ignored: this README, sub folders (except `variants/`),
+Anything else is ignored: this README, sub folders (except `variants/`, `glibc/` and `zink/`),
 and files with other extensions. To turn a patch off without deleting it,
 rename it, for example `foo.py` to `foo.py.off`.
 
@@ -46,10 +46,10 @@ patches/
   variants/
     lf/
       DESCRIPTION                -> one line, shown in the release notes
-      apply_perf_variant.py      -> only in Turnip-710-720-722-vX-lf.zip
+      apply_perf_variant.py      -> only in Turnip-Duo-vX-lf.zip
 ```
 
-Result: `Turnip-710-720-722-vX.zip` and `Turnip-710-720-722-vX-lf.zip`.
+Result: `Turnip-Duo-vX.zip` and `Turnip-Duo-vX-lf.zip`. This repo currently has no variants, so a release has one zip.
 
 ## glibc-only patches
 
@@ -72,11 +72,3 @@ BUILD_VERSION=test PATCH_ONLY=1 BUILD_TARGET=glibc bash turnip_builder.sh   # in
 
 This clones Mesa and applies everything, then stops before downloading the
 NDK or compiling.
-
-## Built-in default environment variables
-
-`default_env.conf` lists variables (`NAME=VALUE`, one per line) that
-`20-default-env.py` builds into the driver. They are applied when the
-driver loads, for emulators and launchers without an environment-variable
-setting. Anything the app sets, or a `debug.mesa.*` property, still wins.
-Leave the file without entries to turn this off.

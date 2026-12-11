@@ -232,11 +232,8 @@ def main():
     lines = []
     add = lines.append
 
-    add("> Experimental build based on Mesa (main branch).")
+    add(f"> Experimental build based on Mesa {info['MESA_VERSION']} (commit `{mesa_commit[:12]}`).")
     add("> Not officially supported - do **not** report issues to Mesa upstream.")
-    add("")
-    add("## Support")
-    add("- Need help? https://t.me/vauzi_17")
     add("")
     add("---")
     add("")
@@ -250,7 +247,7 @@ def main():
     if notes_file.exists():
         add(notes_file.read_text().strip())
     if not changes and not notes_file.exists():
-        add("- Synced with the latest Mesa main branch")
+        add("- Rebuilt with the current patch set")
     add("")
 
     add("## Build Info")
@@ -322,9 +319,8 @@ def main():
         add("")
 
     add("## GPU Support")
-    add("Supports all GPUs currently supported by Mesa, including Adreno 6xx, 7xx, and 8xx series.")
-    add("For the complete and up-to-date device list, see:")
-    add(f"{MESA_WEB}/-/blob/main/src/freedreno/common/freedreno_devices.py")
+    add("Built and tuned for the Retroid Pocket Duo (Adreno 722). Other Adreno GPUs that Mesa supports")
+    add("may work, but they are not tested and the Duo-specific patches assume an A722.")
     add("")
     add("## Notes")
     add("- Graphics issues may still occur depending on the game or emulator.")

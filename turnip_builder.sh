@@ -339,8 +339,7 @@ build_variant(){
 	local patchlog="$OUT_DIR/patches-$variant.txt"
 	: > "$patchlog"
 
-	# .py/.sh patches can read the variant name, e.g. WinNative's
-	# apply_perf_variant.py picks p / p1 / p2 from BUILD_VARIANT.
+	# .py/.sh patches can read the variant name from BUILD_VARIANT.
 	export BUILD_VARIANT="$variant"
 	apply_patch_dir "$PATCH_DIR" "$patchlog"
 	if [ "$variant" != "base" ]; then
