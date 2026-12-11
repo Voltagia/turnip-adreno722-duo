@@ -55,8 +55,9 @@ def patch_description(path):
         return ""
 
     if path.suffix in (".patch", ".diff"):
-        m = re.search(r"^Subject:\s*(?:\[[^\]]*\]\s*)?(.+)$", text, re.M)
-        return m.group(1).strip() if m else ""
+        # git format-patch folds a long Subject onto indented continuation lines.
+        m = re.search(r"^Subject:\s*(?:\[[^\]]*\]\s*)?(.+(?:\n[ \t]+.+)*)", text, re.M)
+        return " ".join(m.group(1).split()) if m else ""
 
     if path.suffix == ".py":
         m = re.search(r'^\s*(?:"""|\'\'\')\s*\n?\s*(.+)$', text, re.M)

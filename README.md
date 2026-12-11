@@ -26,10 +26,10 @@ Parameters extracted and verified from physical Retroid Pocket Duo hardware via 
 | Highest Bank Bit | 15 (0xf) | Device tree, verified against kernel RB_NC_MODE_CNTL = 0x814 (bits 2:1 = hbb - 13) |
 | Compute Shared Memory | 32 KiB (32768 bytes) | Verified against OEM blob maxComputeSharedMemorySize; corrects community 64 KiB over-allocation |
 | Subgroup Size | 64 | OEM blob reports subgroupSize = 64 |
-| CCU Geometry | num_ccu = 1, tile_align_h = 16 | Upstream Mesa FD722 geometry, verified via vendor blob command-stream traces |
-| Async Compute (LPAC) | Disabled | Blob-trace analysis: GPUProps(has_lpac = False), overriding generic a7xx_base |
+| CCU Geometry | num_ccu = 2, tile_align_h = 16 | Upstream Mesa 8c589b89 ("Fix the A722 CCU count"): the A722 has 2 CCUs / 2 SPs; with 1, spilling shaders overrun their private memory. Builds before v8 used 1 |
+| Async Compute (LPAC) | Upstream default | has_lpac is only read on A6XX in Turnip, so the old has_lpac = False override had no effect and was dropped in v8 |
 | UBWC Configuration | Mode 4.0, 32-byte min access | Device tree (qcom,ubwc-mode = 4, qcom,min-access-length = 0x20) |
-| Hardware Magic Registers | Dedicated a722_raw_magic_regs | 37-entry table extracted from 116 Qualcomm blob traces, correcting 12 inherited A730 registers |
+| Hardware Magic Registers | Dedicated a722_raw_magic_regs | 37-entry table carried over from earlier Duo releases; its provenance is not independently verified |
 
 ---
 
@@ -38,7 +38,7 @@ Parameters extracted and verified from physical Retroid Pocket Duo hardware via 
 ### 1. Eden (Nintendo Switch)
 * Mario Kart 8 Deluxe: Locked 55 to 60 FPS in 1080p docked mode, locked 60 FPS in 720p handheld mode with zero stability crashes.
 * Display Pipeline: Android 16 IMapper5 stable-C SP-HAL gralloc backend (Patch 15), eliminating the 30 FPS swapchain limitation.
-* Frequency Lock: Patch 17 gates the KGSL governor via KGSL_PROP_PWRCTRL while queues are active, keeping the GPU at peak operating frequency during emulation.
+* Frequency Lock: from v8 the KGSL governor lock (patch 17, KGSL_PROP_PWRCTRL) is only in the separate `-p2` zip. The standard zip leaves GPU power management to the kernel and the app (Peanuts Native, for example, sets its own GPU clock floor).
 * In-Race Item Roulette Note: Static 2D HUD components (minimap, coin counter, lap counter, position rank, and item container outline) and 3D geometry render cleanly. The internal spinning item texture inside the top-left circle is currently undergoing subpass investigation.
 
 ### 2. Cemu (Nintendo Wii U)
@@ -54,11 +54,18 @@ Parameters extracted and verified from physical Retroid Pocket Duo hardware via 
 Built on upstream Mesa 27.0.0-devel pinned to commit 74920caaa0be, using Android NDK r29 targeting Platform SDK 36.
 
 * Patches 01 & 15: u_gralloc UBWC detection and Android 16 IMapper5 SP-HAL loader.
+* Patches 05-14 (v8): upstream Mesa fixes backported to the pinned commit, each with its upstream header:
+  A722 CCU count (8c589b89), a7xx gen1 varying padding (2fae1d0d) and alias.tex quirk (51310dda),
+  per-GPU descriptor prefetch limits (8d91b023), KGSL FORCE_32BIT and IB1 rollover (df911094, cc656a6c),
+  KGSL wait_any and VA-size fallback (baa85bd0, b10b47de), and s/r-chain pending flushes (8a494f24).
 * Patch 16: UBWC-compressed swapchain framebuffers.
-* Patch 17: KGSL governor lock (KGSL_PROP_PWRCTRL) and autotune bandwidth tuning.
-* Patches 30-37: Turnip-Z engine (mutable-format UBWC, optimized texture sampling, sysmem rendering).
-* Patch 56 (56-fd722-blob.py): Dedicated Adreno 722 magic register table and has_lpac = False from vendor blob analysis.
-* Patch 57 (57-fd722-duo.py): Duo hardware profile enforcement (highest_bank_bit = 15, cs_shared_mem_size = 32 KiB, num_ccu = 1, tile_align_h = 16). Builds fail automatically if drifted values are detected.
+* Patch 25: unconditional cache invalidate + WFI instead of SUBPASS_FENCE (which a7xx gen1 does not have).
+* Patch 30: keeps QCOM_COMPRESSED (UBWC) swapchain images tiled.
+* Patch 36: tu_autotune defaults to PREFER_SYSMEM.
+* Patch 56 (56-fd722-blob.py): the A722 magic register table and enable_tp_ubwc_flag_hint = False, edited into the upstream FD722 entry without touching anything else.
+* Patch 57 (57-fd722-duo.py): read-only guard; the build fails unless FD722 has num_ccu = 2, tile_align_h = 16, cs_shared_mem_size = 32 KiB and the A722 register table.
+* Patch 58: no forced per-sample interpolation under sample shading.
+* variants/p2: patch 17 (KGSL governor lock and autotune bandwidth tweak), built as a separate `-p2` zip.
 
 ---
 

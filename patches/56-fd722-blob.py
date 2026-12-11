@@ -1,35 +1,39 @@
 #!/usr/bin/env python3
-"""FD722: register tuning and hardware properties for Adreno 722 from Qualcomm blob analysis (chip_id 0x43020100).
+"""FD722 (Retroid Pocket Duo, chip_id 0x43020100): own raw_magic_regs table, no UBWC flag hint.
 
-Corrections based on analysis of 116 .rd cmdstream traces and KGSL kernel IOCTLs:
-1. Define dedicated a722_raw_magic_regs to replace erroneous aliasing to a730_raw_magic_regs.
-   Corrects 12 register deviations:
-   - REG_A6XX_TPL1_DBG_ECO_CNTL = 0x03000000 (previously 0x01000000 from A730)
-   - REG_A6XX_TPL1_DBG_ECO_CNTL1 = 0x00000700 (previously 0x00040724 from A730)
-   - REG_A6XX_SP_CHICKEN_BITS = 0x00000400 (previously 0x00001400 from A730)
-   - REG_A7XX_SP_CHICKEN_BITS_1 = 0x01400400 (previously 0x00402400 from A730)
-   - REG_A7XX_SP_CHICKEN_BITS_2 = 0x00000010 (unique A722 feature bit, previously 0x00000000)
-   - REG_A6XX_SP_DBG_ECO_CNTL = 0x11000000 (previously 0x10000000 from A730)
-   - REG_A7XX_SP_HLSQ_DBG_ECO_CNTL = 0x00000000 (previously 0x00008000 from A730)
-   - REG_A6XX_PC_DBG_ECO_CNTL = 0x20100000 (previously 0x20080000 from A730)
-   - REG_A7XX_PC_UNKNOWN_9E24 = 0x01fc7f00 (previously 0x21fc7f00 from A730)
-   - REG_A7XX_RB_CCU_DBG_ECO_CNTL = 0x00080000 (previously 0x02080000 from A730)
-   - REG_A6XX_UCHE_CACHE_WAYS = 0x00040004 (previously 0x00840004 from A730)
-   - REG_A7XX_UCHE_UNKNOWN_0E11 = 0x00000000 (previously 0x00000040 from A730)
-2. Set highest_bank_bit = 15 per KGSL properties (previously unset / None).
-3. Set has_lpac = False and enable_tp_ubwc_flag_hint = False via GPUProps (so
-   tu_cmd_buffer.cc does not OR 0x40000 back into REG_A6XX_TPL1_DBG_ECO_CNTL1).
+Surgical edit of the FD722 add_gpus block in src/freedreno/common/freedreno_devices.py:
+  1. adds a722_raw_magic_regs (37 entries) right before that block;
+  2. in that block only, raw_magic_regs = a730_raw_magic_regs becomes a722_raw_magic_regs;
+  3. in that block only, [a7xx_base, a7xx_gen1] becomes
+     [a7xx_base, a7xx_gen1, GPUProps(enable_tp_ubwc_flag_hint = False)].
 
-Run from the Mesa source root. Idempotent and safe to rerun.
+The register values in a722_raw_magic_regs come from the previous Duo releases.
+They are NOT verified against anything newer (no fresh trace or blob comparison
+backs them), so treat them as inherited, not as ground truth.
+
+Nothing else in the block is touched: num_ccu comes from upstream (see
+05-upstream-8c589b89-a722-ccu-count.patch and the guard in 57-fd722-duo.py),
+and tile_align_*, highest_bank_bit, cs_shared_mem_size, gmem_size and has_lpac
+stay as upstream has them.
+
+Strict: if the FD722 block or either anchor is not found exactly once, prints an
+error and exits 1. Already applied: prints so and exits 0 without changing anything.
+
+Run from the Mesa source root.
 """
 import sys
 
 NAME = "56-fd722-blob.py"
-SUMMARY = "FD722: a722_raw_magic_regs (TPL1 0x03000000/0x700, SP chicken 0x400/0x01400400/0x10, eco regs), highest_bank_bit=15, has_lpac=False, enable_tp_ubwc_flag_hint=False"
-
 DEVICES = "src/freedreno/common/freedreno_devices.py"
 
-MAGIC_BLOCK_OCT = """a722_raw_magic_regs = [
+CHIP_ANCHOR = "GPUId(chip_id=0x43020100"
+OLD_REGS = "raw_magic_regs = a730_raw_magic_regs,"
+NEW_REGS = "raw_magic_regs = a722_raw_magic_regs,"
+OLD_PROPS = "[a7xx_base, a7xx_gen1],"
+NEW_PROPS = "[a7xx_base, a7xx_gen1, GPUProps(enable_tp_ubwc_flag_hint = False)],"
+TABLE_HEAD = "a722_raw_magic_regs = [\n"
+
+MAGIC_TABLE = TABLE_HEAD + """\
         [A6XXRegs.REG_A6XX_UCHE_CACHE_WAYS, 0x00040004],
         [A6XXRegs.REG_A6XX_TPL1_DBG_ECO_CNTL, 0x03000000],
         [A6XXRegs.REG_A6XX_TPL1_DBG_ECO_CNTL1, 0x00000700],
@@ -79,84 +83,51 @@ MAGIC_BLOCK_OCT = """a722_raw_magic_regs = [
 
 """
 
-MAGIC_BLOCK_AUG = MAGIC_BLOCK_OCT.replace(
-    "        [A6XXRegs.REG_A6XX_RB_DBG_ECO_CNTL,   0x00000000],\n", ""
-)
 
-NEW_A722_BLOCK_OCT = """add_gpus([
-        GPUId(chip_id=0x43020100, name="Adreno (TM) 722"),
-        GPUId(chip_id=0xffff43020100, name="Adreno (TM) 722"),
-    ], A6xxGPUInfo(
-        CHIP.A7XX,
-        [a7xx_base, a7xx_gen1, GPUProps(has_lpac = False, enable_tp_ubwc_flag_hint = False)],
-        num_ccu = 1,
-        tile_align_w = 64,
-        tile_align_h = 16,
-        tile_max_w = 1024,
-        tile_max_h = 1024,
-        num_vsc_pipes = 32,
-        cs_shared_mem_size = 32 * 1024,
-        wave_granularity = 2,
-        fibers_per_sp = 128 * 2 * 16,
-        highest_bank_bit = 15,
-        raw_magic_regs = a722_raw_magic_regs,
-    ))"""
-
-NEW_A722_BLOCK_AUG = NEW_A722_BLOCK_OCT.replace(
-    "        raw_magic_regs = a722_raw_magic_regs,\n",
-    "        magic_regs = a730_magic_regs,\n        raw_magic_regs = a722_raw_magic_regs,\n",
-)
-
-
-def apply_devices(s):
-    if "a722_raw_magic_regs" in s and "raw_magic_regs = a722_raw_magic_regs" in s:
-        return s, None
-
-    if "a722_raw_magic_regs = [\n" in s:
-        m_start = s.find("a722_raw_magic_regs = [\n")
-        m_end = s.find("]\n\n", m_start)
-        if m_start != -1 and m_end != -1:
-            s = s[:m_start] + s[m_end + 3:]
-
-    idx = s.find('Adreno (TM) 722')
-    if idx == -1:
-        return None, "Adreno (TM) 722 entry not found in freedreno_devices.py"
-
-    start = s.rfind('add_gpus(', 0, idx)
-    end = s.find('    ))', idx)
-    if start == -1 or end == -1:
-        return None, "Could not delineate Adreno 722 add_gpus block in freedreno_devices.py"
-    end += 6  # include '    ))'
-
-    uses_magic_regs_dict = "magic_regs = a730_magic_regs," in s[start:end]
-    if uses_magic_regs_dict:
-        replacement = MAGIC_BLOCK_AUG + NEW_A722_BLOCK_AUG
-    else:
-        replacement = MAGIC_BLOCK_OCT + NEW_A722_BLOCK_OCT
-    s = s[:start] + replacement + s[end:]
-    return s, None
+def fail(msg):
+    print(f"{NAME}: ERROR {msg}")
+    return 1
 
 
 def main():
     try:
-        s = open(DEVICES, encoding="utf-8").read()
+        with open(DEVICES, encoding="utf-8", newline="") as f:
+            s = f.read()
     except OSError as e:
-        print(f"{NAME}: WARNING cannot read {DEVICES}: {e}; skipped")
-        return 0
+        return fail(f"cannot read {DEVICES}: {e}")
 
-    if "a722_raw_magic_regs" in s and "raw_magic_regs = a722_raw_magic_regs" in s:
+    if s.count(CHIP_ANCHOR) != 1:
+        return fail(f"FD722 chip_id 0x43020100 found {s.count(CHIP_ANCHOR)} times, expected 1")
+    idx = s.index(CHIP_ANCHOR)
+    start = s.rfind("add_gpus([", 0, idx)
+    end = s.find("\n    ))", idx)
+    if start == -1 or end == -1:
+        return fail("cannot delimit the FD722 add_gpus block")
+    end += len("\n    ))")
+    if "add_gpus(" in s[start + 1:idx]:
+        return fail("another add_gpus( sits between the block start and the FD722 chip_id")
+    block = s[start:end]
+
+    has_table = s.count(TABLE_HEAD)
+    done_regs = block.count(NEW_REGS)
+    done_props = block.count(NEW_PROPS)
+    if has_table == 1 and done_regs == 1 and done_props == 1:
         print(f"{NAME}: already applied")
         return 0
+    if has_table or done_regs or done_props:
+        return fail(f"partially applied (table={has_table}, regs={done_regs}, props={done_props})")
 
-    new_s, err = apply_devices(s)
-    if err:
-        print(f"{NAME}: WARNING {err}; skipped")
-        return 0
+    for anchor in (OLD_REGS, OLD_PROPS):
+        n = block.count(anchor)
+        if n != 1:
+            return fail(f"anchor {anchor!r} found {n} times in the FD722 block, expected 1")
 
-    with open(DEVICES, "w", encoding="utf-8", newline="\n") as f:
-        f.write(new_s)
+    new_block = block.replace(OLD_REGS, NEW_REGS, 1).replace(OLD_PROPS, NEW_PROPS, 1)
+    s = s[:start] + MAGIC_TABLE + new_block + s[end:]
 
-    print(f"{NAME}: applied ({SUMMARY})")
+    with open(DEVICES, "w", encoding="utf-8", newline="") as f:
+        f.write(s)
+    print(f"{NAME}: applied (a722_raw_magic_regs table, FD722 uses it, enable_tp_ubwc_flag_hint = False)")
     return 0
 
 

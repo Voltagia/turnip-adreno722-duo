@@ -1,0 +1,1 @@
+Experimental: KGSL GPU governor disabled while the driver is in use (higher clocks, more heat; not crash-safe), plus patch 17's autotune bandwidth tweak
