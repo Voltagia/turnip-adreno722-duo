@@ -1,0 +1,245 @@
+From 7578f49e1fd39c10b9f738aad7f08839858dea5c Mon Sep 17 00:00:00 2001
+From: Job Noorman <jnoorman@igalia.com>
+Date: Tue, 8 Dec 2026 12:49:07 +0100
+Subject: [PATCH] ir3: allow (ei) in non-start blocks in uniform control flow
+
+We currently only allow (ei) in the start block because it needs to
+happen in uniform control flow. Relax this restriction by allowing it to
+be set in blocks that dominate the end block, which is a simple proxy
+for uniform control flow.
+
+This especially has an impact on shaders where the last input happens in
+the start block but after a subgroup macro that expands to control flow.
+
+Totals:
+Last baryf: 758944 -> 623336 (-17.87%)
+
+Totals from 222 (0.13% of 176258) affected shaders:
+Last baryf: 155970 -> 20362 (-86.94%)
+
+Signed-off-by: Job Noorman <jnoorman@igalia.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47203>
+---
+ src/freedreno/ir3/ir3_legalize.c | 48 ++++++++++++++++++++------------
+ 1 file changed, 30 insertions(+), 18 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3_legalize.c b/src/freedreno/ir3/ir3_legalize.c
+index 64296204b23e..abe8f6b5dfe4 100644
+--- a/src/freedreno/ir3/ir3_legalize.c
++++ b/src/freedreno/ir3/ir3_legalize.c
+@@ -32,7 +32,14 @@ struct ir3_legalize_ctx {
+    struct ir3_shader_variant *so;
+    mesa_shader_stage type;
+    int max_bary;
+-   bool early_input_release;
++
++   /* The block in which varyings will be released using (ei). It's the last
++    * block that contains input instructions that still dominates the end block
++    * as (ei) needs to happen in uniform control flow. If there is no such block
++    * (e.g., the last input happens in control flow), it's NULL and varyings are
++    * implicitly released at the end of the shader.
++    */
++   struct ir3_block *input_release_block;
+    bool has_inputs;
+    bool has_tex_prefetch;
+ };
+@@ -710,20 +717,16 @@ legalize_block(struct ir3_legalize_ctx *ctx, struct ir3_block *block)
+ 
+    unsigned input_count = 0;
+ 
+-   foreach_instr (n, &block->instr_list) {
+-      if (is_input(n)) {
+-         input_count++;
++   if (block == ctx->input_release_block) {
++      foreach_instr (n, &block->instr_list) {
++         if (is_input(n)) {
++            input_count++;
++         }
+       }
+    }
+ 
+    unsigned inputs_remaining = input_count;
+ 
+-   /* Either inputs are in the first block or we expect inputs to be released
+-    * with the end of the program.
+-    */
+-   assert(input_count == 0 || !ctx->early_input_release ||
+-          block == ir3_after_preamble(block->shader));
+-
+    /* remove all the instructions from the list, we'll be adding
+     * them back in as we go
+     */
+@@ -857,7 +860,7 @@ legalize_block(struct ir3_legalize_ctx *ctx, struct ir3_block *block)
+           is_bindless_atomic(n->opc))
+          ctx->so->has_ssbo = true;
+ 
+-      if (ctx->early_input_release && is_input(n)) {
++      if (block == ctx->input_release_block && is_input(n)) {
+          last_input_needs_ss |= (n->opc == OPC_LDLV);
+ 
+          assert(inputs_remaining > 0);
+@@ -899,7 +902,7 @@ legalize_block(struct ir3_legalize_ctx *ctx, struct ir3_block *block)
+       last_n = n;
+    }
+ 
+-   assert(inputs_remaining == 0 || !ctx->early_input_release);
++   assert(inputs_remaining == 0 || block != ctx->input_release_block);
+ 
+    if (block == ir3_after_preamble(ctx->so->ir) &&
+        ctx->has_tex_prefetch && !ctx->has_inputs) {
+@@ -2494,6 +2497,9 @@ bool
+ ir3_legalize(struct ir3 *ir, struct ir3_shader_variant *so, int *max_bary,
+              bool can_speculate_preamble)
+ {
++   /* We need dominance to calculate input_release_block. */
++   ir3_calc_dominance(ir);
++
+    struct ir3_legalize_ctx *ctx = rzalloc(ir, struct ir3_legalize_ctx);
+    bool progress;
+ 
+@@ -2514,13 +2520,14 @@ ir3_legalize(struct ir3 *ir, struct ir3_shader_variant *so, int *max_bary,
+    }
+ 
+    /* We may have failed to pull all input loads into the first block.
+-    * In such case at the moment we aren't able to find a better place
+-    * to for (ei) than the end of the program.
++    * In such cases, we may still be able to release varyings early if the last
++    * input happens in uniform control flow. If not, we release them at the end.
+     * a5xx and a6xx do automatically release varying storage at the end.
+     */
+-   ctx->early_input_release = true;
++   ctx->input_release_block = NULL;
+ 
+    struct ir3_block *start_block = ir3_after_preamble(ir);
++   struct ir3_block *end_block = ir3_end_block(ir);
+ 
+    /* Gather information to determine whether we can enable early preamble.
+     */
+@@ -2537,8 +2544,12 @@ ir3_legalize(struct ir3 *ir, struct ir3_shader_variant *so, int *max_bary,
+       foreach_instr (instr, &block->instr_list) {
+          if (is_input(instr)) {
+             ctx->has_inputs = true;
+-            if (block != start_block) {
+-               ctx->early_input_release = false;
++
++            /* (ei) needs to happen in uniform control flow. As a proxy, use the
++             * last block that has inputs that dominates the end block.
++             */
++            if (ir3_block_dominates(block, end_block)) {
++               ctx->input_release_block = block;
+             }
+          }
+ 
+@@ -2593,7 +2604,8 @@ ir3_legalize(struct ir3 *ir, struct ir3_shader_variant *so, int *max_bary,
+       }
+    }
+ 
+-   assert(ctx->early_input_release || ctx->compiler->gen >= 5);
++   assert(!ctx->has_inputs || ctx->input_release_block ||
++          ctx->compiler->gen >= 5);
+ 
+    if (ir3_shader_debug & IR3_DBG_EXPANDRPT) {
+       dbg_expand_rpt(ir);
+-- 
+GitLab
+
+From e893319615f57c29b53695ad43ec0888f85209fc Mon Sep 17 00:00:00 2001
+From: Job Noorman <jnoorman@igalia.com>
+Date: Tue, 8 Dec 2026 12:49:07 +0100
+Subject: [PATCH] ir3: fix last-baryf stat for shaders without (ei)
+
+If no instruction carries (ei), inputs will be released at the end of
+the shader. However, last-baryf would report 0 for such cases. Fix this
+by reporting the total number of instructions in the main shader
+instead.
+
+Totals:
+Last baryf: 602974 -> 758944 (+25.87%)
+
+Totals from 222 (0.13% of 176258) affected shaders:
+Last baryf: 0 -> 155970 (+inf%)
+
+Signed-off-by: Job Noorman <jnoorman@igalia.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47203>
+---
+ src/freedreno/ir3/ir3.c | 17 ++++++++++++++---
+ 1 file changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
+index 3c8e218a9e4d..a865e3272102 100644
+--- a/src/freedreno/ir3/ir3.c
++++ b/src/freedreno/ir3/ir3.c
+@@ -405,6 +405,8 @@ ir3_collect_info(struct ir3_shader_variant *v)
+ 
+    bool in_preamble = false;
+    bool has_eq = false;
++   bool has_input = false;
++   bool has_ei = false;
+ 
+    /* Track which registers are currently aliases because they shouldn't be
+     * included in the GPR footprint.
+@@ -471,9 +473,14 @@ ir3_collect_info(struct ir3_shader_variant *v)
+                info->ldp_count += components;
+          }
+ 
+-         if ((instr->opc == OPC_BARY_F || instr->opc == OPC_FLAT_B) &&
+-             (instr->dsts[0]->flags & IR3_REG_EI))
+-            info->last_baryf = info->instrs_count;
++         if (instr->opc == OPC_BARY_F || instr->opc == OPC_FLAT_B) {
++            has_input = true;
++
++            if (instr->dsts[0]->flags & IR3_REG_EI) {
++               info->last_baryf = info->instrs_count;
++               has_ei = true;
++            }
++         }
+ 
+          if ((instr->opc == OPC_NOP) && (instr->flags & IR3_INSTR_EQ)) {
+             info->last_helper = info->instrs_count;
+@@ -550,6 +557,10 @@ ir3_collect_info(struct ir3_shader_variant *v)
+       }
+    }
+ 
++   if (has_input && !has_ei) {
++      info->last_baryf = info->instrs_count;
++   }
++
+    /* for vertex shader, the inputs are loaded into registers before the shader
+     * is executed, so max_regs from the shader instructions might not properly
+     * reflect the # of registers actually used, especially in case passthrough
+-- 
+GitLab
+
+From f657bc3863a713c6c17d2945700cee60e7bc5a27 Mon Sep 17 00:00:00 2001
+From: Valentine Burley <valentine.burley@collabora.com>
+Date: Thu, 3 Dec 2026 16:16:27 +0100
+Subject: [PATCH] tu: Lower optimalBufferCopy{Offset,RowPitch}Alignment
+
+The Android Vulkan profile requires these to be at most 64.
+
+This also matches the blob driver.
+
+Signed-off-by: Valentine Burley <valentine.burley@collabora.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47049>
+---
+ src/freedreno/vulkan/tu_device.cc | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index c634279556d1..7cbcb8806f10 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -1325,8 +1325,8 @@ tu_get_properties(struct tu_physical_device *pdevice,
+       pdevice->info->props.line_width_max == 1.0 ? 0.0 : 0.5;
+    props->strictLines = !pdevice->info->props.is_a702;
+    props->standardSampleLocations = true;
+-   props->optimalBufferCopyOffsetAlignment = 128;
+-   props->optimalBufferCopyRowPitchAlignment = 128;
++   props->optimalBufferCopyOffsetAlignment = 64;
++   props->optimalBufferCopyRowPitchAlignment = 64;
+    props->nonCoherentAtomSize = 64;
+ 
+    props->apiVersion =
+-- 
+GitLab
+
