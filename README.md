@@ -1,6 +1,8 @@
 # Turnip Vulkan Driver for Retroid Pocket Duo (Adreno 722)
 
-Custom Mesa Freedreno (Turnip) Vulkan driver engineered, profiled, and real-silicon verified for the **Retroid Pocket Duo (Qualcomm Adreno 722, Android 16)** — tuned for universal Switch emulation (**Peanuts Native**, **Eden**, **Citron**, **Kenji-NX**), **Nintendo 3DS (Azahar)**, **Wii U (Cemu)**, and Android Vulkan workloads.
+Experimental Mesa Freedreno (Turnip) Vulkan driver fork for the **Retroid Pocket Duo (Qualcomm Adreno 722, Android 16)**, building on upstream Mesa and earlier work by `vauzi`, `WinNative-Emu`, and `sherft2607`.
+
+> **Note:** Patches 20–47 in this fork were made with **Gemini Neon** (AI-assisted) and iteratively compiled, benchmarked, and tested directly on a Retroid Pocket Duo over USB. This is an unofficial experimental build — performance and compatibility vary by game, emulator, and thermals, and bugs may still occur. Do **not** report issues from this fork to upstream Mesa.
 
 ---
 
@@ -9,131 +11,133 @@ Custom Mesa Freedreno (Turnip) Vulkan driver engineered, profiled, and real-sili
 * **Download**: [Turnip-Duo-v14.5.zip](https://github.com/chendo24/turnip-adreno722-duo/releases/tag/14.5) (`3,371,042` bytes)
 * **SHA-256**: `7A538E9556255C0439D5ADAD726A0207251006C4B5B704FCD0C87C48788A16A2`
 * **Mesa Base**: Mesa `27.0.0-devel` commit [`dbfb907dbf0d`](https://gitlab.freedesktop.org/mesa/mesa/-/commit/dbfb907dbf0dcc32f49434c7d4d1ba81876ad280) (2026-12-13) · **Vulkan `1.4.370`**
-* **Toolchain**: Android NDK r29 (Clang 21.0.0 + `ld.lld`), **Full LTO** (`--lto-O3`) + **Unified 9-Suite On-Device PGO** (`639.7M` counts across `4,620` functions, **`0` hash mismatches**), static hidden-visibility `libzstd 1.5.7`
-* **Verification**: **46/46 `verify-driver.sh` PASS** · **0 KGSL GPU faults** (`[0 0 0 0 0 0 0 0]`) · **0 SMMU page faults** · **Moving-Z bit-exact (`0x06bc8ebe`)** · **0/402 exhaustive math mismatches** · **0/262,144 sparse-aliased coherency mismatches** · **100% skybox & shader parity**
+* **Toolchain**: Android NDK r29 (Clang 21.0.0 + `ld.lld`), Full LTO (`--lto-O3`) + on-device 9-suite PGO (`639.7M` counts across `4,620` functions, `0` hash mismatches), static hidden-visibility `libzstd 1.5.7`
+* **Checks**: `46/46` `verify-driver.sh` passed · `0` KGSL GPU faults (`[0 0 0 0 0 0 0 0]`) · `0` SMMU page faults · Moving-Z bit-exact (`0x06bc8ebe`) · `0/402` math mismatches · `0/262,144` sparse-aliased coherency mismatches
 * **Release Notes**: [release_notes/14.5.md](release_notes/14.5.md)
 
 ---
 
-## Real-World Live Gameplay on Retroid Pocket Duo (`Turnip Duo v14.5`)
+## Live Gameplay Notes (Retroid Pocket Duo)
 
-All optimizations live inside `libvulkan_freedreno.so` and apply **universally across all Switch games** (Peanuts Native, Eden, Citron, Kenji-NX), **3DS (Azahar)**, **Wii U (Cemu)**, and Android Vulkan apps.
+Because all changes live in the Vulkan driver (`libvulkan_freedreno.so`), they apply across emulators (**Peanuts Native**, **Eden**, **Citron**, **Kenji-NX**, **Azahar**, **Cemu**). Real-world results depend heavily on the specific game, emulator, and thermal headroom.
 
-### 1. *Mario Kart 8 Deluxe — Sky-High Sundae* (Before `v14.3` vs Fixed `v14.5`)
+### 1. *Mario Kart 8 Deluxe — Sky-High Sundae* (`v14.3` vs `v14.5`)
 
 | Before (`Turnip Duo v14.3` — far-plane 1-ULP depth loss) | After (`Turnip Duo v14.5` — Patch 43 far-plane fix) |
 | :---: | :---: |
 | ![Sky-High Sundae before fix on Turnip Duo v14.3](assets/screenshots/mk8d-sky-high-sundae-before-v14.3.jpg) | ![Sky-High Sundae after fix on Turnip Duo v14.5](assets/screenshots/mk8d-sky-high-sundae-after-v14.5.jpg) |
-| *Flickering salmon-pink skybox triangles · `GPU 10.5 ms` · `1% low 46 FPS`* | *100% clean blue sky · `GPU 9.5 ms` (`-1.0 ms`) · `1% low 49 FPS`* |
+| *Flickering salmon-pink skybox triangles · `GPU 10.5 ms` · `1% low 46 FPS`* | *Clean blue sky · `GPU 9.5 ms` · `1% low 49 FPS`* |
 
-Live race telemetry (`Peanuts Native 0.2.1`, 120 Hz panel, `SGSR1`, 60 FPS cap, 36 race windows / 13,200 frames):
+Logged on one Retroid Pocket Duo (`Peanuts Native 0.2.1`, 120 Hz panel, `SGSR1`, 60 FPS cap, 36 race windows / 13,200 frames):
 
-| Live Race Metric | Before (`v14.3`) | **Fixed (`v14.5`)** | Improvement |
+| Live Race Metric | Before (`v14.3`) | After (`v14.5`) | Change |
 | :--- | :---: | :---: | :---: |
-| **Sky-High Sundae salmon skybox flicker** | Severe | **0 (100% clean blue sky)** | **100% Fixed (Patch 43)** |
-| **Locked 60.0 FPS frames** (1–2 panel refreshes) | 95.70% | **99.51%** | **+3.81%** |
-| **3-refresh hitch frames** | 672 / 15,830 (4.25%) | **65 / 13,200 (0.49%)** | **8.7× fewer** |
-| **4+ refresh stutters** | 9 | **0** | **100% eliminated** |
-| **Recording → GPU end latency (`p50 / p90`)** | 11.46 / 14.98 ms | **10.46 / 12.61 ms** | **-1.00 / -2.37 ms (-15.8% p90)** |
-| **GPU clock floor boost needed** | 50% of race | **19% of race** *(53.3 °C GPU)* | **-31% boost load** |
-| **In-game compile hitches / skipped draws** | 69 / 3,104 draws | **0 / 0 draws** | **100% eliminated** |
-| **KGSL GPU Faults** | `0 0 0 0 0 0 0 0` | **`0 0 0 0 0 0 0 0`** | **0 faults** |
+| **Sky-High Sundae salmon skybox flicker** | Present | None observed | Fixed (Patch 43) |
+| **Locked 60.0 FPS frames** (1–2 panel refreshes) | 95.70% | 99.51% | +3.81% |
+| **3-refresh hitch frames** | 672 / 15,830 (4.25%) | 65 / 13,200 (0.49%) | ~8.7× fewer |
+| **4+ refresh stutters** | 9 | 0 | 0 observed |
+| **Recording → GPU end latency (`p50 / p90`)** | 11.46 / 14.98 ms | 10.46 / 12.61 ms | -1.00 / -2.37 ms (-15.8% p90) |
+| **GPU clock floor boost needed** | 50% of race | 19% of race *(53.3 °C GPU)* | -31% boost time |
+| **In-game compile hitches / skipped draws** | 69 / 3,104 draws | 0 / 0 draws | 0 observed |
+| **KGSL GPU Faults** | `0 0 0 0 0 0 0 0` | `0 0 0 0 0 0 0 0` | 0 faults |
 
 ### 2. *The Legend of Zelda: Breath of the Wild* (`Turnip Duo v14.5`, 8 min / 13,396 Frames)
 
-Live gameplay telemetry in sustained heat-soaked heavy open world (`Peanuts Native 0.2.1`, `≥180` render passes, `≥4,000` draws, `thermal=5`, `SGSR1`, 30 FPS cap, `sparse tile blocks 0 MiB`):
+Logged during an 8-minute session on `Peanuts Native 0.2.1` (`SGSR1`, 30 FPS cap, `sparse tile blocks 0 MiB`), looking at sustained warm open-world windows (`thermal=5`, `≥180` render passes, `≥4,000` draws):
 
-| Live Open-World Metric (`thermal=5`, `n=24` heavy windows) | **Turnip Duo `v14.5`** | Notes |
+| Live Open-World Metric (`thermal=5`, `n=24` heavy windows) | Turnip Duo `v14.5` | Notes |
 | :--- | :---: | :--- |
-| **Average / Min FPS** | **29.50 FPS** *(min 27.4)* | Smoothly held near locked 30 FPS even heat-soaked |
-| **GPU Busy `p50 / p90`** | **26.50 / 38.50 ms** | Patch 46 lazy L2 barriers active across 100% of run |
-| **Replay Recording CPU** | **19.19 ms** | Encoder well ahead of replay (`drain 0.2–0.3 ms`) |
-| **Encoder `barriers` Cost** | **0.38 µs/call** | 321–354 barriers/frame with 0 redundant L2 flushes |
-| **Discarded Frames / Failed Pipelines** | **0 / 0** | Zero dropped presents across all 13,396 frames |
-| **GPL Cache-Only Misses (41 misses)** | **1 ms total (`0.02 ms`/miss)** | Zero shader-probe stutter (Patch 44 + 45) |
-| **KGSL GPU Faults** | **`0 0 0 0 0 0 0 0`** | 100% rock-solid stability |
+| **Average / Min FPS** | 29.50 FPS *(min 27.4)* | Stayed close to 30 FPS in warm open-world areas (brief dip to ~25.4–26.9 FPS in one very dense scene) |
+| **GPU Busy `p50 / p90`** | 26.50 / 38.50 ms | Patch 46 lazy L2 barriers remained active throughout |
+| **Replay Recording CPU** | 19.19 ms | Most CPU time is in the emulator's replay thread (`encoder drain 0.2–0.3 ms`) |
+| **Encoder `barriers` Cost** | 0.38 µs/call | 321–354 barriers/frame |
+| **Discarded Frames / Failed Pipelines** | 0 / 0 | None across the 13,396-frame session |
+| **GPL Cache-Only Misses (41 misses)** | 1 ms total (`0.02 ms`/miss) | Patch 44 + 45 cache probe path |
+| **KGSL GPU Faults** | `0 0 0 0 0 0 0 0` | None observed during the run |
 
 ---
 
-## Real-Hardware Showdown vs Competitor Drivers (Retroid Pocket Duo)
+## Synthetic Benchmark Comparison vs Other Drivers (Retroid Pocket Duo)
 
-Measured head-to-head on identical Retroid Pocket Duo hardware (`Adreno 722`, Cortex-A720, `1150 MHz` matched thermal rounds) comparing **Turnip Duo** against 11 community Turnip drivers and Qualcomm's stock OEM driver (`1.3.284`). **Turnip Duo v14.5** builds directly on top of this #1 baseline with all skybox/shader fixes, 12/12 GMEM/SYSMEM physics calibration, L3 bus boost, tiling/BO caches, `407×` faster GPL misses, zero-syscall multipart disk cache, `-38.0%` lazy sparse-aliasing L2 barriers, and `-33.5%` submit CPU / `-10.2%` `T4` / `+2.1%–2.9%` Switch, 3DS, Peanuts Native & MSAA 4× gains on top.
+The table below compares **Turnip Duo** against 11 community Turnip builds and Qualcomm's OEM driver (`1.3.284`) on the same Retroid Pocket Duo (`Adreno 722`, Cortex-A720, matched `1150 MHz` thermal baseline).
 
-| Workload (↑ = higher FPS better, ↓ = lower ms better) | **Turnip Duo (`v14.5` latest)** | `sherft2607` v5.1 | `faux123` v1.3.1-turbo | `MrPurple` T31v2 / T31v1 | `StevenMXZ` v27-R4 | `whitebelyash` V32 | `Vauzi` v4.8 (unif / sw) | `Banner` (710-720 / AIO) | Qualcomm OEM (`1.3.284`) | **Duo vs `sherft` v5.1** |
+> **Keep in mind:** These are **synthetic Vulkan microbenchmarks** designed to stress specific bottlenecks (GMEM vs SYSMEM, SMMU TLB/LLC, draw-call submission, MSAA, deferred rendering, shader cache). Real-world game FPS gains are typically much smaller and depend on whether a game is CPU-, GPU-, or emulator-bound.
+
+| Workload (↑ = higher FPS better, ↓ = lower ms better) | Turnip Duo *(baseline + v14.5 notes)* | `sherft2607` v5.1 | `faux123` v1.3.1-turbo | `MrPurple` T31v2 / T31v1 | `StevenMXZ` v27-R4 | `whitebelyash` V32 | `Vauzi` v4.8 (unif / sw) | `Banner` (710-720 / AIO) | Qualcomm OEM (`1.3.284`) | vs `sherft` v5.1 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Core `T6` 1080p 8×-Overdraw PBR** (↑) | **243.4 FPS** *(223–238 IL)* | 105.6 FPS | 175.9 FPS | 162.7 / 176.8 FPS | 171.9 FPS | 102.0 FPS | 107.9 / 106.5 FPS | 168.0 / 108.4 FPS | 234.7 *(194.9 IL)* | **2.30× (+130%)** |
-| **Core `T7` 1080p 8-Layer Blend PBR** (↑) | **139.6 FPS** *(122 IL)* | 108.1 FPS | 106.3 FPS | 102.8 / 105.2 FPS | 104.0 FPS | 106.3 FPS | 112.0 / 109.7 FPS | 101.1 / 112.6 FPS | 120.3 *(114.0 IL)* | **+29.1% (#1 all)** |
-| **Core `T8` 14-Pass Multi-RP** (↑) | **210.0 FPS** *(173 IL)* | 99.9 FPS | 100.4 FPS | 46.2 / 97.1 FPS | 99.6 FPS | 99.6 FPS | 102.7 / 104.1 FPS | 101.5 / 105.8 FPS | 173.6 *(163.7 IL)* | **2.10× (+110%)** |
-| **Core `T3` 4,000 Draws** (CPU / Total FPS, ↑) | **0.65 ms / 413.1 FPS** | 2.37 ms / 176.2 | 1.82 ms / 190.9 | 85.9 / 87.1 FPS | 93.3 FPS | 173.9 FPS | 198.3 / 192.7 FPS | 95.8 / 195.2 FPS | 1.05 ms / 290.3 | **2.34× (+134%)** |
-| **Core `T4` 200 Queue Submits** (↓) | **9.13 ms** *(v14.5 `-10.2%` further)* | 20.53 ms | 14.99 ms | 16.44 / 16.94 ms | 11.97 ms | 17.78 ms | 12.85 / 11.65 ms | 14.98 / 13.20 ms | 12.38 ms | **2.25×+ faster** |
-| **Core `T5` 64 MiB SMMU TLB / LLC** (↓) | **41.7 ms** | 148.1 ms | 148.0 ms | 147.8 / 148.3 ms | 148.7 ms | 147.5 ms | 147.8 / 147.8 ms | 147.7 / 147.8 ms | 147.2 ms | **3.55× faster** |
-| **Switch `SW3` 1080p Docked** (Shadow+MRT+Post, ↑) | **99.9–100.7 FPS** | 37.4 FPS | 81.4 FPS | 65.1 / 90.2 FPS | 90.7 FPS | 37.0 FPS | 37.5 / 37.6 FPS | 89.0 / 38.0 FPS | 99.8 FPS | **2.69× (+169%)** |
-| **Switch `SW2` 3K Dyn-State Draws** (↑) | **132.5–135.8 FPS** *(v14.5 `+2.9%`)* | 81.4 FPS | 106.6 FPS | 43.9 / 64.1 FPS | 54.2 FPS | 78.8 FPS | 85.2 / 84.9 FPS | 64.8 / 95.3 FPS | 104.8 FPS | **+67%+ FPS** |
-| **Switch `SW1` Cold / Warm Shaders** (22 pipes, ↓) | **280.0 / 2.07 ms** *(v14.5 `-5.4%` cold)* | 313.3 / 310.9 ms | 309.5 / 2.18 ms | 310.6 / 310.2 ms | 316.1 / 315.8 ms | 306.2 / 305.8 ms | 318.6 / 316.3 ms | 317.5 / 316.4 ms | 411.8 / 408.9 ms | **150× warm** |
-| **Peanuts Native `PN1` MK8D 141-Pass 1080p** (↑) | **14.0–14.2 FPS** (`70.6 ms` IL) | 105.8 ms | 100.6 ms | 224.0 / 90.0 ms | 90.8 ms | 107.4 ms | 105.0 / 104.7 ms | 89.1 / 106.2 ms | 104.5 ms | **+50% FPS (#1 all)** |
-| **Peanuts Native `PN2` Encoder Stress** (↓) | **1.77 ms CPU / 10.99 ms** *(v14.5 `+2.1%`)* | 2.41 / 15.78 ms | 1.75 / 10.83 ms | 28.75 / 14.35 ms | 13.47 ms | 15.65 ms | 15.28 / 15.74 ms | 13.69 / 12.92 ms | 6.30 / 15.67 ms | **+44%+ faster** |
-| **Peanuts Native `PN3` Warm Shaders** (↓) | **1.85 ms** *(v14.5 `-5.9%` cold)* | 285.6 ms | 2.10 ms | 284.9 / 285.9 ms | 290.1 ms | 282.1 ms | 291.4 / 291.8 ms | 291.1 / 292.5 ms | 372.1 ms | **155× warm** |
-| **3DS `N3DS2` Dual-Screen 4× Native** (↑) | **22.2 FPS** (`45.1 ms`) | 16.4 FPS | 21.7 FPS | 21.9 / 18.2 FPS | 18.3 FPS | 16.5 FPS | 16.4 / 16.4 FPS | 18.1 / 17.1 FPS | 28.2 FPS | **+35.4% (#1 Turnip)** |
-| **3DS `N3DS3` 2K PICA Batches / 8 Flushes** (↑) | **158.2 FPS** *(v14.5 `+2.5%`)* | 106.6 FPS | 156.3 FPS | 89.0 / 100.4 FPS | 110.1 FPS | 119.6 FPS | 121.6 / 108.3 FPS | 104.5 / 172.8 FPS | 124.4 FPS | **+48.4%+ FPS** |
-| **MSAA 4× `MD1` Transient 1080p Resolve** (↑) | **524.4–541.1 FPS** *(IL; v14.5 `+2.1%`)* | 27.9–28.2 FPS | 347.6–387.0 FPS | 317.6 / 449.4 FPS | 361.7 FPS | 28.1 FPS | 28.1 / 28.1 FPS | 459.6 / 24.4 FPS | 461.5–463.6 FPS | **19.4×+ FPS (#1 all)** |
-| **Deferred `MD2` 2-Subpass 1080p G-Buffer** (↑) | **497.5–501.0 FPS** *(IL)* | 61.2–61.9 FPS | 63.9–64.0 FPS | 330.9 / 340.5 FPS | 336.7 FPS | 62.6 FPS | 61.9 / 62.1 FPS | 319.9 / 63.3 FPS | 483.1–488.5 FPS | **8.2× FPS (#1 all)** |
-| **Barriers `AF1` 240-Step Sync Chain** (↓) | **0.55–0.58 ms** *(IL)* | 0.62–0.63 ms | 0.59–0.64 ms | 0.62 / 0.61 ms | 0.67 ms | 0.61 ms | 0.64 / 0.63 ms | 0.65 / 0.61 ms | 0.55–0.60 ms | **+13% IL (#1 all)** |
-| **4-Thread MT Record `AF2` (3,200 draws)** (↑) | **294.1–301.0 FPS** (`1.55 ms` enc) | 273.5 FPS | 259.0–276.5 FPS | 264.6 / 265.4 FPS | 246.7 FPS | 277.7 FPS | 289.4 / 289.5 FPS | 273.3 / 252.1 FPS | 233.2–234.3 FPS | **+9.3% IL (#1 all)** |
-| **Instanced Loop PBR `AF3` (1080p, 4096 inst)** (↑) | **399.5–409.3 FPS** *(v14.5 `+1.2%`)* | 45.5–46.5 FPS | 48.0–48.4 FPS | 315.9 / 369.1 FPS | 348.8 FPS | 46.1 FPS | 46.3 / 46.0 FPS | 354.5 / 47.3 FPS | 380.8–384.6 FPS | **8.8×+ (+780%, #1 all)** |
-| **MATH2 (`sin`/`cos`, `umul`/`imul`/`idiv`)** | **PASS (`1.19e-07`, 0/36)** | FAIL (`3.27e-02`) | PASS (`1.19e-07`) | — | — | — | FAIL (`3.27e-02`) | FAIL (`3.27e-02`) | PASS (`1.19e-07`) | **275,000× more accurate** |
+| **Core `T6` 1080p 8×-Overdraw PBR** (↑) | **243.4 FPS** *(223–238 IL)* | 105.6 FPS | 175.9 FPS | 162.7 / 176.8 FPS | 171.9 FPS | 102.0 FPS | 107.9 / 106.5 FPS | 168.0 / 108.4 FPS | 234.7 *(194.9 IL)* | 2.30× (+130%) |
+| **Core `T7` 1080p 8-Layer Blend PBR** (↑) | **139.6 FPS** *(122 IL)* | 108.1 FPS | 106.3 FPS | 102.8 / 105.2 FPS | 104.0 FPS | 106.3 FPS | 112.0 / 109.7 FPS | 101.1 / 112.6 FPS | 120.3 *(114.0 IL)* | +29.1% |
+| **Core `T8` 14-Pass Multi-RP** (↑) | **210.0 FPS** *(173 IL)* | 99.9 FPS | 100.4 FPS | 46.2 / 97.1 FPS | 99.6 FPS | 99.6 FPS | 102.7 / 104.1 FPS | 101.5 / 105.8 FPS | 173.6 *(163.7 IL)* | 2.10× (+110%) |
+| **Core `T3` 4,000 Draws** (CPU / Total FPS, ↑) | **0.65 ms / 413.1 FPS** | 2.37 ms / 176.2 | 1.82 ms / 190.9 | 85.9 / 87.1 FPS | 93.3 FPS | 173.9 FPS | 198.3 / 192.7 FPS | 95.8 / 195.2 FPS | 1.05 ms / 290.3 | 2.34× (+134%) |
+| **Core `T4` 200 Queue Submits** (↓) | **9.13 ms** *(v14.5 `-10.2%`)* | 20.53 ms | 14.99 ms | 16.44 / 16.94 ms | 11.97 ms | 17.78 ms | 12.85 / 11.65 ms | 14.98 / 13.20 ms | 12.38 ms | 2.25× faster |
+| **Core `T5` 64 MiB SMMU TLB / LLC** (↓) | **41.7 ms** | 148.1 ms | 148.0 ms | 147.8 / 148.3 ms | 148.7 ms | 147.5 ms | 147.8 / 147.8 ms | 147.7 / 147.8 ms | 147.2 ms | 3.55× faster |
+| **Switch `SW3` 1080p Docked** (Shadow+MRT+Post, ↑) | **99.9–100.7 FPS** | 37.4 FPS | 81.4 FPS | 65.1 / 90.2 FPS | 90.7 FPS | 37.0 FPS | 37.5 / 37.6 FPS | 89.0 / 38.0 FPS | 99.8 FPS | 2.69× (+169%) |
+| **Switch `SW2` 3K Dyn-State Draws** (↑) | **132.5–135.8 FPS** *(v14.5 `+2.9%`)* | 81.4 FPS | 106.6 FPS | 43.9 / 64.1 FPS | 54.2 FPS | 78.8 FPS | 85.2 / 84.9 FPS | 64.8 / 95.3 FPS | 104.8 FPS | +67% |
+| **Switch `SW1` Cold / Warm Shaders** (22 pipes, ↓) | **280.0 / 2.07 ms** *(v14.5 `-5.4%` cold)* | 313.3 / 310.9 ms | 309.5 / 2.18 ms | 310.6 / 310.2 ms | 316.1 / 315.8 ms | 306.2 / 305.8 ms | 318.6 / 316.3 ms | 317.5 / 316.4 ms | 411.8 / 408.9 ms | 150× warm |
+| **Peanuts Native `PN1` MK8D 141-Pass 1080p** (↑) | **14.0–14.2 FPS** (`70.6 ms` IL) | 105.8 ms | 100.6 ms | 224.0 / 90.0 ms | 90.8 ms | 107.4 ms | 105.0 / 104.7 ms | 89.1 / 106.2 ms | 104.5 ms | +50% |
+| **Peanuts Native `PN2` Encoder Stress** (↓) | **1.77 ms CPU / 10.99 ms** *(v14.5 `+2.1%`)* | 2.41 / 15.78 ms | 1.75 / 10.83 ms | 28.75 / 14.35 ms | 13.47 ms | 15.65 ms | 15.28 / 15.74 ms | 13.69 / 12.92 ms | 6.30 / 15.67 ms | +44% |
+| **Peanuts Native `PN3` Warm Shaders** (↓) | **1.85 ms** *(v14.5 `-5.9%` cold)* | 285.6 ms | 2.10 ms | 284.9 / 285.9 ms | 290.1 ms | 282.1 ms | 291.4 / 291.8 ms | 291.1 / 292.5 ms | 372.1 ms | 155× warm |
+| **3DS `N3DS2` Dual-Screen 4× Native** (↑) | **22.2 FPS** (`45.1 ms`) | 16.4 FPS | 21.7 FPS | 21.9 / 18.2 FPS | 18.3 FPS | 16.5 FPS | 16.4 / 16.4 FPS | 18.1 / 17.1 FPS | **28.2 FPS** | +35.4% |
+| **3DS `N3DS3` 2K PICA Batches / 8 Flushes** (↑) | **158.2 FPS** *(v14.5 `+2.5%`)* | 106.6 FPS | 156.3 FPS | 89.0 / 100.4 FPS | 110.1 FPS | 119.6 FPS | 121.6 / 108.3 FPS | 104.5 / **172.8 FPS** | 124.4 FPS | +48.4% |
+| **MSAA 4× `MD1` Transient 1080p Resolve** (↑) | **524.4–541.1 FPS** *(IL; v14.5 `+2.1%`)* | 27.9–28.2 FPS | 347.6–387.0 FPS | 317.6 / 449.4 FPS | 361.7 FPS | 28.1 FPS | 28.1 / 28.1 FPS | 459.6 / 24.4 FPS | 461.5–463.6 FPS | 19.4× |
+| **Deferred `MD2` 2-Subpass 1080p G-Buffer** (↑) | **497.5–501.0 FPS** *(IL)* | 61.2–61.9 FPS | 63.9–64.0 FPS | 330.9 / 340.5 FPS | 336.7 FPS | 62.6 FPS | 61.9 / 62.1 FPS | 319.9 / 63.3 FPS | 483.1–488.5 FPS | 8.2× |
+| **Barriers `AF1` 240-Step Sync Chain** (↓) | **0.55–0.58 ms** *(IL)* | 0.62–0.63 ms | 0.59–0.64 ms | 0.62 / 0.61 ms | 0.67 ms | 0.61 ms | 0.64 / 0.63 ms | 0.65 / 0.61 ms | 0.55–0.60 ms | +13% IL |
+| **4-Thread MT Record `AF2` (3,200 draws)** (↑) | **294.1–301.0 FPS** (`1.55 ms` enc) | 273.5 FPS | 259.0–276.5 FPS | 264.6 / 265.4 FPS | 246.7 FPS | 277.7 FPS | 289.4 / 289.5 FPS | 273.3 / 252.1 FPS | 233.2–234.3 FPS | +9.3% IL |
+| **Instanced Loop PBR `AF3` (1080p, 4096 inst)** (↑) | **399.5–409.3 FPS** *(v14.5 `+1.2%`)* | 45.5–46.5 FPS | 48.0–48.4 FPS | 315.9 / 369.1 FPS | 348.8 FPS | 46.1 FPS | 46.3 / 46.0 FPS | 354.5 / 47.3 FPS | 380.8–384.6 FPS | 8.8× |
+| **MATH2 (`sin`/`cos`, `umul`/`imul`/`idiv`)** | **PASS (`1.19e-07`, 0/36)** | FAIL (`3.27e-02`) | PASS (`1.19e-07`) | — | — | — | FAIL (`3.27e-02`) | FAIL (`3.27e-02`) | PASS (`1.19e-07`) | Precision fix |
 
-*(IL = matched-temperature interleaved fairness round; Moving-Z `BENCH_ZSHIFT=1`: bit-exact `0x06bc8ebe` match vs Qualcomm OEM. Turnip Duo column lists the 1150 MHz matched showdown baseline alongside verified v14.5 incremental gains.)*
+*(IL = matched-temperature interleaved fairness round; Moving-Z `BENCH_ZSHIFT=1`: bit-exact `0x06bc8ebe` match vs Qualcomm OEM. Turnip Duo column shows the 1150 MHz matched comparison baseline alongside measured v14.5 deltas.)*
 
-* **Flawless Stability & Correctness**: **50/50 stress & preemption passes**, **Moving-Z (`BENCH_ZSHIFT=1`) 100% bit-exact** match against Qualcomm OEM (`0x06bc8ebe`), **`0` KGSL GPU faults** (`gpufaults = [0 0 0 0 0 0 0 0]`), and **`0` SMMU page faults**. (By contrast, `Vauzi v4.8 base` and `win` corrupted 1080p frames with `8–11` preemptions and collapsed to `9.0` / `17.8` FPS on the Duo.)
-* **Why `TU_DEBUG=forcecb` (Concurrent Binning) stays OFF by default**: On-device Moving-Z testing uncovered a real upstream Mesa A722 hardware bug in `forcecb` — double-buffered `FD_LRZ_FLIP` leaves stale LRZ across SYSMEM→GMEM transitions, over-culling geometry moving farther away to blank clear color (`0xff1a120d`). Turnip Duo keeps CB disabled by default so every frame stays 100% bit-exact.
+* **Stability & Correctness Checks**: `50/50` stress & preemption passes, Moving-Z (`BENCH_ZSHIFT=1`) bit-exact match against Qualcomm OEM (`0x06bc8ebe`), `0` KGSL GPU faults (`gpufaults = [0 0 0 0 0 0 0 0]`), and `0` SMMU page faults. (On this Duo, `Vauzi v4.8 base` and `win` showed frame corruption with `8–11` preemptions and dropped to `9.0` / `17.8` FPS in the 1080p test.)
+* **Why `TU_DEBUG=forcecb` (Concurrent Binning) stays OFF by default**: On-device Moving-Z testing reproduced an upstream Mesa A722 issue in `forcecb` where double-buffered `FD_LRZ_FLIP` leaves stale LRZ across SYSMEM→GMEM transitions, over-culling geometry moving farther away to clear color (`0xff1a120d`). Concurrent binning is left disabled by default to preserve correctness.
 
 ---
 
-## Turnip Duo `v14.5` Silicon Breakthroughs & Full Verification Suite
+## Turnip Duo `v14.5` Targeted Microbenchmarks & Verification Suite
 
-Measured directly on Retroid Pocket Duo (`Adreno 722`, Android 16) on the final 0-mismatch 9-suite PGO `Turnip Duo v14.5` binary:
+Measured directly on Retroid Pocket Duo (`Adreno 722`, Android 16) on the `Turnip Duo v14.5` build:
 
-### Key Breakthrough Proofs (Cortex-A720 Pinned Interleaved A/B)
+### Targeted Patch Checks (Cortex-A720 Pinned Interleaved A/B)
 
-| Silicon Verification Test | Before Fix | **Turnip Duo `v14.5`** | Verified Improvement |
+| Microbenchmark / Regression Check | Before Fix | Turnip Duo `v14.5` | Measured Change |
 | :--- | :---: | :---: | :---: |
-| **Patch 46 — 250 UCHE Barriers** (`sparseResidencyAliased=1`, 0 binds) | 3.569 ms/fr | **2.213 ms/fr** *(CRC `0x55194000`)* | **-38.0% GPU (`1.61×` faster)** |
-| **Patch 46 — Live Sparse-Aliased `VkMemoryBarrier2`** (262,144 elems) | 0/262,144 (`PASS`) | **0/262,144 (`PASS`)** | **100% bit-exact coherency** |
-| **Patch 47 — BOTW 33 Submits / 198 Dyn-RPs / 4,158 Draws (Submit CPU)** | 0.535 ms/fr | **0.356 ms/fr** *(best `0.298 ms`)* | **-33.5% CPU (`1.50×`, peak `1.79×`)** |
-| **Patch 47 — BOTW 33 Submits / 198 Dyn-RPs / 4,158 Draws (Record CPU)** | 0.714 ms/fr | **0.631 ms/fr** | **-11.6% CPU** |
-| **Patch 47 — 40× 720p Dynamic RPs (Record CPU)** | 0.170 ms/fr | **0.145 ms/fr** | **-14.7% CPU** |
-| **Patch 47 — 200× MT Timeline Wait-Before-Signal** | 200/200 (`PASS`) | **200/200 (`PASS`)** | **0 deadlocks / 0 races** |
-| **Patch 44+45 — GPL LTO 66 Cache-Only MISSES** *(disk cache ON)* | 44.769 ms | **0.110 ms** *(1.7 µs/miss)* | **407× faster** *(81.7× on cold miss)* |
-| **Patch 44 — GPL LTO 66 Cache-Only HITS** *(disk cache ON)* | 2.775 ms | **0.271 ms** *(4.1 µs/hit)* | **10.2× faster** |
-| **Patch 44 — 73 Dynamic RPs × 100 Frames** | 5.46 ms | **3.44 ms** *(0.034 ms/fr)* | **-37.0% CPU** |
-| **Patch 45 — Empty Disk-Cache Partition Dirs Created** | 50 dirs / 100 files | **1 dir (`part0`)** | **-98% I/O spam** |
-| **Patch 43 — Far-Plane Normal-Z `[0..1]` D32F `!= 1.0f`** (19 angles) | 11,224,280 bad px | **0 bad px** | **100.000% fixed** |
-| **Patch 43 — Two-Mesh `EQUAL` Salmon Failures** (20 angles, 1080p) | 17,771,930 px (`20/20`) | **0 px (`0/20`)** | **100.000% fixed** |
-| **Patch 43 — Reversed-Z `[1..0]` D32F `!= 0.0f`** (5 angles) | 3,300,365 bad px | **0 bad px** | **100.000% fixed** |
-| **Patch 43 — Foreground Occluders Preserved** | 1,166,400 px | **1,166,400 px** | **100% bit-exact** |
+| **Patch 46 — 250 UCHE Barriers** (`sparseResidencyAliased=1`, 0 binds) | 3.569 ms/fr | 2.213 ms/fr *(CRC `0x55194000`)* | -38.0% GPU (`1.61×`) |
+| **Patch 46 — Live Sparse-Aliased `VkMemoryBarrier2`** (262,144 elems) | 0/262,144 (`PASS`) | 0/262,144 (`PASS`) | Bit-exact coherency |
+| **Patch 47 — BOTW 33 Submits / 198 Dyn-RPs / 4,158 Draws (Submit CPU)** | 0.535 ms/fr | 0.356 ms/fr *(best `0.298 ms`)* | -33.5% CPU (`1.50×`) |
+| **Patch 47 — BOTW 33 Submits / 198 Dyn-RPs / 4,158 Draws (Record CPU)** | 0.714 ms/fr | 0.631 ms/fr | -11.6% CPU |
+| **Patch 47 — 40× 720p Dynamic RPs (Record CPU)** | 0.170 ms/fr | 0.145 ms/fr | -14.7% CPU |
+| **Patch 47 — 200× MT Timeline Wait-Before-Signal** | 200/200 (`PASS`) | 200/200 (`PASS`) | Passed |
+| **Patch 44+45 — GPL LTO 66 Cache-Only MISSES** *(disk cache ON)* | 44.769 ms | 0.110 ms *(1.7 µs/miss)* | ~407× *(81.7× cold)* |
+| **Patch 44 — GPL LTO 66 Cache-Only HITS** *(disk cache ON)* | 2.775 ms | 0.271 ms *(4.1 µs/hit)* | ~10.2× |
+| **Patch 44 — 73 Dynamic RPs × 100 Frames** | 5.46 ms | 3.44 ms *(0.034 ms/fr)* | -37.0% CPU |
+| **Patch 45 — Empty Disk-Cache Partition Dirs Created** | 50 dirs / 100 files | 1 dir (`part0`) | -98% dirs created |
+| **Patch 43 — Far-Plane Normal-Z `[0..1]` D32F `!= 1.0f`** (19 angles) | 11,224,280 bad px | 0 bad px | Resolved |
+| **Patch 43 — Two-Mesh `EQUAL` Salmon Failures** (20 angles, 1080p) | 17,771,930 px (`20/20`) | 0 px (`0/20`) | Resolved |
+| **Patch 43 — Reversed-Z `[1..0]` D32F `!= 0.0f`** (5 angles) | 3,300,365 bad px | 0 bad px | Resolved |
+| **Patch 43 — Foreground Occluders Preserved** | 1,166,400 px | 1,166,400 px | Bit-exact |
 
-### Full Cross-Emulator Silicon Verification (`v14.5`, Normal Thermal Governor)
+### Cross-Emulator Verification Suite (`v14.5`, Normal Thermal Governor)
 
-| Suite / Workload | **Turnip Duo `v14.5` Result** | Status / Check |
+| Suite / Workload | Turnip Duo `v14.5` Result | Status |
 | :--- | :---: | :---: |
-| **Core `T3` 4,000 Draws CPU / Total** | **0.655 ms CPU / 2.544 ms total** | Verified |
-| **Core `T4` 200 Queue Submits** | **12.568 ms** (`0.063 ms`/submit) | **-10.2% faster** |
-| **Core `T5` 64 MiB SMMU TLB / LLC** | **43.62 ms** (`0x76280000`) | Bit-exact |
-| **Core `T6` 1080p 8×-Overdraw PBR** | **216.4 FPS** (Moving-Z **216.7 FPS**, `0x06bc8ebe`) | Bit-exact |
-| **Core `T7` 1080p 8-Layer Blend / `T8` 14-Pass** | **128.1 FPS** (`7.81 ms`) / **186.6 FPS** (`5.36 ms`) | Bit-exact |
-| **Switch (`Eden`) `SW1` 22 Pipelines Cold / Warm** | **275.4 ms / 2.09 ms** | 132× warm speedup |
-| **Switch (`Eden`) `SW2` 3K Dyn-State Draw Storm** | **75.1 FPS** (`5.50 ms` CPU / `13.31 ms`) | **+2.9% FPS** |
-| **Switch (`Eden`) `SW3` 1080p Docked / `SW4` ASTC** | **104.7 FPS** (`9.55 ms`) / **8.43 ms** (`48 MiB`) | Bit-exact |
-| **Peanuts Native Readiness** | **11/11 PASS** (`169` exts, `dynRend/timeline/map2/placed/push/gpl`) | **100% PASS** |
-| **Peanuts `PN1` MK8D 1080p / `PN2` Encoder** *(A720 IL)* | **71.99 ms (`pass -7.1%`)** / **99.5 FPS (`+2.1%`, `pass -12.7%`)** | Bit-exact |
-| **Peanuts `PN3` 18 Dyn-RP Cold / Warm** | **247.6 ms / 2.14 ms** | 116× warm speedup |
-| **MK8D Real-RP `R1` (80 RP) / `R2` (1080p)** | **70.69 / 6.85 ms (`nxnative`)** · **70.67 / 6.89 ms (`Eden`)** | **`OCC_CHECK PASS`** |
-| **3DS (`Azahar`) `N3DS1` Cold / Warm** | **93.10 ms / 2.24 ms** | Fast cold compile |
-| **3DS (`Azahar`) `N3DS2` 4× / `N3DS3` 2K PICA / `N3DS4` HD** | **21.3 FPS** / **101.8 FPS (`+2.5%`)** / **10.55 ms** | Bit-exact |
-| **MSAA 4× `MD1` / Deferred `MD2` (1080p)** | **431.4 FPS (`+2.1%`)** / **400.4 FPS** | Bit-exact |
-| **All-Fronts `AF1` / `AF2` (4T) / `AF3` (4096 inst)** | **0.573 ms (`EXACT_OK`)** / **496.2 FPS** / **385.8 FPS** | Bit-exact |
-| **GPU BO Realloc (`test_alloc_lat`)** | **256K `0.01` / 1M `0.01` / 4M `9.12` / 8M `23.16` ms** | BO cache active |
-| **Correctness Torture + Exhaustive Math + `MATH2`** | **`TOTAL_FAILURES=0`, `0/402`, `0/256`, `0/36` (`1.19e-07`)** | **100% PASS** |
+| **Core `T3` 4,000 Draws CPU / Total** | 0.655 ms CPU / 2.544 ms total | OK |
+| **Core `T4` 200 Queue Submits** | 12.568 ms (`0.063 ms`/submit) | -10.2% vs v14.4 |
+| **Core `T5` 64 MiB SMMU TLB / LLC** | 43.62 ms (`0x76280000`) | Bit-exact |
+| **Core `T6` 1080p 8×-Overdraw PBR** | 216.4 FPS (Moving-Z 216.7 FPS, `0x06bc8ebe`) | Bit-exact |
+| **Core `T7` 1080p 8-Layer Blend / `T8` 14-Pass** | 128.1 FPS (`7.81 ms`) / 186.6 FPS (`5.36 ms`) | Bit-exact |
+| **Switch (`Eden`) `SW1` 22 Pipelines Cold / Warm** | 275.4 ms / 2.09 ms | Disk cache active |
+| **Switch (`Eden`) `SW2` 3K Dyn-State Draw Storm** | 75.1 FPS (`5.50 ms` CPU / `13.31 ms`) | +2.9% vs v14.4 |
+| **Switch (`Eden`) `SW3` 1080p Docked / `SW4` ASTC** | 104.7 FPS (`9.55 ms`) / 8.43 ms (`48 MiB`) | Bit-exact |
+| **Peanuts Native Readiness** | 11/11 PASS (`169` exts) | PASS |
+| **Peanuts `PN1` MK8D 1080p / `PN2` Encoder** *(A720 IL)* | 71.99 ms (`pass -7.1%`) / 99.5 FPS (`+2.1%`, `pass -12.7%`) | Bit-exact |
+| **Peanuts `PN3` 18 Dyn-RP Cold / Warm** | 247.6 ms / 2.14 ms | Disk cache active |
+| **MK8D Real-RP `R1` (80 RP) / `R2` (1080p)** | 70.69 / 6.85 ms (`nxnative`) · 70.67 / 6.89 ms (`Eden`) | `OCC_CHECK PASS` |
+| **3DS (`Azahar`) `N3DS1` Cold / Warm** | 93.10 ms / 2.24 ms | Disk cache active |
+| **3DS (`Azahar`) `N3DS2` 4× / `N3DS3` 2K PICA / `N3DS4` HD** | 21.3 FPS / 101.8 FPS (`+2.5%`) / 10.55 ms | Bit-exact |
+| **MSAA 4× `MD1` / Deferred `MD2` (1080p)** | 431.4 FPS (`+2.1%`) / 400.4 FPS | Bit-exact |
+| **All-Fronts `AF1` / `AF2` (4T) / `AF3` (4096 inst)** | 0.573 ms (`EXACT_OK`) / 496.2 FPS / 385.8 FPS | Bit-exact |
+| **GPU BO Realloc (`test_alloc_lat`)** | 256K `0.01` / 1M `0.01` / 4M `9.12` / 8M `23.16` ms | BO cache active |
+| **Correctness Torture + Exhaustive Math + `MATH2`** | `TOTAL_FAILURES=0`, `0/402`, `0/256`, `0/36` (`1.19e-07`) | PASS |
 
 ---
 
@@ -167,7 +171,7 @@ Parameters read directly from the Retroid Pocket Duo (device tree, `msm_kgsl.ko`
 | **[v14.3](release_notes/14.3.md)** | Live MK8D GMEM physics (`-18.2%` normalized GPU busy vs `prefer_sysmem`), L3/DDR bus boost (`KGSL_PROP_L3_PWR_CONSTRAINT`), 16-slot dynamic tiling/VSC cache, placed-safe 48 MiB GPU BO recycling cache (`256K/1M` realloc `0.01 ms`) | [14.3.md](release_notes/14.3.md) |
 | **[v14.2](release_notes/14.2.md)** | MK8D frame-pacing & thermal headroom (`nxnative` dynamic KGSL clock-floor deference), A722 silicon-calibrated per-tile occlusion query (`512 KiB/tile`) & gen1 barrier (`448 KiB/tile`) autotune model (`12/12` optimal GMEM/SYSMEM decisions) | [14.2.md](release_notes/14.2.md) |
 | **[v14.1](release_notes/14.1.md)** | MK8D / Peanuts Native shader & rendering hotfix (`DM_VK_PUSH_DELTA` layout persistence, 128 B 8/16-bit SSBO copy, `pow(0,0) == 1.0`, `ir3_valid_flags` `mad32.u16`/`shb` guards, unconditional `CCHE_INVALIDATE`, sticky stencil LRZ scope) | [14.1.md](release_notes/14.1.md) |
-| **[v14.0](release_notes/v14.0.md)** | All-Fronts 13-driver showdown #1 crown (`T6 243 FPS`, `MD1 541 FPS`, `MD2 501 FPS`, `AF3 409 FPS`), native A7xx `trig` (`275,000×` more accurate) & 5-op `mulhi`, direct Vulkan entrypoints & push-desc dedup, 5-suite PGO | [v14.0.md](release_notes/v14.0.md) |
+| **[v14.0](release_notes/v14.0.md)** | 13-driver synthetic benchmark comparison (`T6 243 FPS`, `MD1 541 FPS`, `MD2 501 FPS`, `AF3 409 FPS`), native A7xx `trig` (`1.19e-07` error) & 5-op `mulhi`, direct Vulkan entrypoints & push-desc dedup, 5-suite PGO | [v14.0.md](release_notes/v14.0.md) |
 | **[v13.0](release_notes/v13.0.md)** | Multi-emulator & Peanuts Native edition: A722 smart small-GMEM hybrid autotuner (Patch 36), `nxnative` driconf (Patch 37), draw-state & sysmem fast paths (Patch 38), UBO prefetch priority (Patch 34) | [v13.0.md](release_notes/v13.0.md) |
 | **[v12.1](release_notes/v12.1.md)** | Switch (`Eden`) & 3DS (`Azahar`) tuned PGO + `VK_KHR_dynamic_rendering` / `sub_cs` refinements | [v12.1.md](release_notes/v12.1.md) |
 | **[v12.0](release_notes/v12.0.md)** | First Real-Hardware Retroid Pocket Duo edition: 2 MiB SMMU superpages + IO-coherent LLC (`3.55×` `T5`), `KGSL_CONTEXT_TYPE_VK` + L1 GMEM preemption fix, active-submit power constraints, on-device Clang 21 PGO | [v12.0.md](release_notes/v12.0.md) |
@@ -331,4 +335,4 @@ Build overrides: `ANDROID_CPU_FLAGS=`, `ANDROID_LINK_FLAGS=`, `ANDROID_LTO=full|
 * **Mesa Freedreno Project**: Mesa graphics development team (MIT License).
 * **Base Patch Set**: vauzi (`sw` branch) and WinNative-Emu (IMapper5 / UBWC swapchain).
 * **Adreno 722 Hardware Profiling & Earlier Duo Releases**: sherft2607.
-* **v8–v14.5 Upstream Rebases, Real-Hardware Profiling, Patches 20–47, Silicon Regression Fixes, PGO Toolchain & Verification**: chendo24.
+* **v8–v14.5 Upstream Rebases, Patches 20–47, PGO Toolchain & Duo Testing**: chendo24 (with Gemini Neon).
