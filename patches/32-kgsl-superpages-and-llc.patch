@@ -1,24 +1,26 @@
 From: Turnip Duo
-Subject: tu/kgsl: enable 64 KiB / 1 MiB / 2 MiB SMMU superpages and IO-coherent LLC for large BOs
+Subject: tu/kgsl: enable 64 KiB / 1 MiB / 2 MiB SMMU superpages and GPU-only IO-coherent LLC
 
 Measured on Retroid Pocket Duo (Adreno 722, Linux 6.6.127 4K pages, GPU LLC
 slice enabled):
 1. Passing 64 KiB (16), 1 MiB (20), and 2 MiB (21, ARM64 4K SMMU L2 block size)
    alignment hints via KGSL_MEMALIGN_SHIFT unlocks KGSL higher-order page pools
-   and SMMU superpage mappings, reducing 64 MiB GPU SMMU TLB latency up to 3.9x
-   (173.8 ms -> 44.4 ms).
-2. Promoting regular >=64 KiB allocations on hardware-coherent SoCs to
-   KGSL_MEMFLAGS_IOCOHERENT | KGSL_CACHEMODE_WRITEBACK matches Qualcomm's OEM
-   Adreno 722 Vulkan driver (0x8c0c2600), routing GPU traffic through the
-   coherent system LLC (+6% 1080p PBR FPS, beating Qualcomm OEM).
+   and SMMU superpage mappings, reducing 64 MiB GPU SMMU TLB latency up to 3.9x.
+2. Promoting app VkDeviceMemory >=64 KiB allocations (render targets, textures,
+   SSBOs) to KGSL_MEMFLAGS_IOCOHERENT | KGSL_CACHEMODE_WRITEBACK matches
+   Qualcomm's OEM Adreno 722 driver (+5-6% 1080p PBR & Switch MRT FPS), while
+   explicitly keeping CPU-to-GPU command streams and internal suballocators
+   (TU_BO_ALLOC_GPU_READ_ONLY / TU_BO_ALLOC_INTERNAL_RESOURCE) on WRITECOMBINE
+   to avoid Cortex-A720 L1/L2 pollution and CP snoop overhead (-34% 3DS batch CPU,
+   +34% 3DS 2000-batch FPS).
 
 Opt-outs: TU_NO_SUPERPAGES=1, TU_NO_LLC_COHERENT=1.
 ---
 diff --git a/src/freedreno/vulkan/tu_knl_kgsl.cc b/src/freedreno/vulkan/tu_knl_kgsl.cc
-index 3cdce01..45f07ea 100644
+index dcd675a..c581215 100644
 --- a/src/freedreno/vulkan/tu_knl_kgsl.cc
 +++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
-@@ -316,8 +316,31 @@ kgsl_bo_init(struct tu_device *dev,
+@@ -316,8 +316,34 @@ kgsl_bo_init(struct tu_device *dev,
  
     uint64_t kgsl_flags = 0;
  
@@ -34,16 +36,19 @@ index 3cdce01..45f07ea 100644
 +
 +   /* On Adreno SoCs with hardware IO-coherency + GPU system LLC slice (such as
 +    * Dragonwing Q7790 / Adreno 722), Qualcomm's OEM Vulkan driver allocates
-+    * DEVICE_LOCAL buffers, textures, and render targets with IOCOHERENT|WRITEBACK
-+    * so GPU traffic benefits from the system LLC while staying hardware-coherent
-+    * with CPU accesses. Keep explicit non-coherent HOST_CACHED, shareable,
-+    * implicit-sync, replayable, and sparse BOs on their upstream flags.
++    * app VkDeviceMemory buffers, textures, and render targets with
++    * IOCOHERENT|WRITEBACK so GPU traffic hits the coherent system LLC.
++    * Crucially, keep CPU-to-GPU command streams and internal suballocators
++    * (TU_BO_ALLOC_GPU_READ_ONLY / TU_BO_ALLOC_INTERNAL_RESOURCE) on
++    * WRITECOMBINE so streaming command recording never pollutes Cortex-A720
++    * L1/L2 caches or incurs CP-to-CPU snoop latency on submit.
 +    */
 +   const bool promote_llc =
 +      !no_llc_coherent &&
 +      dev->physical_device->has_cached_coherent_memory &&
 +      size >= (64u * 1024u) &&
-+      !(flags & (TU_BO_ALLOC_IMPLICIT_SYNC | TU_BO_ALLOC_REPLAYABLE)) &&
++      !(flags & (TU_BO_ALLOC_IMPLICIT_SYNC | TU_BO_ALLOC_REPLAYABLE |
++                 TU_BO_ALLOC_GPU_READ_ONLY | TU_BO_ALLOC_INTERNAL_RESOURCE)) &&
 +      lazy_vma == NULL &&
 +      !(mem_property & VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
 +
@@ -52,7 +57,7 @@ index 3cdce01..45f07ea 100644
           kgsl_flags |= KGSL_MEMFLAGS_IOCOHERENT;
        }
  
-@@ -332,7 +355,26 @@ kgsl_bo_init(struct tu_device *dev,
+@@ -332,7 +358,26 @@ kgsl_bo_init(struct tu_device *dev,
     if (flags & TU_BO_ALLOC_REPLAYABLE)
        kgsl_flags |= KGSL_MEMFLAGS_USE_CPU_MAP;
  
