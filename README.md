@@ -36,7 +36,7 @@ Parameters as read from the Duo (device tree, `msm_kgsl.ko`, vendor driver blobs
 
 ## Performance and Compatibility
 
-The gameplay numbers below were measured on v5.x builds (which still had the KGSL governor lock); v8.x and v9.0 have not yet been re-measured on a physical Retroid Pocket Duo (v9.0 has been built and verified locally via ELF/ABI/16KB-alignment/LSE-codegen checks, generated FD722 struct assertions, and ASan/UBSan unit tests).
+The gameplay numbers below were measured on v5.x builds (which still had the KGSL governor lock); v8.x, v9.0, and v10.0 have not yet been re-measured on a physical Retroid Pocket Duo. v10.0 has been built and verified locally via ELF/ABI/16KB-alignment/LSE/RCPC/zero-SVE checks, zero compiler/linker warnings, generated FD722 struct assertions, Mesa's official `ir3` host tests + a real Adreno 722 (`0x43020100`) `ir3` shader compilation benchmark, and 9 ASan/UBSan C/C++ unit test suites.
 
 ### 1. Eden (Nintendo Switch)
 * Mario Kart 8 Deluxe: Locked 55 to 60 FPS in 1080p docked mode, locked 60 FPS in 720p handheld mode with zero stability crashes (v5.x baseline).
@@ -52,23 +52,29 @@ The gameplay numbers below were measured on v5.x builds (which still had the KGS
 
 ---
 
-## Architecture and Patch Stack (v9.0)
+## Architecture and Patch Stack (v10.0)
 
-Built on upstream Mesa 27.0.0-devel pinned to commit `e925789d72df` (2026-12-12, Vulkan 1.4.370), using Android NDK r29 targeting Platform SDK 36 with `-march=armv8.2-a -mtune=cortex-a720` (inlines hardware LSE atomics while remaining compatible with all ARMv8.2-A+ Adreno 7xx/8xx cores; override via `ANDROID_CPU_FLAGS=`).
+Built on upstream Mesa 27.0.0-devel pinned to commit `e925789d72df` (2026-12-12, Vulkan 1.4.370), using Android NDK r29 (Clang 21.0.0 + `ld.lld`) targeting Platform SDK 36 with **Clang ThinLTO** (`ANDROID_LTO=thin`), **`-march=armv8.2-a+dotprod+fp16+rcpc -mtune=cortex-a720 -fno-semantic-interposition -ffunction-sections -fdata-sections`**, and **`-Wl,-O3,--icf=safe,--gc-sections`**:
+* Inlines hardware LSE atomics (463 insns, 0 outline helpers) and hardware RCPC acquire loads (`ldapr`, 363 insns) with 0 SVE instructions (safe across all Adreno 710/720/722 ARMv8.2-A+ / ARMv9.2-A cores: Cortex-A55, A78, A510, A520, A715, A720).
+* ThinLTO cross-TU inlining cuts `bl` function calls across `libvulkan_freedreno.so` from 45,259 to 41,000 (-9.4%). Override via `ANDROID_CPU_FLAGS=`, `ANDROID_LINK_FLAGS=`, or `ANDROID_LTO=false`.
 
 Rebasing from `74920caaa0be` (2026-10-21) to `e925789d72df` (2026-12-12) absorbs all 21 v8/v8.1 backports plus patch 25 (`b3068ad7`), and brings major upstream A722/Turnip/ir3 improvements including generic clear (`BLIT_EVENT_CLEAR`) on A7xx, linear FSR on `a7xx_gen1`, `(ei)` placement in non-start blocks, CS UBWC macrotile alignment, 64-byte `optimalBufferCopy` alignment, `VK_KHR_calibrated_timestamps` on KGSL, `VK_EXT_pipeline_robustness`, `VK_KHR_shader_maximal_reconvergence`, 8/16-bit push constants & buffers, submit-thread CPU affinity decoupling for big.LITTLE SoCs, and dozens of `ir3`/LRZ/FDM/occlusion/autotune fixes.
 
-Active patches (`patches/`):
+Active patches (`patches/` — 16 applied + 1 read-only guard, all zero-fuzz):
 
 * **Patch 01** (`01-u_gralloc-always-use-ubwc-detection.patch`): fallback UBWC flag detection on modern Qualcomm gralloc handles without `'gmsm'` magic.
 * **Patch 15** (`15-wn-add-aimapper-gralloc.py` + `aimapper/u_gralloc_aimapper.c`): Android 16 IMapper5 stable-C SP-HAL gralloc backend. Collapses single-plane QTI UBWC `(data, meta)` layouts to 1 compressed plane while preserving multi-plane YCbCr formats (collapsing 4-plane `[Y_data, Y_meta, UV_data, UV_meta]` to 2 planes and keeping 2/3-plane YUV intact), logs UBWC detection once, and fails the build if any Mesa anchor drifts.
 * **Patch 16** (`16-wn-add-ubwc-swapchain-usage.py`): requests UBWC-compressed swapchain allocations via Qualcomm's vendor AHB usage bit (`0x10000000`) on non-CPU-accessible allocations.
 * **Patch 20** (`20-kgsl-chunk-large-submits.patch`): splits large KGSL IB-list submissions into sequential 256-IB chunks on the same draw context to prevent `VK_ERROR_DEVICE_LOST` on giant command batches (zero overhead for <= 256 IBs).
-* **Patch 21** (`21-android-shader-disk-cache.patch`): enables Mesa's Vulkan shader disk cache by default on Android with an SELinux-safe directory creator (avoids `stat()` on `/data/user/0`) and safe `/data/user/<uid/100000>/<pkg>/cache` fallback resolved from `/proc/self/cmdline` without `setenv()`. Override with `MESA_SHADER_CACHE_DIR` or disable with `MESA_SHADER_CACHE_DISABLE=true`.
+* **Patch 21** (`21-android-shader-disk-cache.patch`): enables Mesa's Vulkan shader disk cache by default on Android using **`DISK_CACHE_DATABASE`** (`mesa_cache_db_multipart`, avoiding thousands of loose small files on Android flash) with an SELinux-safe directory creator (avoids `stat()` on `/data/user/0`) and safe `/data/user/<uid/100000>/<pkg>/cache` fallback resolved from `/proc/self/cmdline` without `setenv()`. Override format via `MESA_DISK_CACHE_MULTI_FILE=1` / `MESA_DISK_CACHE_SINGLE_FILE=1` / `MESA_DISK_CACHE_DATABASE=0`, path via `MESA_SHADER_CACHE_DIR`, or disable via `MESA_SHADER_CACHE_DISABLE=true`.
 * **Patch 22** (`22-tu-dedup-vertex-buffers.patch`): skips redundant `sub_cs` draw-state allocation and `VFD_VERTEX_BUFFER_BASE/SIZE` writes in `tu_CmdBindVertexBuffers2` when bound `(base, size)` ranges are unchanged (while always applying dynamic `pStrides`).
+* **Patch 23** (`23-tu-dedup-push-consts-and-desc-sets.patch`): deduplicates redundant `tu_CmdPushConstants2KHR` updates (64-bit dword validity mask + `memcmp`) and redundant `tu_bind_descriptor_sets` / dynamic-offset uploads (zero-copy UBO dynamic fast path; also fixes upstream's unnecessary `dynamic_desc_set` `sub_cs` reallocation when switching non-dynamic sets like set 1 textures while set 0 has dynamic UBOs). Properly invalidates on reset, begin, descriptor buffer updates, and `vkCmdExecuteCommands`.
+* **Patch 24** (`24-tu-suballoc-bo-pool.patch`): expands `tu_suballocator` recycled BO cache from 1 slot to a bounded 4-slot best-fit pool (capping cached BOs at 4× `default_size`) with in-place active BO rewind when `refcnt == 1`, cutting KGSL BO alloc/free and `mmap`/`munmap` thrashing across frames in flight.
+* **Patch 25** (`25-tu-cached-dedicated-buffers.patch`): when hardware IO-coherent writeback memory is supported (`has_cached_coherent_memory`, KGSL `IOCOHERENT | WRITEBACK`), promotes dedicated (`VkMemoryDedicatedAllocateInfo`) non-shareable, non-WSI, non-replayable `HOST_VISIBLE | HOST_COHERENT` allocations >= 64 KiB to `HOST_CACHED` (opt-out via `TU_NO_CACHED_DEDICATED=1`).
+* **Patch 26** (`26-ir3-no-vs-preamble.patch`): skips single-thread uniform-math `ir3_nir_opt_preamble` on `MESA_SHADER_VERTEX` by default (matching Qualcomm's driver), eliminating per-draw SP front-end preamble serialization and restoring hardware async `early_preamble` for fast `ldc.k` UBO uploads and descriptor prefetch (opt-in via `IR3_VS_PREAMBLE=1`; fragment/compute preambles remain enabled). Measured on Adreno 722 (`0x43020100`) dynamic-UBO VS: preamble 311 -> 9 instrs (-97.1%), `early_preamble` 0 -> 1, `max_reg` 7 -> 3, VS compile time 2.07× faster.
 * **Patch 30** (`30-tu-z-mutable.py`): keeps `DRM_FORMAT_MOD_QCOM_COMPRESSED` swapchain images tiled (`TILE6_3`) while leaving game-internal mutable image handling pure upstream; fails the build if its anchor is missing.
-* **Patch 36** (`36-tu-z-sysmem-only.py`): defaults `tu_autotune` to `PREFER_SYSMEM` for A722's 1 MiB GMEM (still honors GMEM-required passes and runtime `TU_AUTOTUNE_ALGO`).
-* **Patch 37** (`37-tu-driconf-nxnative.patch`): driconf rule keeping `prefer_sysmem` for Peanuts Native (engine `nxnative`) even if patch 36 is ever dropped.
+* **Patch 36** (`36-tu-a722-smart-autotune.patch`): replaces blind `PREFER_SYSMEM` with an A722-calibrated small-GMEM (`<= 1 MiB`) hybrid autotuner: fixes `tu_pass.cc` bandwidth accounting for A7xx `has_generic_clear` (~1/16 `cpp` UBWC flag clear cost) and multi-subpass GMEM input attachments (`patch_input_gmem`), fixes upstream `PROFILED` first-frame tie-break (`<=`), enables tuning high-value small-draw passes (HDR, deferred subpasses, transient MSAA resolves), guards against > 64 / > 128 tile explosion, and scales GMEM overhead with `tile_count` and `drawcall_count`. All explicit overrides (`TU_AUTOTUNE_ALGO`, `drirc`, `TU_DEBUG`) remain honored.
+* **Patch 37** (`37-tu-driconf-nxnative.patch`): driconf rule keeping `prefer_sysmem` for Peanuts Native (engine `nxnative`).
 * **Patch 56** (`56-fd722-blob.py`): applies `a722_raw_magic_regs`, `enable_tp_ubwc_flag_hint = False`, and `QCTDD11168486 = True` (early-preamble `ldc.k` c256+ sync quirk) to the FD722 entry.
 * **Patch 57** (`57-fd722-duo.py`): read-only build guard that fails the build unless FD722, `a7xx_gen1`, and `a7xx_base` match all expected hardware parameters and gen1 silicon invariants.
 * **Patch 58** (`58-tu-no-force-sample-interp.patch`): keeps `force_sample_interp = false` by default for Eden MSAA blit compatibility (matching MrPurple T30), with runtime opt-in via `TU_FORCE_SAMPLE_INTERP=1`.
@@ -97,4 +103,4 @@ Active patches (`patches/`):
 * Mesa Freedreno Project: Mesa graphics development team.
 * Base Patch Set: vauzi (sw branch) and WinNative-Emu (IMapper5 / UBWC swapchain).
 * Adreno 722 hardware profiling and earlier Duo releases: sherft2607.
-* v8/v9 upstream rebases, optimizations, and verification: chendo24.
+* v8/v9/v10 upstream rebases, optimizations, and verification: chendo24.

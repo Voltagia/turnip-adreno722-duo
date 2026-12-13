@@ -1,0 +1,41 @@
+From: Turnip Duo
+Subject: ir3: skip uniform-math opt_preamble on vertex shaders to eliminate per-draw SP stalls
+
+On Adreno GPUs, vertex shaders frequently execute on small waves across many
+draw calls (such as dynamic uniform buffer scenes and emulator draw streams).
+Running ir3_nir_opt_preamble on MESA_SHADER_VERTEX hoists uniform matrix/ALU
+math into a single-thread shps..shpe preamble, which serializes the SP
+front-end before every draw and prevents nir_opt_reassociate_matrix_mul from
+converting (M1 * M2 * M3) * v into M1 * (M2 * (M3 * v)).
+
+Skip ir3_nir_opt_preamble for MESA_SHADER_VERTEX by default (matching the
+proprietary Qualcomm driver's strategy) while keeping fast early-preamble
+UBO ldc.k uploads, descriptor prefetch, and shared push-constant preambles
+intact. Set IR3_VS_PREAMBLE=1 to opt back into VS preamble hoisting.
+---
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+index 282bd3e..59d5ac3 100644
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -1707,8 +1707,20 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
+     * have to lower the preamble after UBO lowering so that UBO lowering can
+     * insert instructions in the preamble to push UBOs.
+     */
++   static int vs_preamble = -1;
++   if (unlikely(vs_preamble < 0))
++      vs_preamble = debug_get_bool_option("IR3_VS_PREAMBLE", false) ? 1 : 0;
++
++   /* Skip general uniform-math preamble hoisting on vertex shaders by default:
++    * VS draws are often small-wave/high-draw-count (e.g. dynamic UBOs), where
++    * executing uniform ALU math on a single thread in shps..shpe serializes
++    * the SP front-end and blocks nir_opt_reassociate_matrix_mul below.
++    * Fast early-preamble UBO loads (ldc.k) and descriptor prefetches remain
++    * enabled. Set IR3_VS_PREAMBLE=1 to restore upstream VS preamble hoisting.
++    */
+    if (so->compiler->has_preamble &&
+-       !(ir3_shader_debug & IR3_DBG_NOPREAMBLE))
++       !(ir3_shader_debug & IR3_DBG_NOPREAMBLE) &&
++       (so->type != MESA_SHADER_VERTEX || vs_preamble))
+       progress |= OPT(s, ir3_nir_opt_preamble, so);
+ 
+    if (so->compiler->info->props.load_shader_consts_via_preamble)

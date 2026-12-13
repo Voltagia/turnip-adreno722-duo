@@ -77,13 +77,16 @@ GLIBC_ROOTFS_LIBS="${GLIBC_ROOTFS_LIBS-libz.so.1 libdrm.so.2 libxcb.so.1 libX11-
 
 # CPU-side tuning for the Android builds (idea from turnip-sd865-z, change 4).
 # Only the code that runs on the CPU (command recording, shader compiler) is
-# affected. armv8.2-a enables hardware LSE atomics and runs on every core in
-# Adreno 7xx/8xx SoCs (A55, A78, A510, A520, A715, A720); cortex-a720 tunes
-# scheduling for the Retroid Pocket Duo's Dragonwing Q7790 big/mid cores.
-# Set ANDROID_CPU_FLAGS= for a plain build. LTO stays off by default: Mesa's
-# meson.build refuses it ("Building Mesa with LTO is not supported").
-ANDROID_CPU_FLAGS="${ANDROID_CPU_FLAGS--march=armv8.2-a -mtune=cortex-a720}"
-ANDROID_LTO="${ANDROID_LTO:-false}"
+# affected. armv8.2-a+dotprod+fp16+rcpc enables hardware LSE atomics, RCPC
+# acquire loads (ldapr), FP16 and dotprod while staying 100% safe on every core
+# in Adreno 710/720/722 SoCs (A55, A78, A510, A520, A715, A720) with zero SVE
+# kernel-trap risk. cortex-a720 tunes scheduling for the Retroid Pocket Duo's
+# Dragonwing Q7790 cores. ThinLTO + -fno-semantic-interposition + LLD ICF/GC
+# inline hot tu_cs/ir3/nir helpers across translation units.
+# Set ANDROID_CPU_FLAGS= or ANDROID_LTO=false for a plain build.
+ANDROID_CPU_FLAGS="${ANDROID_CPU_FLAGS--march=armv8.2-a+dotprod+fp16+rcpc -mtune=cortex-a720 -fno-semantic-interposition -ffunction-sections -fdata-sections}"
+ANDROID_LINK_FLAGS="${ANDROID_LINK_FLAGS--Wl,-O3,--icf=safe,--gc-sections}"
+ANDROID_LTO="${ANDROID_LTO:-thin}"
 
 # The API level the NDK compiler targets, and the one Mesa is configured for.
 sdkver="36"
@@ -199,6 +202,8 @@ prepare_ndk(){
 	cat <<EOF >"$OUT_DIR/android-info.env"
 NDK_VERSION=$(basename "$ndkroot"), compiler=android${cver}
 ANDROID_CPU_FLAGS=${ANDROID_CPU_FLAGS:-none}
+ANDROID_LINK_FLAGS=${ANDROID_LINK_FLAGS:-none}
+ANDROID_LTO=${ANDROID_LTO:-false}
 EOF
 }
 
@@ -418,22 +423,33 @@ cpu = 'armv8'
 endian = 'little'
 EOF
 
-	if [ -n "$ANDROID_CPU_FLAGS" ]; then
-		local flags="" f
-		for f in $ANDROID_CPU_FLAGS; do flags="$flags'$f', "; done
+	if [ -n "$ANDROID_CPU_FLAGS" ] || [ -n "$ANDROID_LINK_FLAGS" ]; then
+		local cflags="" lflags="" f
+		for f in $ANDROID_CPU_FLAGS; do cflags="$cflags'$f', "; done
+		for f in $ANDROID_LINK_FLAGS; do lflags="$lflags'$f', "; done
 		cat <<EOF >>"$workdir/android-aarch64.txt"
 
 [built-in options]
-c_args = [${flags%, }]
-cpp_args = [${flags%, }]
 EOF
+		if [ -n "$cflags" ]; then
+			cat <<EOF >>"$workdir/android-aarch64.txt"
+c_args = [${cflags%, }]
+cpp_args = [${cflags%, }]
+EOF
+		fi
+		if [ -n "$lflags" ]; then
+			cat <<EOF >>"$workdir/android-aarch64.txt"
+c_link_args = [${lflags%, }]
+cpp_link_args = [${lflags%, }]
+EOF
+		fi
 	fi
 
 	lto_args=(-Db_lto=false)
 	if [ "$ANDROID_LTO" = "thin" ] || [ "$ANDROID_LTO" = "full" ]; then
-		lto_args=(-Db_lto=true -Db_lto_mode="$( [ "$ANDROID_LTO" = thin ] && echo thin || echo default )")
+		lto_args=(-Db_lto=true -Db_lto_mode="$( [ "$ANDROID_LTO" = thin ] && echo thin || echo default )" -Dallow-broken-lto=true)
 	fi
-	echo "CPU flags: ${ANDROID_CPU_FLAGS:-none}, LTO: $ANDROID_LTO"
+	echo "CPU flags: ${ANDROID_CPU_FLAGS:-none}, Link flags: ${ANDROID_LINK_FLAGS:-none}, LTO: $ANDROID_LTO"
 
 	cat <<EOF >"$workdir/native.txt"
 [build_machine]

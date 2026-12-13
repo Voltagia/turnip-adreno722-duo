@@ -1,0 +1,342 @@
+From: Turnip Duo
+Subject: tu: deduplicate redundant push constants and descriptor set / dynamic offset uploads
+
+Game engines, DXVK, Zink, and emulators frequently re-push identical push
+constant ranges and re-bind identical descriptor sets across draws. In addition,
+when an earlier set (e.g. set 0) has dynamic uniform buffers and the app binds a
+higher non-dynamic set (e.g. set 1 texture switch), upstream tu_bind_descriptor_sets
+unconditionally re-allocates and copies the unchanged dynamic_descriptors block
+into write-combined sub_cs memory on every bind.
+
+This patch:
+1. Tracks written push-constant dwords in a 64-bit bitmask and skips memcpy +
+   TU_CMD_DIRTY_SHADER_CONSTS when all target bytes are already valid and equal.
+2. Tracks validly bound descriptor set slots (valid_sets_mask) and uploaded
+   dynamic descriptor bytes (dynamic_desc_uploaded_size), skipping redundant
+   sub_cs dynamic-descriptor allocations, write-combined copies, and
+   tu_dirty_desc_sets / TU_CMD_DIRTY_SHADER_CONSTS updates when nothing changed
+   (while always re-emitting inline uniforms and invalidating on reset, begin,
+   descriptor buffer updates, and vkCmdExecuteCommands).
+---
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 6686bc7..1b9d489 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -4494,6 +4494,8 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
+       cmd_buffer->descriptors[i].push_set.base.type = VK_OBJECT_TYPE_DESCRIPTOR_SET;
+       cmd_buffer->descriptors[i].max_sets_bound = 0;
+       cmd_buffer->descriptors[i].max_dynamic_offset_size = 0;
++      cmd_buffer->descriptors[i].valid_sets_mask = 0;
++      cmd_buffer->descriptors[i].dynamic_desc_uploaded_size = 0;
+    }
+ 
+    util_dynarray_foreach (&cmd_buffer->msrtss_color_temporaries,
+@@ -4580,6 +4582,10 @@ tu_cmd_buffer_begin(struct tu_cmd_buffer *cmd_buffer,
+    vk_command_buffer_begin(&cmd_buffer->vk, pBeginInfo);
+ 
+    memset(&cmd_buffer->state, 0, sizeof(cmd_buffer->state));
++   for (unsigned i = 0; i < MAX_BIND_POINTS; i++) {
++      cmd_buffer->descriptors[i].valid_sets_mask = 0;
++      cmd_buffer->descriptors[i].dynamic_desc_uploaded_size = 0;
++   }
+    vk_dynamic_graphics_state_init(&cmd_buffer->vk.dynamic_graphics_state);
+    cmd_buffer->vk.dynamic_graphics_state.vi = &cmd_buffer->state.vi;
+    cmd_buffer->vk.dynamic_graphics_state.ms.sample_locations = &cmd_buffer->state.sl;
+@@ -4989,9 +4995,19 @@ tu_bind_descriptor_sets(struct tu_cmd_buffer *cmd,
+    struct tu_descriptor_state *descriptors_state =
+       tu_get_descriptors_state(cmd, bind_point);
+ 
+-   descriptors_state->max_sets_bound =
+-      MAX2(descriptors_state->max_sets_bound,
+-           info->firstSet + info->descriptorSetCount);
++   static_assert(MAX_SETS <= 32, "valid_sets_mask requires MAX_SETS <= 32");
++
++   bool sets_changed = false;
++   bool dynamic_changed = false;
++   bool has_inline_uniforms = false;
++   const bool uses_bindless_base_addrs =
++      bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS && cmd->state.program &&
++      cmd->state.program->uses_bindless_base_addrs;
++
++   if (info->firstSet + info->descriptorSetCount > descriptors_state->max_sets_bound) {
++      descriptors_state->max_sets_bound = info->firstSet + info->descriptorSetCount;
++      sets_changed = true;
++   }
+ 
+    unsigned dynamic_offset_offset = 0;
+    for (unsigned i = 0; i < info->firstSet; i++) {
+@@ -5001,22 +5017,24 @@ tu_bind_descriptor_sets(struct tu_cmd_buffer *cmd,
+ 
+    for (unsigned i = 0; i < info->descriptorSetCount; ++i) {
+       unsigned idx = i + info->firstSet;
++      uint32_t bit = 1u << idx;
+       VK_FROM_HANDLE(tu_descriptor_set, set, info->pDescriptorSets[i]);
++      uint64_t new_iova = set ? (set->va | BINDLESS_DESCRIPTOR_64B) : 0;
+ 
+-      descriptors_state->sets[idx] = set;
+-      descriptors_state->set_iova[idx] = set ?
+-         (set->va | BINDLESS_DESCRIPTOR_64B) : 0;
+-
+-      /* Compute consts are emitted on every dispatch. */
+-      if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS && cmd->state.program &&
+-          cmd->state.program->uses_bindless_base_addrs)
+-         cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS;
++      if (!(descriptors_state->valid_sets_mask & bit) ||
++          descriptors_state->sets[idx] != set ||
++          descriptors_state->set_iova[idx] != new_iova) {
++         descriptors_state->sets[idx] = set;
++         descriptors_state->set_iova[idx] = new_iova;
++         descriptors_state->valid_sets_mask |= bit;
++         sets_changed = true;
++      }
+ 
+       if (!set)
+          continue;
+ 
+       if (set->layout->has_inline_uniforms)
+-         cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS;
++         has_inline_uniforms = true;
+ 
+       if (!set->layout->dynamic_offset_size)
+          continue;
+@@ -5024,6 +5042,7 @@ tu_bind_descriptor_sets(struct tu_cmd_buffer *cmd,
+       uint32_t *src = set->dynamic_descriptors;
+       uint32_t *dst = descriptors_state->dynamic_descriptors +
+          dynamic_offset_offset / 4;
++      unsigned cur_dyn_off = dynamic_offset_offset;
+       for (unsigned j = 0; j < set->layout->binding_count; j++) {
+          struct tu_descriptor_set_binding_layout *binding =
+             &set->layout->binding[j];
+@@ -5031,7 +5050,6 @@ tu_bind_descriptor_sets(struct tu_cmd_buffer *cmd,
+             for (unsigned k = 0; k < binding->array_size; k++, dyn_idx++) {
+                assert(dyn_idx < info->dynamicOffsetCount);
+                uint32_t offset = info->pDynamicOffsets[dyn_idx];
+-               memcpy(dst, src, binding->size);
+ 
+                if (binding->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+                   /* Note: we can assume here that the addition won't roll
+@@ -5039,13 +5057,30 @@ tu_bind_descriptor_sets(struct tu_cmd_buffer *cmd,
+                    */
+                   uint64_t va = src[0] | (static_cast<uint64_t>(src[1]) << 32);
+                   va += offset;
+-                  dst[0] = va;
+-                  dst[1] = va >> 32;
++                  uint32_t va_lo = static_cast<uint32_t>(va);
++                  uint32_t va_hi = static_cast<uint32_t>(va >> 32);
++
++                  if (cur_dyn_off + binding->size >
++                         descriptors_state->dynamic_desc_uploaded_size ||
++                      dst[0] != va_lo || dst[1] != va_hi ||
++                      (binding->size > 8 &&
++                       memcmp(dst + 2, src + 2, binding->size - 8) != 0)) {
++                     dst[0] = va_lo;
++                     dst[1] = va_hi;
++                     if (binding->size > 8)
++                        memcpy(dst + 2, src + 2, binding->size - 8);
++                     dynamic_changed = true;
++                  }
+                } else {
+-                  uint32_t *dst_desc = dst;
+-                  for (unsigned i = 0;
+-                       i < binding->size / (4 * FDL6_TEX_CONST_DWORDS);
+-                       i++, dst_desc += FDL6_TEX_CONST_DWORDS) {
++                  uint32_t tmp[FDL6_TEX_CONST_DWORDS * 2];
++                  const bool use_tmp = binding->size <= sizeof(tmp);
++                  uint32_t *write_dst = use_tmp ? tmp : dst;
++                  memcpy(write_dst, src, binding->size);
++
++                  uint32_t *dst_desc = write_dst;
++                  for (unsigned d = 0;
++                       d < binding->size / (4 * FDL6_TEX_CONST_DWORDS);
++                       d++, dst_desc += FDL6_TEX_CONST_DWORDS) {
+                      uint64_t va = tu_desc_get_buffer_addr<CHIP>(dst_desc);
+                      if (CHIP >= A8XX) {
+                         /* gen8 buffer descriptors take a byte address, and
+@@ -5058,8 +5093,8 @@ tu_bind_descriptor_sets(struct tu_cmd_buffer *cmd,
+                            A6XX_TEX_MEMOBJ_2_STARTOFFSETTEXELS, dst_desc[2]);
+ 
+                         /* Use descriptor's format to determine the shift amount
+-                        * that's to be used on the offset value.
+-                        */
++                         * that's to be used on the offset value.
++                         */
+                         enum a6xx_format format = tu_desc_get_format<CHIP>(dst_desc);
+                         unsigned offset_shift;
+                         switch (format) {
+@@ -5091,10 +5126,22 @@ tu_bind_descriptor_sets(struct tu_cmd_buffer *cmd,
+                      }
+                      tu_desc_set_buffer_addr<CHIP>(dst_desc, va);
+                   }
++
++                  if (use_tmp) {
++                     if (cur_dyn_off + binding->size >
++                            descriptors_state->dynamic_desc_uploaded_size ||
++                         memcmp(dst, tmp, binding->size) != 0) {
++                        memcpy(dst, tmp, binding->size);
++                        dynamic_changed = true;
++                     }
++                  } else {
++                     dynamic_changed = true;
++                  }
+                }
+ 
+                dst += binding->size / 4;
+                src += binding->size / 4;
++               cur_dyn_off += binding->size;
+             }
+          }
+       }
+@@ -5104,30 +5151,44 @@ tu_bind_descriptor_sets(struct tu_cmd_buffer *cmd,
+    }
+    assert(dyn_idx == info->dynamicOffsetCount);
+ 
++   if ((sets_changed && uses_bindless_base_addrs) || has_inline_uniforms)
++      cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS;
++
+    if (dynamic_offset_offset) {
+-      descriptors_state->max_dynamic_offset_size =
+-         MAX2(descriptors_state->max_dynamic_offset_size, dynamic_offset_offset);
++      if (dynamic_offset_offset > descriptors_state->max_dynamic_offset_size) {
++         descriptors_state->max_dynamic_offset_size = dynamic_offset_offset;
++         dynamic_changed = true;
++      }
++
++      if (dynamic_changed ||
++          descriptors_state->dynamic_desc_uploaded_size <
++             descriptors_state->max_dynamic_offset_size) {
++         /* allocate and fill out dynamic descriptor set */
++         struct tu_cs_memory dynamic_desc_set;
++         int reserved_set_idx = cmd->device->physical_device->reserved_set_idx;
++         VkResult result =
++            tu_cs_alloc(&cmd->sub_cs,
++                        descriptors_state->max_dynamic_offset_size /
++                        (4 * FDL6_TEX_CONST_DWORDS),
++                        FDL6_TEX_CONST_DWORDS, &dynamic_desc_set);
++         if (result != VK_SUCCESS) {
++            vk_command_buffer_set_error(&cmd->vk, result);
++            return;
++         }
+ 
+-      /* allocate and fill out dynamic descriptor set */
+-      struct tu_cs_memory dynamic_desc_set;
+-      int reserved_set_idx = cmd->device->physical_device->reserved_set_idx;
+-      VkResult result =
+-         tu_cs_alloc(&cmd->sub_cs,
+-                     descriptors_state->max_dynamic_offset_size /
+-                     (4 * FDL6_TEX_CONST_DWORDS),
+-                     FDL6_TEX_CONST_DWORDS, &dynamic_desc_set);
+-      if (result != VK_SUCCESS) {
+-         vk_command_buffer_set_error(&cmd->vk, result);
+-         return;
++         memcpy(dynamic_desc_set.map, descriptors_state->dynamic_descriptors,
++                descriptors_state->max_dynamic_offset_size);
++         assert(reserved_set_idx >= 0); /* reserved set must be bound */
++         descriptors_state->set_iova[reserved_set_idx] =
++            dynamic_desc_set.iova | BINDLESS_DESCRIPTOR_64B;
++         descriptors_state->dynamic_desc_uploaded_size =
++            descriptors_state->max_dynamic_offset_size;
++         sets_changed = true;
+       }
+-
+-      memcpy(dynamic_desc_set.map, descriptors_state->dynamic_descriptors,
+-             descriptors_state->max_dynamic_offset_size);
+-      assert(reserved_set_idx >= 0); /* reserved set must be bound */
+-      descriptors_state->set_iova[reserved_set_idx] = dynamic_desc_set.iova | BINDLESS_DESCRIPTOR_64B;
+    }
+ 
+-   tu_dirty_desc_sets(cmd, bind_point);
++   if (sets_changed)
++      tu_dirty_desc_sets(cmd, bind_point);
+ }
+ 
+ template <chip CHIP>
+@@ -5184,6 +5245,7 @@ tu_set_descriptor_buffer_offsets(
+          (cmd->state.descriptor_buffer_iova[info->pBufferIndices[i]] +
+           info->pOffsets[i]) |
+          BINDLESS_DESCRIPTOR_64B;
++      descriptors_state->valid_sets_mask &= ~(1u << idx);
+ 
+       /* Compute consts are emitted on every dispatch. */
+       if ((bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS && cmd->state.program &&
+@@ -5234,6 +5296,7 @@ tu_bind_descriptor_buffer_embedded_samplers(
+ 
+    descriptors_state->set_iova[info->set] =
+       set_layout->embedded_samplers->iova | BINDLESS_DESCRIPTOR_64B;
++   descriptors_state->valid_sets_mask &= ~(1u << info->set);
+ 
+    tu_dirty_desc_sets(cmd, bind_point);
+ }
+@@ -5548,8 +5611,35 @@ tu_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
+                         const VkPushConstantsInfoKHR *pPushConstantsInfo)
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+-   memcpy(reinterpret_cast<char *>(cmd->push_constants) + pPushConstantsInfo->offset,
+-          pPushConstantsInfo->pValues, pPushConstantsInfo->size);
++   const uint32_t offset = pPushConstantsInfo->offset;
++   const uint32_t size = pPushConstantsInfo->size;
++   if (unlikely(size == 0))
++      return;
++
++   char *dst = reinterpret_cast<char *>(cmd->push_constants) + offset;
++
++   static_assert(MAX_PUSH_CONSTANTS_SIZE <= 64 * 4,
++                 "push_constants_valid_mask requires <= 64 dwords");
++   if (likely((offset & 3u) == 0 && (size & 3u) == 0 &&
++              offset + size <= MAX_PUSH_CONSTANTS_SIZE)) {
++      const uint32_t first_dword = offset >> 2;
++      const uint32_t num_dwords = size >> 2;
++      const uint64_t mask = (num_dwords >= 64u)
++         ? ~0ull
++         : (((1ull << num_dwords) - 1ull) << first_dword);
++
++      if ((cmd->state.push_constants_valid_mask & mask) == mask &&
++          memcmp(dst, pPushConstantsInfo->pValues, size) == 0) {
++         return;
++      }
++
++      memcpy(dst, pPushConstantsInfo->pValues, size);
++      cmd->state.push_constants_valid_mask |= mask;
++      cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS;
++      return;
++   }
++
++   memcpy(dst, pPushConstantsInfo->pValues, size);
+    cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS;
+ }
+ 
+@@ -6839,6 +6929,12 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+       cmd->state.index_size = secondary->state.index_size; /* for restart index update */
+    }
+    cmd->state.dirty = ~0u; /* TODO: set dirty only what needs to be */
++   cmd->state.vb_bound_mask = 0;
++   cmd->state.push_constants_valid_mask = 0;
++   for (unsigned i = 0; i < MAX_BIND_POINTS; i++) {
++      cmd->descriptors[i].valid_sets_mask = 0;
++      cmd->descriptors[i].dynamic_desc_uploaded_size = 0;
++   }
+ 
+    if (!cmd->state.lrz.gpu_dir_tracking && cmd->state.pass) {
+       /* After a secondary command buffer is executed, LRZ is not valid
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+index 3ac0926..dead8cd 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -59,6 +59,8 @@ struct tu_descriptor_state
+    uint64_t set_iova[MAX_SETS];
+    uint32_t max_sets_bound;
+    uint32_t max_dynamic_offset_size;
++   uint32_t valid_sets_mask;
++   uint32_t dynamic_desc_uploaded_size;
+ };
+ 
+ enum tu_cmd_dirty_bits
+@@ -556,6 +558,9 @@ struct tu_cmd_state
+    uint32_t max_index_count;
+    uint8_t index_size;
+ 
++   /* Bitmask of push constant dwords written in this command buffer */
++   uint64_t push_constants_valid_mask;
++
+    /* because streamout base has to be 32-byte aligned
+     * there is an extra offset to deal with when it is
+     * unaligned

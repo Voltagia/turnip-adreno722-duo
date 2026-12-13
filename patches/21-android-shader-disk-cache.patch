@@ -1,5 +1,5 @@
 From: Turnip Duo
-Subject: util/disk_cache: enable shader disk cache on Android with safe app cache dir fallback
+Subject: util/disk_cache: enable multipart database shader cache on Android with SELinux-safe app cache dir
 
 Upstream Mesa disables the disk shader cache by default on Android because EGL
 layers can use EGL_ANDROID_blob_cache, and it has no Android cache directory
@@ -13,12 +13,38 @@ This patch:
    does not stat() /data or /data/user/0 (which Android SELinux can deny).
 2. Enables the disk cache by default on Android (still opt-out via
    MESA_SHADER_CACHE_DISABLE=true or -Dshader-cache-default=false).
-3. Resolves /data/user/<uid/100000>/<pkg>/cache (falling back to
+3. Defaults Android to DISK_CACHE_DATABASE (mesa_cache_db_multipart) instead of
+   DISK_CACHE_MULTI_FILE to avoid thousands of loose small files and flash
+   metadata stalls on Android storage, while still honoring explicit
+   MESA_DISK_CACHE_SINGLE_FILE=1, MESA_DISK_CACHE_MULTI_FILE=1, or
+   MESA_DISK_CACHE_DATABASE=0 overrides.
+4. Resolves /data/user/<uid/100000>/<pkg>/cache (falling back to
    /data/data/<pkg>/cache for user 0) from /proc/self/cmdline when no explicit
    cache dir env var is set, strictly validating the package name and verifying
    writability without calling setenv().
 ---
+diff --git a/src/util/disk_cache.c b/src/util/disk_cache.c
+index 3aaa4a8..e077ad0 100644
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -227,7 +227,14 @@ disk_cache_create(const char *gpu_name, const char *driver_id,
+ 
+    if (debug_get_bool_option("MESA_DISK_CACHE_SINGLE_FILE", false)) {
+       cache_type = DISK_CACHE_SINGLE_FILE;
+-   } else if (debug_get_bool_option("MESA_DISK_CACHE_DATABASE", false)) {
++   } else if (debug_get_bool_option(
++                 "MESA_DISK_CACHE_DATABASE",
++#if DETECT_OS_ANDROID
++                 !debug_get_bool_option("MESA_DISK_CACHE_MULTI_FILE", false)
++#else
++                 false
++#endif
++              )) {
+       cache_type = DISK_CACHE_DATABASE;
+       /* Since switching the default cache to <mesa_shader_cache_db>, remove the
+        * old cache folder if it hasn't been modified for more than 7 days.
 diff --git a/src/util/disk_cache_os.c b/src/util/disk_cache_os.c
+index 15b6a81..7aa6c5b 100644
 --- a/src/util/disk_cache_os.c
 +++ b/src/util/disk_cache_os.c
 @@ -153,18 +153,66 @@ find_or_mkdir_if_needed(const char *path, bool mkdir_if_needed)
@@ -91,7 +117,7 @@ diff --git a/src/util/disk_cache_os.c b/src/util/disk_cache_os.c
              continue;
           }
  
-@@ -952,6 +995,70 @@ disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job,
+@@ -952,6 +1000,70 @@ disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job,
     blob_finish(&cache_blob);
  }
  
@@ -162,7 +188,7 @@ diff --git a/src/util/disk_cache_os.c b/src/util/disk_cache_os.c
  /* Determine path for cache based on the first defined name as follows:
   *
   *   $MESA_SHADER_CACHE_DIR/mesa_shader_cache*
-@@ -1017,17 +1120,34 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
+@@ -1017,16 +1129,33 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
     if (!path) {
        const char *home = os_get_option("HOME");
  
@@ -172,19 +198,16 @@ diff --git a/src/util/disk_cache_os.c b/src/util/disk_cache_os.c
 +#endif
        if (home) {
           path = concatenate_and_mkdir(mem_ctx, home, ".cache", mkdir);
--         if (!path)
--            return NULL;
--
--         path = concatenate_and_mkdir(mem_ctx, path, cache_dir_name, mkdir);
 +         if (path)
 +            path = concatenate_and_mkdir(mem_ctx, path, cache_dir_name, mkdir);
 +#if !DETECT_OS_ANDROID
           if (!path)
              return NULL;
 +#endif
-       }
-    }
++      }
++   }
  
+-         path = concatenate_and_mkdir(mem_ctx, path, cache_dir_name, mkdir);
 +#if DETECT_OS_ANDROID
 +   if (!path) {
 +      char android_cache_dir[512];
@@ -192,16 +215,15 @@ diff --git a/src/util/disk_cache_os.c b/src/util/disk_cache_os.c
 +                                        sizeof(android_cache_dir))) {
 +         path = concatenate_and_mkdir(mem_ctx, android_cache_dir,
 +                                      cache_dir_name, mkdir);
-+         if (!path)
-+            return NULL;
-+      }
-+   }
+          if (!path)
+             return NULL;
+       }
+    }
 +#endif
-+
+ 
     if (!path) {
        char *buf;
-       size_t buf_size;
-@@ -1084,14 +1203,12 @@ disk_cache_enabled()
+@@ -1084,14 +1213,12 @@ disk_cache_enabled()
        return false;
  
     /* At user request, disable shader cache entirely.

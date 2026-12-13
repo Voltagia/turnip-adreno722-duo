@@ -1,0 +1,232 @@
+From: Turnip Duo
+Subject: tu/autotune: A722-calibrated small-GMEM autotuner with generic-clear and subpass bandwidth accounting
+
+Previously, Turnip Duo forced tu_autotune::DEFAULT = PREFER_SYSMEM globally to
+avoid 1 MiB GMEM multi-bin thrashing on Adreno 722. While safe, forcing SYSMEM
+for every render pass leaves large GPU bandwidth wins on the table for
+multi-subpass deferred rendering, transient MSAA resolves, and high-overdraw /
+HDR passes.
+
+This patch replaces blind PREFER_SYSMEM with a hardware-calibrated small-GMEM
+(<= 1 MiB) autotuner:
+1. tu_pass.cc (tu_render_pass_bandwidth_config):
+   - Account for A7xx+ has_generic_clear (UBWC metadata fast clear costs ~1/16
+     of att->cpp instead of full pixel write bandwidth).
+   - Account for multi-subpass input attachments (patch_input_gmem) that stay
+     on-chip in GMEM but incur DRAM read bandwidth in SYSMEM.
+2. tu_autotune.cc:
+   - Fix upstream PROFILED warmup tie-break (<= instead of <) so explicit
+     TU_AUTOTUNE_ALGO=profiled warms up safely on SYSMEM first.
+   - Allow tuning high-value small-draw passes (1-4 draws, e.g. HDR, deferred
+     subpasses, MSAA resolves) on small-GMEM GPUs instead of dropping them in
+     ignore_small_rp.
+   - Guard 1 MiB GMEM against multi-bin tile explosion (> 64 tiles for normal
+     passes, > 128 tiles overall) and scale GMEM bandwidth overhead with
+     tile_count and drawcall_count so heavy-geometry/shadow/clear-only passes
+     stay on SYSMEM while bandwidth-bound passes switch to GMEM.
+   - Preserve all explicit overrides (TU_AUTOTUNE_ALGO, drirc such as nxnative
+     prefer_sysmem, TU_DEBUG=gmem/sysmem).
+---
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index ce8927f..b390940 100644
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -1053,7 +1053,9 @@ struct tu_autotune::rp_history {
+                                    const struct tu_cmd_state *cmd_state,
+                                    const struct tu_render_pass *pass,
+                                    const struct tu_framebuffer *framebuffer,
+-                                   const struct tu_render_pass_state *rp_state)
++                                   const struct tu_render_pass_state *rp_state,
++                                   bool small_gmem,
++                                   uint32_t tile_count)
+       {
+          uint32_t pass_pixel_count = 0;
+          if (cmd_state->per_layer_render_area) {
+@@ -1087,9 +1089,20 @@ struct tu_autotune::rp_history {
+          sysmem_bandwidth += total_draw_call_bandwidth;
+ 
+          /* Drawcalls access GMEM in GMEM rendering, but we do not want to ignore them completely.  The state changes
+-          * between tiles also have an overhead.  The magic numbers of 11 and 10 are randomly chosen.
++          * between tiles also have an overhead.  On small-GMEM GPUs (<= 1 MiB, e.g. Adreno 722), scale the per-tile
++          * replay/binning overhead with tile_count and drawcall_count so high-tile geometry passes stay on SYSMEM
++          * while bandwidth-bound passes (overdraw, HDR, MSAA resolve, deferred subpasses) move to GMEM.
+           */
+-         gmem_bandwidth = (gmem_bandwidth * 11 + total_draw_call_bandwidth) / 10;
++         if (small_gmem) {
++            const uint64_t gmem_mult = 11u + (tile_count / 8u);
++            const uint64_t draw_binning_overhead =
++               static_cast<uint64_t>(rp_state->drawcall_count) * 4096u;
++            gmem_bandwidth =
++               (gmem_bandwidth * gmem_mult + total_draw_call_bandwidth) / 10u +
++               draw_binning_overhead;
++         } else {
++            gmem_bandwidth = (gmem_bandwidth * 11 + total_draw_call_bandwidth) / 10;
++         }
+ 
+          bool select_sysmem = sysmem_bandwidth <= gmem_bandwidth;
+          render_mode mode = select_sysmem ? render_mode::SYSMEM : render_mode::GMEM;
+@@ -1156,7 +1169,7 @@ struct tu_autotune::rp_history {
+          } else {
+             if (sysmem_ema.count < MIN_PROFILE_DURATION_COUNT || gmem_ema.count < MIN_PROFILE_DURATION_COUNT) {
+                /* Not enough data to make a decision, bias towards least used. */
+-               sysmem_prob = sysmem_ema.count < gmem_ema.count ? PROBABILITY_PREFER_SYSMEM : PROBABILITY_PREFER_GMEM;
++               sysmem_prob = sysmem_ema.count <= gmem_ema.count ? PROBABILITY_PREFER_SYSMEM : PROBABILITY_PREFER_GMEM;
+                should_reset = true;
+             } else {
+                if (should_reset) {
+@@ -1887,7 +1900,48 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+     *
+     * Note: If we detect a small RP to be latency sensitive, we enable the autotuner for it anyway.
+     */
+-   bool ignore_small_rp = !config.test(mod_flag::TUNE_SMALL) && rp_state->drawcall_count < 5 &&
++   const bool small_gmem = device->physical_device->gmem_size <= 1024 * 1024;
++   const uint32_t tile_count =
++      cmd_state->tiling
++         ? (cmd_state->tiling->vsc.tile_count.width *
++            cmd_state->tiling->vsc.tile_count.height)
++         : 0;
++
++   bool has_gmem_input_att = false;
++   if (pass->subpass_count > 1) {
++      for (uint32_t s = 0; s < pass->subpass_count && !has_gmem_input_att; s++) {
++         const struct tu_subpass *subpass = &pass->subpasses[s];
++         for (uint32_t j = 0; j < subpass->input_count; j++) {
++            if (subpass->input_attachments[j].patch_input_gmem) {
++               has_gmem_input_att = true;
++               break;
++            }
++         }
++      }
++   }
++
++   bool has_transient_msaa_resolve = false;
++   for (uint32_t i = 0; i < pass->attachment_count; i++) {
++      const struct tu_render_pass_attachment *att = &pass->attachments[i];
++      if (att->will_be_resolved && !att->store) {
++         has_transient_msaa_resolve = true;
++         break;
++      }
++   }
++
++   bool tune_small_a722 = false;
++   if (small_gmem && config.is_enabled(algorithm::BANDWIDTH) && rp_state->drawcall_count >= 1) {
++      if (has_gmem_input_att || has_transient_msaa_resolve) {
++         tune_small_a722 = true;
++      } else if (pass->gmem_bandwidth_per_pixel < pass->sysmem_bandwidth_per_pixel ||
++                 rp_state->drawcall_bandwidth_per_sample_sum >=
++                    MAX2(pass->gmem_bandwidth_per_pixel, 4u) * 2u) {
++         tune_small_a722 = true;
++      }
++   }
++
++   bool ignore_small_rp = !config.test(mod_flag::TUNE_SMALL) && !tune_small_a722 &&
++                          rp_state->drawcall_count < 5 &&
+                           (!latency_info || !latency_info->seen_latency_spike);
+ 
+    if (!enabled)
+@@ -1928,6 +1982,22 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+       return forced(early_return_reason, *early_return_mode);
+    }
+ 
++   /* On small-GMEM GPUs (<= 1 MiB, e.g. Adreno 722) in BANDWIDTH mode, guard
++    * against multi-bin tile explosion while fast-tracking small-draw deferred
++    * subpass / transient MSAA resolve passes straight to GMEM.
++    */
++   if (small_gmem && can_early_return && config.is_enabled(algorithm::BANDWIDTH) &&
++       !config.test(mod_flag::BIG_GMEM)) {
++      if (tile_count > 128)
++         return forced("Small-GMEM tile count exceeds 128", render_mode::SYSMEM);
++      if (tile_count > 64 && !has_gmem_input_att && !has_transient_msaa_resolve)
++         return forced("Small-GMEM tile count too high", render_mode::SYSMEM);
++      if (rp_state->drawcall_count < 5 && (has_gmem_input_att || has_transient_msaa_resolve) &&
++          tile_count <= 96) {
++         return forced("Small-GMEM transient MSAA or input-attachment pass", render_mode::GMEM);
++      }
++   }
++
+    rp_key key(0);
+    if (key_opt)
+       key = *key_opt;
+@@ -1975,7 +2045,8 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+       return history.profiled.get_optimal_mode(history);
+ 
+    if (config.is_enabled(algorithm::BANDWIDTH))
+-      return history.bandwidth.get_optimal_mode(history, cmd_state, pass, framebuffer, rp_state);
++      return history.bandwidth.get_optimal_mode(history, cmd_state, pass, framebuffer, rp_state,
++                                                small_gmem, tile_count);
+ 
+    return default_mode;
+ }
+diff --git a/src/freedreno/vulkan/tu_pass.cc b/src/freedreno/vulkan/tu_pass.cc
+index 613ccf5..c762982 100644
+--- a/src/freedreno/vulkan/tu_pass.cc
++++ b/src/freedreno/vulkan/tu_pass.cc
+@@ -903,8 +903,10 @@ out:
+ }
+ 
+ static void
+-tu_render_pass_bandwidth_config(struct tu_render_pass *pass)
++tu_render_pass_bandwidth_config(struct tu_render_pass *pass,
++                                const struct tu_physical_device *phys_dev)
+ {
++   const bool has_generic_clear = phys_dev->info->props.has_generic_clear;
+    pass->gmem_bandwidth_per_pixel = 0;
+    pass->sysmem_bandwidth_per_pixel = 0;
+ 
+@@ -919,9 +921,14 @@ tu_render_pass_bandwidth_config(struct tu_render_pass *pass)
+       if (att->store)
+          pass->gmem_bandwidth_per_pixel += att->cpp;
+ 
+-      /* approximate tu_clear_sysmem_attachment */
+-      if (att->clear_mask)
+-         pass->sysmem_bandwidth_per_pixel += att->cpp;
++      /* approximate tu_clear_sysmem_attachment / tu7_emit_subpass_clear:
++       * generic clear on A7xx+ clears UBWC flag metadata rather than writing
++       * every pixel, so charge ~1/16th of cpp instead of full pixel bandwidth.
++       */
++      if (att->clear_mask) {
++         pass->sysmem_bandwidth_per_pixel +=
++            has_generic_clear ? DIV_ROUND_UP(att->cpp, 16) : att->cpp;
++      }
+ 
+       /* approximate tu6_emit_sysmem_resolves */
+       if (att->will_be_resolved) {
+@@ -929,6 +936,20 @@ tu_render_pass_bandwidth_config(struct tu_render_pass *pass)
+             att->cpp + att->cpp / att->samples;
+       }
+    }
++
++   /* Input attachments written by an earlier subpass stay on-chip in GMEM,
++    * whereas SYSMEM flushes them out and reads them back via UCHE.
++    */
++   for (uint32_t s = 0; s < pass->subpass_count; s++) {
++      const struct tu_subpass *subpass = &pass->subpasses[s];
++      for (uint32_t j = 0; j < subpass->input_count; j++) {
++         if (!subpass->input_attachments[j].patch_input_gmem)
++            continue;
++         uint32_t a = subpass->input_attachments[j].attachment;
++         if (a < pass->attachment_count)
++            pass->sysmem_bandwidth_per_pixel += pass->attachments[a].cpp;
++      }
++   }
+ }
+ 
+ static void
+@@ -1391,7 +1412,7 @@ tu_CreateRenderPass2(VkDevice _device,
+    tu_render_pass_check_ib2_skip(pass);
+    tu_render_pass_cond_config(device, pass);
+    tu_render_pass_gmem_config(pass, device->physical_device);
+-   tu_render_pass_bandwidth_config(pass);
++   tu_render_pass_bandwidth_config(pass, device->physical_device);
+    tu_render_pass_calc_views(pass);
+ 
+    for (unsigned i = 0; i < pCreateInfo->dependencyCount; ++i) {
+@@ -1903,7 +1924,7 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
+    tu_render_pass_check_ib2_skip(pass);
+    tu_render_pass_cond_config(device, pass);
+    tu_render_pass_gmem_config(pass, device->physical_device);
+-   tu_render_pass_bandwidth_config(pass);
++   tu_render_pass_bandwidth_config(pass, device->physical_device);
+    tu_render_pass_calc_views(pass);
+ }
+ 

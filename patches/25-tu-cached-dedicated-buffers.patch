@@ -1,0 +1,76 @@
+From: Turnip Duo
+Subject: tu: promote large dedicated coherent allocations to IO-coherent cached memory
+
+When the kernel/GPU supports hardware IO-coherent writeback memory
+(has_cached_coherent_memory, verified on Adreno 722 via KGSL
+KGSL_MEMFLAGS_IOCOHERENT | KGSL_CACHEMODE_WRITEBACK), promote dedicated
+(VkMemoryDedicatedAllocateInfo) non-shareable, non-WSI, non-replayable
+HOST_VISIBLE | HOST_COHERENT allocations >= 64 KiB to HOST_CACHED.
+
+This accelerates CPU staging/buffer writes and enables coherent system-cache
+accesses on dedicated allocations while leaving swapchains, DMA-BUF exports,
+capture/replay VAs, and generic shared allocator pools unchanged. Can be
+disabled at runtime via TU_NO_CACHED_DEDICATED=1.
+---
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index d735338..42175e8 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -3788,6 +3788,9 @@ tu_AllocateMemory(VkDevice _device,
+    const VkImportMemoryFdInfoKHR *fd_info =
+       vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
+ 
++   const VkMemoryDedicatedAllocateInfo *dedicate_info =
++      vk_find_struct_const(pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
++
+    const uint64_t alignment = mem->vk.alignment;
+ 
+    if (fd_info && fd_info->handleType) {
+@@ -3848,6 +3851,38 @@ tu_AllocateMemory(VkDevice _device,
+       VkMemoryPropertyFlags mem_property =
+          device->physical_device->memory.types[pAllocateInfo->memoryTypeIndex];
+ 
++      /* On devices with hardware IO-coherent writeback memory (e.g. Adreno 722
++       * via KGSL IOCOHERENT|WRITEBACK), promote large dedicated non-export,
++       * non-WSI, non-replayable HOST_VISIBLE|HOST_COHERENT allocations to
++       * HOST_CACHED. This speeds up CPU writes/reads and routes GPU traffic
++       * through the coherent system cache without disturbing shared VMA pools.
++       */
++      static int no_cached_dedicated = -1;
++      if (unlikely(no_cached_dedicated < 0))
++         no_cached_dedicated = debug_get_bool_option("TU_NO_CACHED_DEDICATED", false) ? 1 : 0;
++
++      const VkMemoryPropertyFlags uncached_coherent_mask =
++         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
++         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
++         VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++      const VkMemoryPropertyFlags uncached_coherent_match =
++         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
++         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++
++      if (!no_cached_dedicated &&
++          device->physical_device->has_cached_coherent_memory &&
++          dedicate_info != NULL &&
++          (dedicate_info->buffer != VK_NULL_HANDLE ||
++           dedicate_info->image != VK_NULL_HANDLE) &&
++          pAllocateInfo->allocationSize >= 64 * 1024 &&
++          !(alloc_flags & (TU_BO_ALLOC_SHAREABLE | TU_BO_ALLOC_IMPLICIT_SYNC |
++                           TU_BO_ALLOC_REPLAYABLE)) &&
++          (mem_property & uncached_coherent_mask) == uncached_coherent_match) {
++         mem_property |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++      }
++
+       result = _tu_init_memory(device, mem, mem_property, alloc_flags,
+                                pAllocateInfo->allocationSize, alignment,
+                                client_address,
+@@ -3865,8 +3900,6 @@ tu_AllocateMemory(VkDevice _device,
+       return result;
+    }
+ 
+-   const VkMemoryDedicatedAllocateInfo *dedicate_info =
+-      vk_find_struct_const(pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
+    if (dedicate_info) {
+       mem->image = tu_image_from_handle(dedicate_info->image);
+    } else {

@@ -1,0 +1,136 @@
+From: Turnip Duo
+Subject: tu/suballoc: use 4-slot best-fit BO recycling pool and in-place active BO rewind
+
+Upstream tu_suballocator caches only a single freed BO, causing repeated KGSL
+GPUMEM_ALLOC_ID/FREE_ID + mmap/munmap syscalls whenever 2-3 frames are in
+flight across autotune, visibility-stream, profiling, event, and pipeline
+suballocators. It also evicts its cached BO whenever a single oversized
+allocation arrives.
+
+Expand the cache to a bounded 4-slot best-fit pool (capping cached BOs at
+4x default_size to bound peak memory), and rewind the active BO in place when
+all prior suballocations from it have already been freed (refcnt == 1).
+---
+diff --git a/src/freedreno/vulkan/tu_suballoc.cc b/src/freedreno/vulkan/tu_suballoc.cc
+index 81eadc8..56d415a 100644
+--- a/src/freedreno/vulkan/tu_suballoc.cc
++++ b/src/freedreno/vulkan/tu_suballoc.cc
+@@ -35,7 +35,8 @@ tu_bo_suballocator_init(struct tu_suballocator *suballoc,
+    suballoc->default_size = default_size;
+    suballoc->flags = flags;
+    suballoc->bo = NULL;
+-   suballoc->cached_bo = NULL;
++   memset(suballoc->cached_bos, 0, sizeof(suballoc->cached_bos));
++   suballoc->cached_bo_count = 0;
+    suballoc->name = name;
+ }
+ 
+@@ -44,8 +45,9 @@ tu_bo_suballocator_finish(struct tu_suballocator *suballoc)
+ {
+    if (suballoc->bo)
+       tu_bo_finish(suballoc->dev, suballoc->bo);
+-   if (suballoc->cached_bo)
+-      tu_bo_finish(suballoc->dev, suballoc->cached_bo);
++   for (uint32_t i = 0; i < suballoc->cached_bo_count; i++)
++      tu_bo_finish(suballoc->dev, suballoc->cached_bos[i]);
++   suballoc->cached_bo_count = 0;
+ }
+ 
+ VkResult
+@@ -53,6 +55,7 @@ tu_suballoc_bo_alloc(struct tu_suballoc_bo *suballoc_bo,
+                      struct tu_suballocator *suballoc,
+                      uint32_t size, uint32_t alignment)
+ {
++   uint32_t alloc_size = MAX2(size, suballoc->default_size);
+    struct tu_bo *bo = suballoc->bo;
+    if (bo) {
+       uint32_t offset = align(suballoc->next_offset, alignment);
+@@ -63,21 +66,43 @@ tu_suballoc_bo_alloc(struct tu_suballoc_bo *suballoc_bo,
+ 
+          suballoc->next_offset = offset + size;
+          return VK_SUCCESS;
++      } else if (p_atomic_read(&bo->refcnt) == 1 && alloc_size <= bo->size) {
++         /* All prior suballocations from the active BO have been freed; rewind
++          * and reuse it in place without any kernel allocation or mmap.
++          */
++         suballoc_bo->bo = tu_bo_get_ref(bo);
++         suballoc_bo->iova = bo->iova;
++         suballoc_bo->size = size;
++         suballoc->next_offset = size;
++         return VK_SUCCESS;
+       } else {
+-         tu_bo_finish(suballoc->dev, bo);
++         if (p_atomic_read(&bo->refcnt) == 1 &&
++             suballoc->cached_bo_count < TU_SUBALLOC_CACHE_SIZE &&
++             bo->size <= static_cast<uint64_t>(suballoc->default_size) * 4u) {
++            suballoc->cached_bos[suballoc->cached_bo_count++] = bo;
++         } else {
++            tu_bo_finish(suballoc->dev, bo);
++         }
+          suballoc->bo = NULL;
+       }
+    }
+ 
+-   uint32_t alloc_size = MAX2(size, suballoc->default_size);
+-
+-   /* Reuse a recycled suballoc BO if we have one and it's big enough, otherwise free it. */
+-   if (suballoc->cached_bo) {
+-      if (alloc_size <= suballoc->cached_bo->size)
+-         suballoc->bo = suballoc->cached_bo;
+-      else
+-         tu_bo_finish(suballoc->dev, suballoc->cached_bo);
+-      suballoc->cached_bo = NULL;
++   /* Reuse the smallest cached BO that fits alloc_size (best-fit), preserving
++    * smaller cached BOs instead of evicting them on one oversized request.
++    */
++   int best_idx = -1;
++   for (uint32_t i = 0; i < suballoc->cached_bo_count; i++) {
++      struct tu_bo *cand = suballoc->cached_bos[i];
++      if (alloc_size <= cand->size &&
++          (best_idx < 0 || cand->size < suballoc->cached_bos[best_idx]->size)) {
++         best_idx = static_cast<int>(i);
++      }
++   }
++   if (best_idx >= 0) {
++      suballoc->bo = suballoc->cached_bos[best_idx];
++      suballoc->cached_bos[best_idx] =
++         suballoc->cached_bos[--suballoc->cached_bo_count];
++      suballoc->cached_bos[suballoc->cached_bo_count] = NULL;
+    }
+ 
+    /* Allocate the new BO if we didn't have one cached. */
+@@ -110,11 +135,13 @@ tu_suballoc_bo_free(struct tu_suballocator *suballoc, struct tu_suballoc_bo *bo)
+    if (!bo->bo)
+       return;
+ 
+-   /* If we we held the last reference to this BO, so just move it to the
+-    * suballocator for the next time we need to allocate.
++   /* If we held the last reference to this BO and it isn't oversized, return
++    * it to the recycling pool for reuse without KGSL alloc/mmap syscalls.
+     */
+-   if (p_atomic_read(&bo->bo->refcnt) == 1 && !suballoc->cached_bo) {
+-      suballoc->cached_bo = bo->bo;
++   if (p_atomic_read(&bo->bo->refcnt) == 1 &&
++       suballoc->cached_bo_count < TU_SUBALLOC_CACHE_SIZE &&
++       bo->bo->size <= static_cast<uint64_t>(suballoc->default_size) * 4u) {
++      suballoc->cached_bos[suballoc->cached_bo_count++] = bo->bo;
+       return;
+    }
+ 
+diff --git a/src/freedreno/vulkan/tu_suballoc.h b/src/freedreno/vulkan/tu_suballoc.h
+index 0c82d0b..cc2fbf7 100644
+--- a/src/freedreno/vulkan/tu_suballoc.h
++++ b/src/freedreno/vulkan/tu_suballoc.h
+@@ -26,8 +26,10 @@ struct tu_suballocator
+    struct tu_bo *bo;
+    uint32_t next_offset;
+ 
+-   /** Optional BO cached for recycling as the next suballoc->bo, instead of having to allocate one. */
+-   struct tu_bo *cached_bo;
++   /** Small pool of recycled BOs to avoid KGSL alloc/mmap thrashing across frames in flight. */
++#define TU_SUBALLOC_CACHE_SIZE 4
++   struct tu_bo *cached_bos[TU_SUBALLOC_CACHE_SIZE];
++   uint32_t cached_bo_count;
+ 
+    const char *name;
+ };
