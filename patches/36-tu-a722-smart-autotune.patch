@@ -1,5 +1,5 @@
 From: Turnip Duo
-Subject: tu/autotune: A722-calibrated small-GMEM autotuner with occlusion/barrier SYSMEM guards, EMA reset, tile-scaled binning cost, and UCHE tiny-pass skip
+Subject: tu/autotune: A722-calibrated small-GMEM autotuner with occlusion/barrier SYSMEM guards, LOAD_OP_LOAD fast-skip, EMA reset, and UCHE tiny-pass skip
 
 Hardware-calibrated small-GMEM (<= 1 MiB) autotuner for Adreno 722:
 1. tu_pass.cc (tu_render_pass_bandwidth_config):
@@ -8,18 +8,18 @@ Hardware-calibrated small-GMEM (<= 1 MiB) autotuner for Adreno 722:
 2. tu_autotune.cc / tu_cmd_buffer.{h,cc} / tu_query_pool.cc:
    - Fix upstream PROFILED warmup tie-break (<= instead of <).
    - Fast-skip UCHE L2-resident tiny passes (<= 128x128, non-MSAA, single-subpass)
-     directly to SYSMEM with zero autotune hash/BO/ZPASS_DONE overhead, and gate
-     small-draw (1-4 draws) GMEM tuning on > 256x256 (always tuning deferred
-     input attachments and transient MSAA resolves).
-   - Guard 1 MiB GMEM (tile_count > 4) against per-tile ZPASS_DONE + CCU_CLEAN_DEPTH
-     replay explosion on occlusion queries and per-tile CACHE_INVALIDATE + WFI
-     replay explosion on a7xx_gen1 (!has_subpass_fence) in-pass pipeline barriers,
-     while keeping multi-subpass deferred G-Buffer and light transient MSAA passes
-     on-chip in GMEM.
+     and tiny LOAD_OP_LOAD split passes (1-4 draws, sysmem_bandwidth_per_pixel == 0,
+     non-MSAA, single-subpass) directly to SYSMEM with zero autotune hash/mutex/
+     ZPASS_DONE BO overhead, while keeping LOAD_OP_CLEAR 1-4 draw passes, heavy
+     LOAD_OP_LOAD passes (>= 5 draws), deferred input attachments, and transient
+     MSAA resolves tuned for GMEM.
+   - Guard 1 MiB GMEM against per-tile ZPASS_DONE + CCU_CLEAN_DEPTH replay
+     explosion on occlusion queries (512 KiB/tile/query) and per-tile
+     CACHE_INVALIDATE + WFI replay explosion on a7xx_gen1 (!has_subpass_fence)
+     in-pass pipeline barriers (448 KiB/tile/barrier), while keeping heavy
+     overdraw, multi-subpass deferred G-Buffer, and transient MSAA passes in GMEM.
    - Guard 1 MiB GMEM against multi-bin tile explosion (> 64 / > 128 tiles) and
-     scale per-draw binning overhead with tile_count (4096 + tile_count * 2048 B/draw)
-     so high-batch small-viewport passes stay on SYSMEM while heavy overdraw, HDR,
-     Switch MRT, and 3DS 4x Dual-Screen passes run in GMEM.
+     scale per-draw binning overhead with tile_count (4096 + tile_count * 2048 B/draw).
    - Scene- and coverage-aware ZPASS_DONE throttle (opt-out TU_AUTOTUNE_ALWAYS_SAMPLE=1):
      in steady-state GMEM mode after >= 6 updates, sample per-tile ZPASS_DONE
      1 out of every 4 frames (eliminating 75% of per-tile ZPASS_DONE syncs).
@@ -29,7 +29,7 @@ Hardware-calibrated small-GMEM (<= 1 MiB) autotuner for Adreno 722:
    - Preserve all explicit overrides (TU_AUTOTUNE_ALGO, drirc, TU_DEBUG).
 ---
 diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
-index ce8927f..c805f98 100644
+index ce8927f..b04f8b1 100644
 --- a/src/freedreno/vulkan/tu_autotune.cc
 +++ b/src/freedreno/vulkan/tu_autotune.cc
 @@ -1042,18 +1042,18 @@ struct tu_autotune::rp_history {
@@ -95,7 +95,7 @@ index ce8927f..c805f98 100644
 +      }
 +
 +      /* In steady-state GMEM mode, emit per-tile ZPASS_DONE GPU events 1 out of
-+       * every 8 frames once converged (>= 6 updates) to eliminate 87.5% of
++       * every 4 frames once converged (>= 6 updates) to eliminate 75% of
 +       * per-tile ZPASS_DONE sync overhead.
 +       * Never throttle SYSMEM passes (which only emit 1 ZPASS_DONE for the
 +       * whole pass). Whenever draw count, per-draw bandwidth profile, or render
@@ -224,7 +224,7 @@ index ce8927f..c805f98 100644
                 should_reset = true;
              } else {
                 if (should_reset) {
-@@ -1887,7 +2019,52 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+@@ -1887,7 +2019,53 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
      *
      * Note: If we detect a small RP to be latency sensitive, we enable the autotuner for it anyway.
      */
@@ -266,6 +266,7 @@ index ce8927f..c805f98 100644
 +      if (has_gmem_input_att || has_transient_msaa_resolve) {
 +         tune_small_a722 = true;
 +      } else if (pass_pixel_count > 256u * 256u &&
++                 pass->sysmem_bandwidth_per_pixel > 0u &&
 +                 (pass->gmem_bandwidth_per_pixel < pass->sysmem_bandwidth_per_pixel ||
 +                  rp_state->drawcall_bandwidth_per_sample_sum >=
 +                     MAX2(pass->gmem_bandwidth_per_pixel, 4u) * 2u)) {
@@ -278,7 +279,7 @@ index ce8927f..c805f98 100644
                            (!latency_info || !latency_info->seen_latency_spike);
  
     if (!enabled)
-@@ -1928,6 +2105,24 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+@@ -1928,6 +2106,24 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
        return forced(early_return_reason, *early_return_mode);
     }
  
@@ -303,7 +304,7 @@ index ce8927f..c805f98 100644
     rp_key key(0);
     if (key_opt)
        key = *key_opt;
-@@ -1955,6 +2150,19 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+@@ -1955,6 +2151,19 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
           history.preempt_optimize.mark_as_latency_sensitive();
        }
     }
@@ -323,7 +324,7 @@ index ce8927f..c805f98 100644
     *rp_ctx = cb_ctx.attach_rp_entry(device, std::move(history_handle), config, rp_state->drawcall_count);
  
     if (config.test(mod_flag::PREEMPT_OPTIMIZE) && history.preempt_optimize.is_latency_sensitive()) {
-@@ -1975,7 +2183,9 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+@@ -1975,7 +2184,9 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
        return history.profiled.get_optimal_mode(history);
  
     if (config.is_enabled(algorithm::BANDWIDTH))

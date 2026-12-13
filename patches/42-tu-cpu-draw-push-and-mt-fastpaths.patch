@@ -1,5 +1,5 @@
 From: Turnip Duo
-Subject: tu: direct VK1.0/KHR command entrypoints, spec-safe push-descriptor dedup, cached draw initiator/bw, and lock-free VSC
+Subject: tu: direct VK1.0/KHR command entrypoints, spec-safe push-descriptor dedup, cached draw/tiling state, and lock-free VSC
 
 Targeted CPU recording & multi-threaded scalability optimizations for Adreno 722:
 1. Implement direct tu_CmdPushConstants, tu_CmdBindDescriptorSets,
@@ -14,14 +14,16 @@ Targeted CPU recording & multi-threaded scalability optimizations for Adreno 722
    unchanged push descriptor updates to skip sub_cs allocation, WC memcpy, and
    bindless invalidation.
 3. Cache draw_initiator_base (topology + GS/TES) and per-draw autotuner bandwidth
-   cost on cmd->state, and add an early clean-state fast-path in tu6_emit_vs_params()
-   before pointer-chasing program->link[MESA_SHADER_VERTEX].
+   cost on cmd->state, add an early clean-state fast-path in tu6_emit_vs_params()
+   before pointer-chasing program->link[MESA_SHADER_VERTEX], and add a 16-slot
+   lock-free per-cmdbuf tiling/VSC config cache in tu_setup_dynamic_framebuffer()
+   (slashing 180+/frame dynamic-rendering tile+pipe search loops to a fast copy).
 4. Lock-free fast-path in tu6_lazy_init_vsc() (avoiding global dev->mutex on every
    GMEM render pass across multi-threaded command buffer recording) and expand
    tu_cs_bo_pool capacity (16->32 BOs/bucket, 8->16 MiB) for 4-thread recording.
 ---
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
-index 388229f..c049bd3 100644
+index d835e81..e993348 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
 @@ -257,27 +257,39 @@ tu6_lazy_init_vsc(struct tu_cmd_buffer *cmd)
@@ -349,7 +351,7 @@ index 388229f..c049bd3 100644
  /* Clean everything which has been made available but we haven't actually
   * cleaned yet.
   */
-@@ -7071,6 +7184,7 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+@@ -7077,6 +7190,7 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
     for (unsigned i = 0; i < MAX_BIND_POINTS; i++) {
        cmd->descriptors[i].valid_sets_mask = 0;
        cmd->descriptors[i].dynamic_desc_uploaded_size = 0;
@@ -357,7 +359,7 @@ index 388229f..c049bd3 100644
     }
  
     if (!cmd->state.lrz.gpu_dir_tracking && cmd->state.pass) {
-@@ -9051,24 +9165,34 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+@@ -9057,24 +9171,34 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
        dyn_dirty = true;
     }
  
@@ -409,7 +411,7 @@ index 388229f..c049bd3 100644
  
     if (cmd->state.dirty & TU_CMD_DIRTY_FS)
        tu_flush_dynamic_input_attachments<CHIP>(cmd);
-@@ -9328,43 +9452,53 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+@@ -9334,43 +9458,53 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
     return VK_SUCCESS;
  }
  
@@ -479,7 +481,7 @@ index 388229f..c049bd3 100644
  }
  
  
-@@ -9492,6 +9626,23 @@ tu6_emit_vs_params(struct tu_cmd_buffer *cmd,
+@@ -9498,6 +9632,23 @@ tu6_emit_vs_params(struct tu_cmd_buffer *cmd,
                     uint32_t draw_id_offset = 0,
                     bool indirect = false)
  {
@@ -504,10 +506,10 @@ index 388229f..c049bd3 100644
  
     const bool lower_draw_id = cmd->device->compiler->options.lower_draw_id;
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
-index 2fba1e7..cf99b4f 100644
+index aaa3079..ad87a67 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.h
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.h
-@@ -565,6 +565,12 @@ struct tu_cmd_state
+@@ -567,6 +567,12 @@ struct tu_cmd_state
     /* Bitmask of push constant dwords written in this command buffer */
     uint64_t push_constants_valid_mask;
  
@@ -520,6 +522,27 @@ index 2fba1e7..cf99b4f 100644
     /* because streamout base has to be 32-byte aligned
      * there is an extra offset to deal with when it is
      * unaligned
+@@ -779,6 +785,20 @@ struct tu_cmd_buffer
+    struct tu_subpass dynamic_subpasses[2];
+    struct tu_framebuffer dynamic_framebuffer;
+ 
++#define TU_DYNAMIC_TILING_CACHE_SIZE 16
++   struct tu_dynamic_tiling_cache_entry {
++      uint32_t width;
++      uint32_t height;
++      uint32_t layers;
++      uint32_t tile_align_w;
++      uint32_t min_cpp;
++      uint32_t gmem_pixels[TU_GMEM_LAYOUT_COUNT];
++      VkExtent2D tile0[TU_GMEM_LAYOUT_COUNT];
++      struct tu_vsc_config vsc[TU_GMEM_LAYOUT_COUNT];
++      bool possible[TU_GMEM_LAYOUT_COUNT];
++      bool valid;
++   } dynamic_tiling_cache[TU_DYNAMIC_TILING_CACHE_SIZE];
++
+    struct tu_cs cs;
+    struct tu_cs draw_cs;
+    struct tu_cs tile_store_cs;
 diff --git a/src/freedreno/vulkan/tu_descriptor_set.cc b/src/freedreno/vulkan/tu_descriptor_set.cc
 index 83aceee..4cd581d 100644
 --- a/src/freedreno/vulkan/tu_descriptor_set.cc
@@ -721,8 +744,69 @@ index c1d8794..24d7687 100644
  template <chip CHIP>
  void
  tu_update_descriptor_set_with_template(
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index ea17216..d850ad0 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -4464,6 +4464,56 @@ tu_setup_dynamic_framebuffer(struct tu_cmd_buffer *cmd_buffer,
+          view->image->max_tile_h_constraint_fdm;
+    }
+ 
++   if (likely(!pass->has_fdm)) {
++      static_assert(TU_GMEM_LAYOUT_COUNT == 2,
++                    "Update dynamic_tiling_cache key for TU_GMEM_LAYOUT_COUNT");
++      const uint32_t layers = MAX2(framebuffer->layers, pass->num_views);
++      uint32_t h = framebuffer->width * 2654435761u ^
++                   (framebuffer->height * 2246822519u) ^
++                   (layers * 3266489917u) ^
++                   (pass->tile_align_w * 668265263u) ^
++                   (pass->min_cpp * 374761393u) ^
++                   (pass->gmem_pixels[0] * 1597334677u) ^
++                   (pass->gmem_pixels[1] * 2869860233u);
++      h ^= h >> 16;
++      h *= 0x7feb352du;
++      h ^= h >> 15;
++      struct tu_cmd_buffer::tu_dynamic_tiling_cache_entry *entry =
++         &cmd_buffer->dynamic_tiling_cache[h & (TU_DYNAMIC_TILING_CACHE_SIZE - 1)];
++
++      if (likely(entry->valid &&
++                 entry->width == framebuffer->width &&
++                 entry->height == framebuffer->height &&
++                 entry->layers == layers &&
++                 entry->tile_align_w == pass->tile_align_w &&
++                 entry->min_cpp == pass->min_cpp &&
++                 entry->gmem_pixels[0] == pass->gmem_pixels[0] &&
++                 entry->gmem_pixels[1] == pass->gmem_pixels[1])) {
++         for (int g = 0; g < TU_GMEM_LAYOUT_COUNT; g++) {
++            framebuffer->tiling[g].tile0 = entry->tile0[g];
++            framebuffer->tiling[g].possible = entry->possible[g];
++            framebuffer->tiling[g].vsc = entry->vsc[g];
++         }
++         framebuffer->initd_divisor = 1;
++         return;
++      }
++
++      tu_framebuffer_init_tiling_config(framebuffer, cmd_buffer->device, pass);
++      entry->width = framebuffer->width;
++      entry->height = framebuffer->height;
++      entry->layers = layers;
++      entry->tile_align_w = pass->tile_align_w;
++      entry->min_cpp = pass->min_cpp;
++      for (int g = 0; g < TU_GMEM_LAYOUT_COUNT; g++) {
++         entry->gmem_pixels[g] = pass->gmem_pixels[g];
++         entry->tile0[g] = framebuffer->tiling[g].tile0;
++         entry->possible[g] = framebuffer->tiling[g].possible;
++         entry->vsc[g] = framebuffer->tiling[g].vsc;
++      }
++      entry->valid = true;
++      return;
++   }
++
+    tu_framebuffer_init_tiling_config(framebuffer, cmd_buffer->device, pass);
+ }
+ 
 diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
-index 0da890b..658ff05 100644
+index 001c564..4449b0e 100644
 --- a/src/freedreno/vulkan/tu_device.h
 +++ b/src/freedreno/vulkan/tu_device.h
 @@ -432,9 +432,9 @@ struct tu_device

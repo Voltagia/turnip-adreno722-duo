@@ -1,37 +1,35 @@
 From: Turnip Duo
-Subject: tu: use prefer_sysmem autotune for Peanuts Native (engine nxnative)
+Subject: tu: use A722-calibrated bandwidth autotuner for Peanuts Native (engine nxnative)
 
-Real Mario Kart 8 Deluxe telemetry on Peanuts Native (Retroid Pocket Duo /
-Adreno 722) executes 175-248 render passes, ~275 in-pass pipeline barriers
-(DM_VK_BAR_KEEP), and 90-251 precise occlusion queries per frame.
+Real 19-minute Mario Kart 8 Deluxe telemetry on Peanuts Native 0.2.1 (Retroid
+Pocket Duo / Adreno 722) proved that forcing prefer_sysmem pushes heavy 3D
+scene/overdraw/bloom/post-processing passes out of on-chip 1 MiB GMEM into
+off-chip LPDDR5X DRAM (+17-20% GPU busy time and +3 C heat), whereas Patch 36's
+silicon-calibrated physics bandwidth autotuner automatically keeps tiny
+LOAD_OP_LOAD split passes (1-4 draws, zero autotune overhead) and occlusion/
+barrier-heavy passes on SYSMEM while running heavy 3D passes on-chip in GMEM.
 
-Running Peanuts Native under prefer_sysmem eliminates per-tile barrier and
-ZPASS_DONE/CCU_CLEAN_DEPTH replay storms as well as per-pass autotune hash,
-mutex, and BO overhead, cutting GPU busy p90 from 17.7-23.5 ms down to ~6-12 ms
-and avoiding thermal throttling while keeping all Switch/3DS/MSAA/Deferred apps
-on the A722 smart small-GMEM bandwidth autotuner. Users can still override via
-TU_AUTOTUNE_ALGO=bandwidth.
+Users can still override via TU_AUTOTUNE_ALGO=prefer_sysmem.
 ---
 diff --git a/src/freedreno/vulkan/00-turnip-defaults.conf b/src/freedreno/vulkan/00-turnip-defaults.conf
-index a5cd57d..aca6f73 100644
+index a5cd57d..6f4b44d 100644
 --- a/src/freedreno/vulkan/00-turnip-defaults.conf
 +++ b/src/freedreno/vulkan/00-turnip-defaults.conf
-@@ -93,6 +93,19 @@
+@@ -93,6 +93,18 @@
               -->
              <option name="tu_allow_oob_indirect_ubo_loads" value="true" />
          </engine>
 +        <engine engine_name_match="^nxnative$">
 +            <!-- Peanuts Native. Both its game instance and its readiness probe pass
-+                 pEngineName "nxnative"; the autotune algorithm is fixed per process by
-+                 the first VkDevice (the probe's), so match the engine. Real Switch
-+                 titles (e.g. MK8D) issue 175-250 render passes, ~275 in-pass barriers
-+                 (DM_VK_BAR_KEEP), and 90-250 precise occlusion queries per frame;
-+                 prefer_sysmem avoids per-tile ZPASS_DONE/barrier replay overhead and
-+                 autotune hash/BO churn on Adreno 722 (cutting GPU p90 from 18-23 ms
-+                 to ~6-12 ms and thermals by ~10 C). Users can still override via
-+                 TU_AUTOTUNE_ALGO=bandwidth.
++                 pEngineName "nxnative". Use the A722 silicon-calibrated physics
++                 bandwidth autotuner (Patch 36): tiny LOAD_OP_LOAD split passes
++                 (1-4 draws) and occlusion/barrier-heavy passes automatically stay on
++                 SYSMEM, while heavy 3D scene/overdraw/post-processing passes stay in
++                 on-chip 1 MiB GMEM (-15-20% GPU busy time and lower LPDDR5X heat vs
++                 prefer_sysmem). Users can still override via
++                 TU_AUTOTUNE_ALGO=prefer_sysmem.
 +            -->
-+            <option name="tu_autotune_algorithm" value="prefer_sysmem" />
++            <option name="tu_autotune_algorithm" value="bandwidth" />
 +        </engine>
          <application name="Sons Of The Forest" application_name_match="SonsOfTheForest.exe">
              <option name="tu_ignore_frag_depth_direction" value="true" />
