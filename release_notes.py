@@ -328,7 +328,7 @@ def main():
     add("## Notes")
     add("- Graphics issues may still occur depending on the game or emulator.")
     add("- Performance and compatibility vary by device, firmware, emulator version, and game.")
-    add("- Recommended memory mode: **sysmem** (`TU_DEBUG=sysmem`).")
+    add("- Recommended memory mode: **default** (A722 smart small-GMEM hybrid autotuner; no `TU_DEBUG` override needed).")
     add("- Experimental build.")
     if glibc:
         add("- The `.tzst` is a glibc build with X11 presentation, for Winlator and similar"
