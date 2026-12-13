@@ -1,0 +1,270 @@
+From: Turnip Duo <turnip-duo@local>
+Subject: [PATCH] tu: fast GPL LTO cache probes (cached NIR hash + lazy clone) and lazy FDM patchpoints_ctx
+
+1. GPL LTO cache probes (VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT +
+   FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) previously called nir_shader_clone()
+   and nir_serialize() + full BLAKE3 on every stage *before* checking the
+   pipeline cache (~2.7 ms/miss on Cortex-A720; 176 ms across 66 misses in
+   MK8D). Cache each library stage's 32-byte NIR BLAKE3 digest once on
+   tu_graphics_lib_pipeline, defer nir_shader_clone() until compilation is
+   actually required, and unref any partially-cached shaders before returning
+   VK_PIPELINE_COMPILE_REQUIRED (fixing a shader/BO refcount leak).
+
+2. Lazily allocate cmd->patchpoints_ctx inside _tu_create_fdm_bin_patchpoint()
+   only when FDM patchpoints are actually emitted, eliminating per-renderpass
+   ralloc_context(NULL)/ralloc_free() heap churn on all non-FDM passes (~4,380
+   alloc+free pairs/sec in MK8D).
+---
+--- a/src/freedreno/vulkan/tu_pipeline.h
++++ b/src/freedreno/vulkan/tu_pipeline.h
+@@ -250,6 +250,8 @@
+    struct {
+       nir_shader *nir;
+       struct tu_shader_key key;
++      unsigned char nir_blake3[BLAKE3_KEY_LEN];
++      bool has_nir_blake3;
+    } shaders[MESA_SHADER_FRAGMENT + 1];
+ 
+    /* Used to stitch together an overall layout for the final pipeline. */
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -1548,19 +1548,29 @@
+ }
+ 
+ static void
++tu_hash_nir(const nir_shader *nir, unsigned char hash[BLAKE3_KEY_LEN])
++{
++   struct blob blob;
++   blob_init(&blob);
++   nir_serialize(&blob, nir, true);
++   _mesa_blake3_compute(blob.data, blob.size, hash);
++   blob_finish(&blob);
++}
++
++static void
+ tu_hash_stage(blake3_hasher *ctx,
+               VkPipelineCreateFlags2KHR pipeline_flags,
+               const VkPipelineShaderStageCreateInfo *stage,
+               const nir_shader *nir,
++              const unsigned char *nir_hash,
+               const struct tu_shader_key *key)
+ {
+-
+-   if (nir) {
+-      struct blob blob;
+-      blob_init(&blob);
+-      nir_serialize(&blob, nir, true);
+-      _mesa_blake3_update(ctx, blob.data, blob.size);
+-      blob_finish(&blob);
++   if (nir_hash) {
++      _mesa_blake3_update(ctx, nir_hash, BLAKE3_KEY_LEN);
++   } else if (nir) {
++      unsigned char h[BLAKE3_KEY_LEN];
++      tu_hash_nir(nir, h);
++      _mesa_blake3_update(ctx, h, sizeof(h));
+    } else {
+       unsigned char stage_hash[BLAKE3_KEY_LEN];
+       vk_pipeline_hash_shader_stage(pipeline_flags, stage, NULL, stage_hash);
+@@ -1573,7 +1583,8 @@
+ tu_hash_shaders(unsigned char *hash,
+                 VkPipelineCreateFlags2KHR pipeline_flags,
+                 const VkPipelineShaderStageCreateInfo **stages,
+-                nir_shader *const *nir,
++                const nir_shader *const *nir,
++                const unsigned char *const *nir_hashes,
+                 const struct tu_pipeline_layout *layout,
+                 const struct tu_shader_key *keys,
+                 VkGraphicsPipelineLibraryFlagsEXT state)
+@@ -1587,7 +1598,8 @@
+ 
+    for (int i = 0; i < MESA_SHADER_STAGES; ++i) {
+       if (stages[i] || nir[i]) {
+-         tu_hash_stage(&ctx, pipeline_flags, stages[i], nir[i], &keys[i]);
++         tu_hash_stage(&ctx, pipeline_flags, stages[i], nir[i],
++                       nir_hashes ? nir_hashes[i] : NULL, &keys[i]);
+       }
+    }
+    _mesa_blake3_update(&ctx, &state, sizeof(state));
+@@ -1610,7 +1622,7 @@
+    if (layout)
+       _mesa_blake3_update(&ctx, layout->blake3, sizeof(layout->blake3));
+ 
+-   tu_hash_stage(&ctx, pipeline_flags, stage, NULL, key);
++   tu_hash_stage(&ctx, pipeline_flags, stage, NULL, NULL, key);
+    enum ir3_shader_debug ir3_debug_key = ir3_shader_debug_hash_key();
+    _mesa_blake3_update(&ctx, &ir3_debug_key, sizeof(ir3_debug_key));
+ 
+@@ -1793,8 +1805,11 @@
+ 
+    /* Forward declare everything due to the goto usage */
+    nir_shader *nir[ARRAY_SIZE(stage_infos)] = { NULL };
++   const nir_shader *lib_nir[ARRAY_SIZE(stage_infos)] = { NULL };
++   const unsigned char *lib_nir_blake3[ARRAY_SIZE(stage_infos)] = { NULL };
+    struct tu_shader *shaders[ARRAY_SIZE(stage_infos)] = { NULL };
+    nir_shader *post_link_nir[ARRAY_SIZE(nir)] = { NULL };
++   const unsigned char *post_link_nir_blake3[ARRAY_SIZE(nir)] = { NULL };
+    char *nir_initial_disasm[ARRAY_SIZE(stage_infos)] = { NULL };
+    bool cache_hit = false;
+ 
+@@ -1896,9 +1911,10 @@
+ 
+          for (unsigned j = 0; j < ARRAY_SIZE(library->shaders); j++) {
+             if (library->shaders[j].nir) {
+-               assert(!nir[j]);
+-               nir[j] = nir_shader_clone(builder->mem_ctx,
+-                     library->shaders[j].nir);
++               assert(!lib_nir[j]);
++               lib_nir[j] = library->shaders[j].nir;
++               lib_nir_blake3[j] = library->shaders[j].has_nir_blake3 ?
++                  library->shaders[j].nir_blake3 : NULL;
+                keys[j] = library->shaders[j].key;
+                must_compile = true;
+             }
+@@ -1913,7 +1929,7 @@
+    if (builder->state &
+        VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT) {
+       for (int i = MESA_SHADER_VERTEX; i <= MESA_SHADER_GEOMETRY; i++) {
+-         if (nir[i] || stage_infos[i]) {
++         if (lib_nir[i] || stage_infos[i]) {
+             keys[i].multiview_mask =
+                builder->graphics_state.mv->view_mask;
+          }
+@@ -1921,7 +1937,7 @@
+ 
+       mesa_shader_stage last_pre_rast_stage = MESA_SHADER_VERTEX;
+       for (int i = MESA_SHADER_GEOMETRY; i >= MESA_SHADER_VERTEX; i--) {
+-         if (nir[i]) {
++         if (lib_nir[i]) {
+             last_pre_rast_stage = static_cast<mesa_shader_stage>(i);
+             break;
+          }
+@@ -1977,8 +1993,9 @@
+    }
+ 
+    unsigned char pipeline_blake3[BLAKE3_KEY_LEN];
+-   tu_hash_shaders(pipeline_blake3, builder->create_flags, stage_infos, nir,
+-                   &builder->layout, keys, builder->state);
++   tu_hash_shaders(pipeline_blake3, builder->create_flags, stage_infos,
++                   lib_nir, lib_nir_blake3, &builder->layout, keys,
++                   builder->state);
+ 
+    unsigned char nir_blake3[BLAKE3_KEY_LEN + 1];
+    memcpy(nir_blake3, pipeline_blake3, sizeof(pipeline_blake3));
+@@ -1993,7 +2010,7 @@
+ 
+       for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < ARRAY_SIZE(nir);
+            stage = static_cast<mesa_shader_stage>(stage + 1)) {
+-         if (stage_infos[stage] || nir[stage]) {
++         if (stage_infos[stage] || lib_nir[stage]) {
+             bool shader_application_cache_hit;
+             shader_blake3[BLAKE3_KEY_LEN] = static_cast<unsigned char>(stage);
+             shaders[stage] =
+@@ -2034,7 +2051,25 @@
+    if (!cache_hit) {
+       if (builder->create_flags &
+           VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR) {
+-         return VK_PIPELINE_COMPILE_REQUIRED;
++         for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
++              stage < ARRAY_SIZE(shaders);
++              stage = static_cast<mesa_shader_stage>(stage + 1)) {
++            if (shaders[stage])
++               vk_pipeline_cache_object_unref(&builder->device->vk,
++                                              &shaders[stage]->base);
++         }
++         result = VK_PIPELINE_COMPILE_REQUIRED;
++         goto fail;
++      }
++
++      /* Clone retained library NIR only when compilation is actually needed,
++       * avoiding multi-ms AST clones on cache hits and cache-only probes.
++       */
++      for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
++           stage < ARRAY_SIZE(nir);
++           stage = static_cast<mesa_shader_stage>(stage + 1)) {
++         if (lib_nir[stage])
++            nir[stage] = nir_shader_clone(builder->mem_ctx, lib_nir[stage]);
+       }
+ 
+       result = tu_compile_shaders(builder->device,
+@@ -2138,6 +2173,8 @@
+            stage = static_cast<mesa_shader_stage>(stage + 1)) {
+          if (!post_link_nir[stage] && library->shaders[stage].nir) {
+             post_link_nir[stage] = library->shaders[stage].nir;
++            post_link_nir_blake3[stage] = library->shaders[stage].has_nir_blake3 ?
++               library->shaders[stage].nir_blake3 : NULL;
+             keys[stage] = library->shaders[stage].key;
+          }
+ 
+@@ -2182,6 +2219,16 @@
+            stage = static_cast<mesa_shader_stage>(stage + 1)) {
+          library->shaders[stage].nir = post_link_nir[stage];
+          library->shaders[stage].key = keys[stage];
++         if (post_link_nir[stage]) {
++            if (post_link_nir_blake3[stage]) {
++               memcpy(library->shaders[stage].nir_blake3,
++                      post_link_nir_blake3[stage], BLAKE3_KEY_LEN);
++            } else {
++               tu_hash_nir(post_link_nir[stage],
++                           library->shaders[stage].nir_blake3);
++            }
++            library->shaders[stage].has_nir_blake3 = true;
++         }
+       }
+    }
+ 
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -1031,6 +1031,8 @@
+                               void *state,
+                               unsigned state_size)
+ {
++   if (unlikely(!cmd->patchpoints_ctx))
++      cmd->patchpoints_ctx = ralloc_context(NULL);
+    void *data = ralloc_size(cmd->patchpoints_ctx, state_size);
+    memcpy(data, state, state_size);
+    assert(cs->writeable);
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -4353,9 +4353,11 @@
+    cmd_buffer->state.dirty |= TU_CMD_DIRTY_LRZ;
+ 
+    /* Patchpoints have been executed */
+-   util_dynarray_clear(&cmd_buffer->fdm_bin_patchpoints);
+-   ralloc_free(cmd_buffer->patchpoints_ctx);
+-   cmd_buffer->patchpoints_ctx = NULL;
++   if (unlikely(cmd_buffer->patchpoints_ctx)) {
++      util_dynarray_clear(&cmd_buffer->fdm_bin_patchpoints);
++      ralloc_free(cmd_buffer->patchpoints_ctx);
++      cmd_buffer->patchpoints_ctx = NULL;
++   }
+ 
+    /* Discard RP trace contents */
+    u_trace_disable_event_range(cmd_buffer->trace_renderpass_start,
+@@ -4772,8 +4774,6 @@
+                                         cmd_buffer->state.subpass->color_count);
+          cmd_buffer->state.dirty |= TU_CMD_DIRTY_SUBPASS;
+ 
+-         cmd_buffer->patchpoints_ctx = ralloc_context(NULL);
+-
+          /* We can't set the gmem layout here, because the state.pass only has
+           * to be compatible (same formats/sample counts) with the primary's
+           * renderpass, rather than exactly equal.
+@@ -7747,8 +7747,6 @@
+                              pass, cmd->state.subpass);
+    tu_renderpass_begin(cmd);
+ 
+-   cmd->patchpoints_ctx = ralloc_context(NULL);
+-
+    tu_emit_subpass_begin<CHIP>(cmd);
+ }
+ TU_GENX(tu_CmdBeginRenderPass2);
+@@ -7996,9 +7994,6 @@
+    tu_fill_render_pass_state(&cmd->state.vk_rp,
+                              &cmd->state.vk_mv,
+                              cmd->state.pass, cmd->state.subpass);
+-
+-   if (!cmd->patchpoints_ctx)
+-      cmd->patchpoints_ctx = ralloc_context(NULL);
+ 
+    if (!resuming) {
+       tu_emit_subpass_begin<CHIP>(cmd);

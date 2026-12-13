@@ -86,7 +86,7 @@ jobs:
       env:
         GH_TOKEN: ${{ github.token }}
         INPUT_VERSION: ${{ inputs.version }}
-        MESA_REF: ${{ inputs.mesa_ref || 'cad5ef5553b83009f6e5c805011b653bd72a46db' }}
+        MESA_REF: ${{ inputs.mesa_ref || 'dbfb907dbf0dcc32f49434c7d4d1ba81876ad280' }}
         # Scheduled runs have no inputs: release the Android build only.
         DO_RELEASE: ${{ github.event_name == 'schedule' || inputs.release }}
         GLIBC: ${{ github.event_name != 'schedule' && inputs.glibc }}
