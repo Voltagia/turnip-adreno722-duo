@@ -1,0 +1,208 @@
+From: Turnip Duo
+Subject: tu: draw-state fast-path, differential pipeline emit, color-only LRZ/SYSMEM skip, and stencil LRZ guard
+
+Targeted directly at the top CPU & multi-renderpass GPU hotspots identified by
+on-device Clang PGO profiling on Retroid Pocket Duo (Adreno 722):
+1. Guard tu_emit_draw_state() (#4 hottest function, 2.36M hits) with the exact
+   dirty bitmask it consumes instead of ~TU_CMD_DIRTY_COMPUTE_DESC_SETS, and
+   test pipeline_draw_states before EMIT_STATE() bitset scans.
+2. Skip vk_cmd_set_dynamic_graphics_state() (#16 hottest function, 1.08M hits)
+   on pipeline switch when gfx_pipeline->dynamic_state.set is empty, and emit
+   differential CP_SET_DRAW_STATE packets skipping unchanged program/dynamic
+   groups (cutting draw_cs command traffic >50% across shader/material switches).
+3. Skip redundant FD_LRZ_FLUSH on color-only render passes with no depth/LRZ
+   attachment and skip CLEAR_RENDER_RESOURCE in tu6_sysmem_render_end() when
+   concurrent binning is disabled.
+4. Only call tu_lrz_disable_write_for_rp("Stencil may kill fragments") when
+   z_write_enable is true so read-only depth stencil draws do not permanently
+   kill LRZ writes for subsequent opaque draws in the same render pass.
+---
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 8963eea..ddde0e9 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -3534,9 +3534,10 @@ tu6_sysmem_render_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+    tu_lrz_sysmem_end<CHIP>(cmd, cs);
+ 
+    /* Clear the resource list for any LRZ resources we emitted at the
+-    * beginning.
++    * beginning (CP_RESOURCE_LIST is only emitted when CB is active).
+     */
+-   if (CHIP >= A7XX) {
++   if (CHIP >= A7XX &&
++       cmd->device->instance->drirc.perf.allow_concurrent_binning) {
+       tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 4);
+       tu_cs_emit(cs, CP_EVENT_WRITE7_0_EVENT(DUMMY_EVENT) |
+                      CP_EVENT_WRITE7_0_CLEAR_RENDER_RESOURCE |
+@@ -5930,8 +5931,9 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
+                  cmd->vk.dynamic_graphics_state.set,
+                  pipeline->static_state_mask);
+ 
+-   vk_cmd_set_dynamic_graphics_state(&cmd->vk,
+-                                     &gfx_pipeline->dynamic_state);
++   if (!BITSET_IS_EMPTY(gfx_pipeline->dynamic_state.set))
++      vk_cmd_set_dynamic_graphics_state(&cmd->vk,
++                                        &gfx_pipeline->dynamic_state);
+    cmd->state.program = &pipeline->program;
+ 
+    cmd->state.load_state = pipeline->load_state;
+@@ -5981,21 +5983,70 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
+     */
+    if (!(cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE)) {
+       struct tu_cs *cs = &cmd->draw_cs;
++      const struct tu_pipeline *prev = cmd->state.bound_gfx_pipeline;
++      auto ds_eq = [](struct tu_draw_state a, struct tu_draw_state b) {
++         return a.size == b.size && (a.size == 0 || a.iova == b.iova);
++      };
+ 
+-      tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3 * (10 + util_bitcount(set_state_mask)));
+-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_PROGRAM_CONFIG, pipeline->program.config_state);
+-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS, pipeline->program.vs_state);
+-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS_BINNING, pipeline->program.vs_binning_state);
+-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_HS, pipeline->program.hs_state);
+-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DS, pipeline->program.ds_state);
+-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_GS, pipeline->program.gs_state);
+-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_GS_BINNING, pipeline->program.gs_binning_state);
+-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_FS, pipeline->program.fs_state);
+-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VPC, pipeline->program.vpc_state);
+-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_PRIM_MODE_GMEM, pipeline->prim_order.state_gmem);
++      if (prev != NULL &&
++          cmd->state.pass != NULL &&
++          cmd->state.pass == cmd->state.bound_gfx_pass &&
++          cmd->state.subpass == cmd->state.bound_gfx_subpass) {
++         /* Differential CP_SET_DRAW_STATE emission: skip program and static
++          * dynamic state groups whose {size, iova} are identical to what is
++          * already live in the GPU draw-state table.
++          */
++         uint32_t prog_mask = 0;
++         if (!ds_eq(prev->program.config_state, pipeline->program.config_state)) prog_mask |= 1u << 0;
++         if (!ds_eq(prev->program.vs_state, pipeline->program.vs_state)) prog_mask |= 1u << 1;
++         if (!ds_eq(prev->program.vs_binning_state, pipeline->program.vs_binning_state)) prog_mask |= 1u << 2;
++         if (!ds_eq(prev->program.hs_state, pipeline->program.hs_state)) prog_mask |= 1u << 3;
++         if (!ds_eq(prev->program.ds_state, pipeline->program.ds_state)) prog_mask |= 1u << 4;
++         if (!ds_eq(prev->program.gs_state, pipeline->program.gs_state)) prog_mask |= 1u << 5;
++         if (!ds_eq(prev->program.gs_binning_state, pipeline->program.gs_binning_state)) prog_mask |= 1u << 6;
++         if (!ds_eq(prev->program.fs_state, pipeline->program.fs_state)) prog_mask |= 1u << 7;
++         if (!ds_eq(prev->program.vpc_state, pipeline->program.vpc_state)) prog_mask |= 1u << 8;
++         if (!ds_eq(prev->prim_order.state_gmem, pipeline->prim_order.state_gmem)) prog_mask |= 1u << 9;
++
++         uint32_t emit_dyn_mask = 0;
++         u_foreach_bit(i, set_state_mask) {
++            if (!ds_eq(cmd->state.dynamic_state[i], pipeline->dynamic_state[i]))
++               emit_dyn_mask |= 1u << i;
++         }
+ 
+-      u_foreach_bit(i, set_state_mask)
+-         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DYNAMIC + i, pipeline->dynamic_state[i]);
++         uint32_t total = util_bitcount(prog_mask) + util_bitcount(emit_dyn_mask);
++         if (total > 0) {
++            tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3 * total);
++            if (prog_mask & (1u << 0)) tu_cs_emit_draw_state(cs, TU_DRAW_STATE_PROGRAM_CONFIG, pipeline->program.config_state);
++            if (prog_mask & (1u << 1)) tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS, pipeline->program.vs_state);
++            if (prog_mask & (1u << 2)) tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS_BINNING, pipeline->program.vs_binning_state);
++            if (prog_mask & (1u << 3)) tu_cs_emit_draw_state(cs, TU_DRAW_STATE_HS, pipeline->program.hs_state);
++            if (prog_mask & (1u << 4)) tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DS, pipeline->program.ds_state);
++            if (prog_mask & (1u << 5)) tu_cs_emit_draw_state(cs, TU_DRAW_STATE_GS, pipeline->program.gs_state);
++            if (prog_mask & (1u << 6)) tu_cs_emit_draw_state(cs, TU_DRAW_STATE_GS_BINNING, pipeline->program.gs_binning_state);
++            if (prog_mask & (1u << 7)) tu_cs_emit_draw_state(cs, TU_DRAW_STATE_FS, pipeline->program.fs_state);
++            if (prog_mask & (1u << 8)) tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VPC, pipeline->program.vpc_state);
++            if (prog_mask & (1u << 9)) tu_cs_emit_draw_state(cs, TU_DRAW_STATE_PRIM_MODE_GMEM, pipeline->prim_order.state_gmem);
++
++            u_foreach_bit(i, emit_dyn_mask)
++               tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DYNAMIC + i, pipeline->dynamic_state[i]);
++         }
++      } else {
++         tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3 * (10 + util_bitcount(set_state_mask)));
++         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_PROGRAM_CONFIG, pipeline->program.config_state);
++         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS, pipeline->program.vs_state);
++         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS_BINNING, pipeline->program.vs_binning_state);
++         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_HS, pipeline->program.hs_state);
++         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DS, pipeline->program.ds_state);
++         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_GS, pipeline->program.gs_state);
++         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_GS_BINNING, pipeline->program.gs_binning_state);
++         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_FS, pipeline->program.fs_state);
++         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VPC, pipeline->program.vpc_state);
++         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_PRIM_MODE_GMEM, pipeline->prim_order.state_gmem);
++
++         u_foreach_bit(i, set_state_mask)
++            tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DYNAMIC + i, pipeline->dynamic_state[i]);
++      }
+    }
+ 
+    cmd->state.pipeline_draw_states = set_state_mask;
+@@ -8961,10 +9012,21 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+       const_cast<char *>(program->stage_blake3[MESA_SHADER_GEOMETRY]),
+       const_cast<char *>(program->stage_blake3[MESA_SHADER_FRAGMENT]));
+ 
+-   /* Emit state first, because it's needed for bandwidth calculations */
++   /* Emit state first, because it's needed for bandwidth calculations.
++    * Only invoke tu_emit_draw_state() when a dynamic graphics state bit or one
++    * of the dirty flags actually consumed by tu_emit_draw_state() is set —
++    * avoiding 17 bitset scans on every push-constant / descriptor-set draw.
++    */
++   static constexpr uint32_t TU_CMD_DIRTY_DRAW_STATE_EMIT_MASK =
++      TU_CMD_DIRTY_VS | TU_CMD_DIRTY_FS | TU_CMD_DIRTY_SUBPASS |
++      TU_CMD_DIRTY_PROGRAM | TU_CMD_DIRTY_FDM |
++      TU_CMD_DIRTY_PER_VIEW_VIEWPORT | TU_CMD_DIRTY_RAST |
++      TU_CMD_DIRTY_DISABLE_FS | TU_CMD_DIRTY_SHADING_RATE |
++      TU_CMD_DIRTY_RAST_ORDER | TU_CMD_DIRTY_FEEDBACK_LOOPS;
++
+    uint32_t dynamic_draw_state_dirty = 0;
+    if (!BITSET_IS_EMPTY(cmd->vk.dynamic_graphics_state.dirty) ||
+-       (cmd->state.dirty & ~TU_CMD_DIRTY_COMPUTE_DESC_SETS)) {
++       (cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE_EMIT_MASK)) {
+       dynamic_draw_state_dirty = tu_emit_draw_state<CHIP>(cmd);
+    }
+ 
+diff --git a/src/freedreno/vulkan/tu_lrz.cc b/src/freedreno/vulkan/tu_lrz.cc
+index 92b2453..bb32e12 100644
+--- a/src/freedreno/vulkan/tu_lrz.cc
++++ b/src/freedreno/vulkan/tu_lrz.cc
+@@ -884,6 +884,9 @@ template <chip CHIP>
+ void
+ tu_lrz_tiling_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+ {
++   if (!cmd->state.lrz.image_view && !cmd->state.lrz.valid_at_start)
++      return;
++
+    if (cmd->state.lrz.fast_clear || cmd->state.lrz.gpu_dir_tracking) {
+       tu6_emit_lrz_buffer<CHIP>(cs, cmd->state.lrz.image_view->image);
+ 
+@@ -1485,7 +1488,7 @@ tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
+       /* Stencil test happens after LRZ is written, so if stencil could kill
+        * the fragment - we cannot write LRZ.
+        */
+-      if (frag_may_be_killed_by_stencil) {
++      if (frag_may_be_killed_by_stencil && z_write_enable) {
+          tu_lrz_disable_write_for_rp(cmd, "Stencil may kill fragments");
+       }
+ 
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+index 18cb616..697242a 100644
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -4259,8 +4259,8 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
+    emit_draw_state(&cmd->vk.dynamic_graphics_state, tu_##name##_state,        \
+                    ARRAY_SIZE(tu_##name##_state))
+ #define DRAW_STATE_COND(name, id, extra_cond, ...)                            \
+-   if ((EMIT_STATE(name) || (extra_cond)) &&                                  \
+-       !(cmd->state.pipeline_draw_states & (1u << id))) {                     \
++   if (!(cmd->state.pipeline_draw_states & (1u << id)) &&                     \
++       (EMIT_STATE(name) || (extra_cond))) {                     \
+       unsigned size = tu6_##name##_size<CHIP>(cmd->device, __VA_ARGS__);      \
+       if (size > 0) {                                                         \
+          tu_cs_begin_sub_stream(&cmd->sub_cs, size, &cs);                     \
+@@ -4273,10 +4273,10 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
+       dirty_draw_states |= (1u << id);                                        \
+    }
+ #define DRAW_STATE_FDM(name, id, ...)                                         \
+-   if ((EMIT_STATE(name) || (cmd->state.dirty &                               \
++   if (!(cmd->state.pipeline_draw_states & (1u << id)) &&                     \
++       (EMIT_STATE(name) || (cmd->state.dirty &                               \
+                              (TU_CMD_DIRTY_FDM |                              \
+-                              TU_CMD_DIRTY_PER_VIEW_VIEWPORT))) &&            \
+-       !(cmd->state.pipeline_draw_states & (1u << id))) {                     \
++                              TU_CMD_DIRTY_PER_VIEW_VIEWPORT)))) {                     \
+       if (cmd->state.has_fdm || cmd->state.per_layer_viewport) {              \
+          tu_cs_set_writeable(&cmd->sub_cs, true);                             \
+          tu6_emit_##name##_fdm(&cs, cmd, __VA_ARGS__);                        \

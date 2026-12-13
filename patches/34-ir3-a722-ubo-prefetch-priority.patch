@@ -1,0 +1,81 @@
+From: Turnip Duo
+Subject: ir3: prioritize UBO descriptor prefetches and preserve tex prefetches on small a7xx_gen1 tables
+
+On a7xx_gen1 GPUs (Adreno 710/720/722), max_desc_prefetches_fs is only 4 and
+UBO descriptors share the sampler/UBO prefetch table with texture samplers.
+In PBR/emulator fragment shaders that sample 4+ textures before reading UBOs,
+upstream fills all 4 slots with samplers and prefetches zero UBOs; conversely,
+if the sampler table fills up with UBOs, emit_descriptor_prefetch() bails out
+before prefetching the texture handle into the separate 4-slot texture table.
+
+Run a UBO-first pass when max_prefetches <= 8 and fall back to prefetch_tex
+when the sampler table is full but the texture table still has room, doubling
+effective FS descriptor prefetch utilization (4 UBOs + 4 textures) on A722.
+Opt-out: IR3_NO_UBO_PREFETCH_PRIO=1.
+---
+diff --git a/src/freedreno/ir3/ir3_nir_opt_preamble.c b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+index 8e356db..a4ce7f3 100644
+--- a/src/freedreno/ir3/ir3_nir_opt_preamble.c
++++ b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+@@ -666,8 +666,18 @@ emit_descriptor_prefetch(nir_builder *b, nir_instr *instr, nir_def **descs,
+             is_already_prefetched(&state->sampler, descs[1]);
+ 
+          if (!sampler_already_prefetched &&
+-             state->sampler.num_prefetches == state->max_prefetches)
+-            return false;
++             state->sampler.num_prefetches == state->max_prefetches) {
++            /* The sampler/UBO prefetch table is full (common on a7xx_gen1 where
++             * max_desc_prefetches_fs == 4 and UBOs are prioritized), but the
++             * separate texture prefetch table still has capacity.
++             */
++            if (tex_already_prefetched)
++               return false;
++
++            add_prefetch(&state->tex, descs[0]);
++            nir_prefetch_tex_ir3(b, descs[0], .access = access);
++            return true;
++         }
+ 
+          if (tex_already_prefetched && sampler_already_prefetched)
+             return false;
+@@ -782,9 +792,29 @@ ir3_nir_opt_prefetch_descriptors(nir_shader *nir, struct ir3_shader_variant *v)
+       }
+    }
+ 
+-   nir_foreach_block (block, main) {
+-      nir_foreach_instr (instr, block) {
+-         nir_def *descs[2] = { NULL, NULL };
++   static int no_ubo_prio = -1;
++   if (unlikely(no_ubo_prio < 0))
++      no_ubo_prio = debug_get_bool_option("IR3_NO_UBO_PREFETCH_PRIO", false) ? 1 : 0;
++
++   /* On a7xx_gen1 (e.g. Adreno 722: max_desc_prefetches_fs == 4), UBOs share
++    * the small sampler/UBO prefetch table with texture samplers. Do a first
++    * pass over load_ubo intrinsics so hot uniform buffers are not starved by
++    * earlier texture instructions in NIR order, then fill remaining sampler
++    * and texture slots on the second pass.
++    */
++   const unsigned start_pass = (!no_ubo_prio && max_prefetches <= 8) ? 0u : 1u;
++   for (unsigned pass = start_pass; pass < 2u; pass++) {
++      nir_foreach_block (block, main) {
++         nir_foreach_instr (instr, block) {
++            const bool is_ubo =
++               instr->type == nir_instr_type_intrinsic &&
++               nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_ubo;
++            if (pass == 0u && !is_ubo)
++               continue;
++            if (start_pass == 0u && pass == 1u && is_ubo)
++               continue;
++
++            nir_def *descs[2] = { NULL, NULL };
+          nir_def *preamble_descs[2] = { NULL, NULL };
+          get_descriptors(instr, descs);
+ 
+@@ -861,6 +891,7 @@ ir3_nir_opt_prefetch_descriptors(nir_shader *nir, struct ir3_shader_variant *v)
+          if (state.sampler.num_prefetches == state.max_prefetches &&
+              state.tex.num_prefetches == state.max_prefetches)
+             goto finished;
++         }
+       }
+    }
+ 

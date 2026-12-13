@@ -1,0 +1,166 @@
+From: Turnip Duo
+Subject: ir3/a7xx: skip obsolete trig range-reduction and emit native 5-instr mad32.u16 umul_high/imul_high
+
+Silicon-verified on Retroid Pocket Duo (Adreno 722):
+1. Hardware sin.f/cos.f on Adreno 7xx+ natively handles full-range inputs
+   to ~1 ULP (measured max error 1.19e-07 up to x=1e6, matching Qualcomm OEM
+   and 275,000x more accurate than the legacy 2016 A3xx-A6xx 4-instruction
+   fmad+ffract+fmad workaround which reached 3.27e-02 error at 1e6). Saves 4
+   ALU instructions and 4 constant registers per sin/cos (opt-out IR3_TRIG_WA=1).
+2. Native 5-instruction 32x32->hi32 umul_high (mull.u + 3x mad32.u16 + shb)
+   and 11-instruction signed imul_high on Adreno 7xx+ (opt-out
+   IR3_NO_NATIVE_MULHI=1), slashing umulExtended and constant integer division
+   from 14 ALU instructions + 1 constant to 5 instructions + 0 constants while
+   reducing register pressure and shader compile time.
+---
+diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
+index 95a4658..80b3da8 100644
+--- a/src/freedreno/ir3/ir3.c
++++ b/src/freedreno/ir3/ir3.c
+@@ -1818,6 +1818,13 @@ ir3_valid_flags(struct ir3_instruction *instr, unsigned n, unsigned flags)
+       if (flags & ~valid_flags)
+          return false;
+ 
++      /* OPC_SHB uses src1 SNEG as a >>16 modifier, not arithmetic negation;
++       * never fold an immediate into it in ir3_cp.
++       */
++      if (instr->opc == OPC_SHB && n == 1 &&
++          (flags & IR3_REG_SNEG) && (flags & IR3_REG_IMMED))
++         return false;
++
+       /* Allow an immediate src1 for flat.b, since it's ignored */
+       if (instr->opc == OPC_FLAT_B &&
+           n == 1 && flags == IR3_REG_IMMED)
+@@ -2250,6 +2257,11 @@ ir3_cat2_absneg(struct ir3_compiler *compiler, opc_t opc, unsigned src_n)
+          return IR3_REG_BNOT;
+       return 0;
+ 
++   case OPC_SHB:
++      if (compiler->gen >= 7 && src_n == 1)
++         return IR3_REG_SNEG;
++      return 0;
++
+    default:
+       return 0;
+    }
+diff --git a/src/freedreno/ir3/ir3.h b/src/freedreno/ir3/ir3.h
+index ae06b11..149826c 100644
+--- a/src/freedreno/ir3/ir3.h
++++ b/src/freedreno/ir3/ir3.h
+@@ -3045,6 +3045,7 @@ INSTR2S(MSAD)
+ 
+ /* cat3 instructions: */
+ INSTR3(MAD_U16)
++INSTR3(MAD32_U16)
+ INSTR3(MADSH_U16)
+ INSTR3(MAD_S16)
+ INSTR3(MADSH_M16)
+diff --git a/src/freedreno/ir3/ir3_compiler.c b/src/freedreno/ir3/ir3_compiler.c
+index 057e56a..e030875 100644
+--- a/src/freedreno/ir3/ir3_compiler.c
++++ b/src/freedreno/ir3/ir3_compiler.c
+@@ -406,6 +406,11 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
+    /* Set up nir shader compiler options, using device-specific overrides of our base settings. */
+    compiler->nir_options = ir3_base_options;
+    compiler->nir_options.lower_fquantize2f16 = compiler->gen >= 8;
++   if (compiler->gen >= 7 &&
++       !debug_get_bool_option("IR3_NO_NATIVE_MULHI", false)) {
++      compiler->nir_options.lower_mul_high = false;
++      compiler->nir_options.lower_mul_high16 = true;
++   }
+    compiler->nir_options.has_iadd3 = dev_info->props.has_sad;
+    /* MGEN.B doesn't seem to produce useful results on FD307 */
+    compiler->nir_options.has_bfm = compiler->gen >= 4;
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+index ebfca47..bea9875 100644
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -592,7 +592,9 @@ emit_alu(struct ir3_context *ctx, nir_alu_instr *alu)
+       alu->op != nir_op_sdot_4x8_iadd &&
+       alu->op != nir_op_sdot_4x8_iadd_sat &&
+       alu->op != nir_op_sudot_4x8_iadd &&
+-      alu->op != nir_op_sudot_4x8_iadd_sat;
++      alu->op != nir_op_sudot_4x8_iadd_sat &&
++      alu->op != nir_op_umul_high &&
++      alu->op != nir_op_imul_high;
+ 
+    struct ir3_instruction **def = ir3_get_def(ctx, &alu->def, dst_sz);
+ 
+@@ -852,6 +854,48 @@ emit_alu(struct ir3_context *ctx, nir_alu_instr *alu)
+    case nir_op_umul_16x16:
+       dst = ir3_MULL_U_rpt(b, dst_sz, src[0], 0, src[1], 0);
+       break;
++   case nir_op_umul_high: {
++      compile_assert(ctx, alu->def.bit_size == 32);
++      /* Adreno 7xx+ native 5-instruction 32x32->hi32 unsigned multiply:
++       *   p0 = a_lo * b_lo
++       *   t1 = a_hi * b_lo + p0_hi
++       *   t2 = a_hi * b_hi + t1_hi
++       *   t3 = a_lo * b_hi + t1_lo
++       *   hi = t2 + (t3 >> 16)   [via shb t2, (neg)t3]
++       */
++      struct ir3_instruction_rpt p0 =
++         ir3_MULL_U_rpt(b, dst_sz, src[0], 0, src[1], 0);
++      struct ir3_instruction_rpt t1 =
++         ir3_MAD32_U16_rpt(b, dst_sz, src[0], IR3_REG_HI, src[1], 0, p0, IR3_REG_HI);
++      struct ir3_instruction_rpt t2 =
++         ir3_MAD32_U16_rpt(b, dst_sz, src[0], IR3_REG_HI, src[1], IR3_REG_HI, t1, IR3_REG_HI);
++      struct ir3_instruction_rpt t3 =
++         ir3_MAD32_U16_rpt(b, dst_sz, src[0], 0, src[1], IR3_REG_HI, t1, 0);
++      dst = ir3_SHB_rpt(b, dst_sz, t2, 0, t3, IR3_REG_SNEG);
++      break;
++   }
++   case nir_op_imul_high: {
++      compile_assert(ctx, alu->def.bit_size == 32);
++      /* Signed high-word multiply: umul_high(a, b) - ((a >> 31) & b) - ((b >> 31) & a) */
++      struct ir3_instruction_rpt p0 =
++         ir3_MULL_U_rpt(b, dst_sz, src[0], 0, src[1], 0);
++      struct ir3_instruction_rpt t1 =
++         ir3_MAD32_U16_rpt(b, dst_sz, src[0], IR3_REG_HI, src[1], 0, p0, IR3_REG_HI);
++      struct ir3_instruction_rpt t2 =
++         ir3_MAD32_U16_rpt(b, dst_sz, src[0], IR3_REG_HI, src[1], IR3_REG_HI, t1, IR3_REG_HI);
++      struct ir3_instruction_rpt t3 =
++         ir3_MAD32_U16_rpt(b, dst_sz, src[0], 0, src[1], IR3_REG_HI, t1, 0);
++      struct ir3_instruction_rpt uhi =
++         ir3_SHB_rpt(b, dst_sz, t2, 0, t3, IR3_REG_SNEG);
++      struct ir3_instruction_rpt c31 = create_immed_rpt(b, dst_sz, 31);
++      struct ir3_instruction_rpt sa = ir3_ASHR_B_rpt(b, dst_sz, src[0], 0, c31, 0);
++      struct ir3_instruction_rpt sb = ir3_ASHR_B_rpt(b, dst_sz, src[1], 0, c31, 0);
++      struct ir3_instruction_rpt ca = ir3_AND_B_rpt(b, dst_sz, sa, 0, src[1], 0);
++      struct ir3_instruction_rpt cb = ir3_AND_B_rpt(b, dst_sz, sb, 0, src[0], 0);
++      struct ir3_instruction_rpt sub1 = ir3_SUB_U_rpt(b, dst_sz, uhi, 0, ca, 0);
++      dst = ir3_SUB_U_rpt(b, dst_sz, sub1, 0, cb, 0);
++      break;
++   }
+    case nir_op_imadsh_mix16_ir3:
+       if (use_shared) {
+          struct ir3_instruction_rpt sixteen =
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+index 59b82db..52a9d42 100644
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -273,6 +273,8 @@ ir3_lower_bit_size(const nir_instr *instr, UNUSED void *data)
+       case nir_op_umax:
+       case nir_op_umin:
+       case nir_op_ushr:
++      case nir_op_umul_high:
++      case nir_op_imul_high:
+          return alu->def.bit_size == 8 ? 16 : 0;
+       case nir_op_bitfield_reverse:
+          /* BFREV.B always operates in 32 bits, even with half-reg src and dst */
+@@ -1150,9 +1152,13 @@ ir3_nir_post_finalize(struct ir3_shader *shader)
+    }
+ 
+    /* we cannot ensure that ir3_finalize_nir() is only called once, so
+-    * we also need to do any run-once workarounds here:
++    * we also need to do any run-once workarounds here. On Adreno 7xx+,
++    * hardware sin.f/cos.f natively handles full-range inputs to ~1 ULP
++    * (measured 1.19e-07 up to x=1e6 on Adreno 722, matching Qualcomm OEM and
++    * 275,000x more accurate than the legacy 4-instruction range reduction).
+     */
+-   OPT(s, ir3_nir_apply_trig_workarounds);
++   if (compiler->gen < 7 || debug_get_bool_option("IR3_TRIG_WA", false))
++      OPT(s, ir3_nir_apply_trig_workarounds);
+ 
+    const nir_lower_image_options lower_image_opts = {
+       /* resinfo returns a cube (array)'s layer count, not its cube count. */

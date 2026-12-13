@@ -77,18 +77,24 @@ GLIBC_ROOTFS_LIBS="${GLIBC_ROOTFS_LIBS-libz.so.1 libdrm.so.2 libxcb.so.1 libX11-
 
 # CPU-side tuning for the Android builds (idea from turnip-sd865-z, change 4).
 # Only the code that runs on the CPU (command recording, shader compiler) is
-# affected. armv8.2-a+dotprod+fp16+rcpc enables hardware LSE atomics, RCPC
-# acquire loads (ldapr), FP16 and dotprod while staying 100% safe on every core
-# in Adreno 710/720/722 SoCs (A55, A78, A510, A520, A715, A720) with zero SVE
-# kernel-trap risk. cortex-a720 tunes scheduling for the Retroid Pocket Duo's
-# Dragonwing Q7790 cores. Full LTO + -fno-semantic-interposition + -fno-plt +
-# -fomit-frame-pointer + -fno-unwind-tables + LLD ICF/GC maximize cross-TU
-# inlining, eliminate PLT stub hops and dead unwind tables, and shrink .text
-# for Cortex-A720 L1I cache locality.
+# affected. armv8.6-a+dotprod+fp16 matches every ISA extension exposed in
+# /proc/cpuinfo across all 8 cores of the Retroid Pocket Duo's Dragonwing
+# Q7790 (3x Cortex-A520 0xd80 + 5x Cortex-A720 0xd81): hardware LSE atomics,
+# RCPC + RCPC2 (ilrcpc/ldapurb), FP16/FHM, dotprod, flagm/flagm2, frintts,
+# jscvt, fcma, i8mm, bf16 — with zero SVE instructions (not exposed on Q7790).
+# Full LTO (--lto-O3) + optional Clang 21 PGO + -fno-semantic-interposition +
+# -fno-plt + -fomit-frame-pointer + -fno-unwind-tables + LLD ICF/GC maximize
+# cross-TU inlining, eliminate PLT stub hops and dead unwind tables, and shrink
+# .text for Cortex-A720 L1I cache locality.
 # Set ANDROID_CPU_FLAGS= or ANDROID_LTO=false for a plain build.
-ANDROID_CPU_FLAGS="${ANDROID_CPU_FLAGS--march=armv8.2-a+dotprod+fp16+rcpc -mtune=cortex-a720 -fno-semantic-interposition -fno-plt -fomit-frame-pointer -fno-unwind-tables -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections}"
-ANDROID_LINK_FLAGS="${ANDROID_LINK_FLAGS--Wl,-O3,--icf=safe,--gc-sections}"
+ANDROID_CPU_FLAGS="${ANDROID_CPU_FLAGS--march=armv8.6-a+dotprod+fp16 -mtune=cortex-a720 -fno-semantic-interposition -fno-plt -fomit-frame-pointer -fno-unwind-tables -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections}"
+ANDROID_LINK_FLAGS="${ANDROID_LINK_FLAGS--Wl,-O3,--lto-O3,--icf=safe,--gc-sections}"
 ANDROID_LTO="${ANDROID_LTO:-full}"
+ANDROID_ZSTD="${ANDROID_ZSTD:-1}"
+ANDROID_PGO="${ANDROID_PGO:-off}"
+ANDROID_PGO_DIR="${ANDROID_PGO_DIR:-/data/local/tmp/turnip_test/pgo}"
+ZSTD_VERSION="${ZSTD_VERSION:-1.5.7}"
+ZSTD_SHA256="eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3"
 
 # The API level the NDK compiler targets, and the one Mesa is configured for.
 sdkver="36"
@@ -206,6 +212,8 @@ NDK_VERSION=$(basename "$ndkroot"), compiler=android${cver}
 ANDROID_CPU_FLAGS=${ANDROID_CPU_FLAGS:-none}
 ANDROID_LINK_FLAGS=${ANDROID_LINK_FLAGS:-none}
 ANDROID_LTO=${ANDROID_LTO:-false}
+ANDROID_ZSTD=${ANDROID_ZSTD:-1}
+ANDROID_PGO=${ANDROID_PGO:-off}
 EOF
 }
 
@@ -384,6 +392,69 @@ build_variant(){
 	fi
 }
 
+# Cross-compile static libzstd.a for Android ARM64 so Mesa's shader disk cache
+# uses fast zstd (5-10x faster than Android NDK's zlib) with zero extra NEEDED
+# shared libraries and zero leaked dynamic symbols.
+build_android_zstd(){
+	local zinst="$workdir/zstd-android"
+	local zver="$ZSTD_VERSION"
+	local ztar="$workdir/zstd-${zver}.tar.gz"
+	local zsrc="$workdir/zstd-${zver}"
+	local stamp="$zinst/.stamp-${zver}-${cver}"
+
+	if [ -f "$zinst/lib/libzstd.a" ] && [ -f "$zinst/lib/pkgconfig/libzstd.pc" ] && [ -f "$stamp" ]; then
+		echo "Using cached static libzstd $zver ($zinst/lib/libzstd.a)"
+		return 0
+	fi
+
+	echo "Building static Android ARM64 libzstd $zver ..."
+	if [ ! -f "$ztar" ]; then
+		curl -fL --retry 3 -o "$ztar" \
+			"https://github.com/facebook/zstd/releases/download/v${zver}/zstd-${zver}.tar.gz"
+	fi
+	if [ "$zver" = "1.5.7" ]; then
+		local got
+		got="$(sha256sum "$ztar" | awk '{print $1}')"
+		[ "$got" = "$ZSTD_SHA256" ] || die "zstd-$zver SHA-256 mismatch: $got != $ZSTD_SHA256"
+	fi
+	rm -rf "$zsrc" "$zinst"
+	tar -xzf "$ztar" -C "$workdir"
+	mkdir -p "$zinst/obj" "$zinst/lib/pkgconfig" "$zinst/include"
+
+	local zcc="$ndk/aarch64-linux-android${cver}-clang"
+	local zflags="-O3 -fPIC -fvisibility=hidden -DZSTD_DISABLE_ASM=1 -DXXH_NAMESPACE=ZSTD_ -I$zsrc/lib -I$zsrc/lib/common -Wno-unused-function $ANDROID_CPU_FLAGS"
+	local srcs=()
+	local f
+	for f in "$zsrc"/lib/common/*.c "$zsrc"/lib/compress/*.c "$zsrc"/lib/decompress/*.c; do
+		case "$(basename "$f")" in
+		zstdmt_compress.c) continue ;;
+		esac
+		srcs+=("$f")
+	done
+
+	printf '%s\n' "${srcs[@]}" | xargs -P"$(nproc)" -I{} bash -c \
+		'set -euo pipefail; src="$1"; out="$2/$(basename "$src" .c).o"; shift 2; "$@" -c "$src" -o "$out"' \
+		_ {} "$zinst/obj" "$zcc" $zflags
+
+	"$ndk/llvm-ar" rcs "$zinst/lib/libzstd.a" "$zinst"/obj/*.o
+	cp "$zsrc/lib/zstd.h" "$zsrc/lib/zstd_errors.h" "$zinst/include/"
+	cat <<EOF >"$zinst/lib/pkgconfig/libzstd.pc"
+prefix=$zinst
+exec_prefix=\${prefix}
+libdir=\${prefix}/lib
+includedir=\${prefix}/include
+
+Name: zstd
+Description: fast lossless compression algorithm library (static)
+Version: $zver
+Libs: -L\${libdir} -lzstd
+Cflags: -I\${includedir}
+EOF
+	rm -rf "$zinst/obj"
+	touch "$stamp"
+	echo "Built static libzstd.a ($(stat -c%s "$zinst/lib/libzstd.a") bytes)"
+}
+
 # NDK clang, cross file for aarch64 Android and a native file for the host
 # tools Mesa builds. Shared by the android and zink targets.
 setup_android_toolchain(){
@@ -403,6 +474,12 @@ setup_android_toolchain(){
 	export CFLAGS="-D__ANDROID__ -Wno-error -Wno-error=gnu-empty-initializer -Wno-gnu-empty-initializer -Wno-deprecated-declarations -Wno-incompatible-pointer-types-discards-qualifiers -Wno-incompatible-pointer-types"
 	export CXXFLAGS="-D__ANDROID__ -Wno-error -Wno-error=gnu-empty-initializer -Wno-gnu-empty-initializer -Wno-deprecated-declarations -Wno-incompatible-pointer-types-discards-qualifiers -Wno-incompatible-pointer-types"
 
+	local pkg_libdir="$ndk/pkg-config"
+	if [ "$ANDROID_ZSTD" = "1" ] && [ "$BUILD_TARGET" = "android" ]; then
+		build_android_zstd
+		pkg_libdir="$workdir/zstd-android/lib/pkgconfig:$pkg_libdir"
+	fi
+
 	local cc_prefix=""
 	if command -v ccache >/dev/null 2>&1; then
 		cc_prefix="'ccache', "
@@ -416,7 +493,7 @@ cpp = [${cc_prefix}'$ndk/aarch64-linux-android${cver}-clang++', '-fno-exceptions
 c_ld = '$ndk/ld.lld'
 cpp_ld = '$ndk/ld.lld'
 strip = '$ndk/llvm-strip'
-pkg-config = ['env', 'PKG_CONFIG_LIBDIR=$ndk/pkg-config', '/usr/bin/pkg-config']
+pkg-config = ['env', 'PKG_CONFIG_LIBDIR=$pkg_libdir', '/usr/bin/pkg-config']
 
 [host_machine]
 system = 'android'
@@ -425,10 +502,19 @@ cpu = 'armv8'
 endian = 'little'
 EOF
 
-	if [ -n "$ANDROID_CPU_FLAGS" ] || [ -n "$ANDROID_LINK_FLAGS" ]; then
+	local extra_cflags="" extra_lflags=""
+	if [ "$BUILD_TARGET" = "android" ] && [ "$ANDROID_PGO" = "gen" ]; then
+		extra_cflags="-fprofile-generate=$ANDROID_PGO_DIR/pgo_%p.profraw"
+		extra_lflags="-fprofile-generate=$ANDROID_PGO_DIR/pgo_%p.profraw"
+	elif [ "$BUILD_TARGET" = "android" ] && [ "$ANDROID_PGO" != "off" ] && [ -n "$ANDROID_PGO" ]; then
+		[ -f "$ANDROID_PGO" ] || die "ANDROID_PGO profile not found: $ANDROID_PGO"
+		extra_cflags="-fprofile-use=$ANDROID_PGO -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled"
+	fi
+
+	if [ -n "$ANDROID_CPU_FLAGS" ] || [ -n "$ANDROID_LINK_FLAGS" ] || [ -n "$extra_cflags" ] || [ -n "$extra_lflags" ]; then
 		local cflags="" lflags="" f
-		for f in $ANDROID_CPU_FLAGS; do cflags="$cflags'$f', "; done
-		for f in $ANDROID_LINK_FLAGS; do lflags="$lflags'$f', "; done
+		for f in $ANDROID_CPU_FLAGS $extra_cflags; do cflags="$cflags'$f', "; done
+		for f in $ANDROID_LINK_FLAGS $extra_lflags; do lflags="$lflags'$f', "; done
 		cat <<EOF >>"$workdir/android-aarch64.txt"
 
 [built-in options]
@@ -451,7 +537,7 @@ EOF
 	if [ "$ANDROID_LTO" = "thin" ] || [ "$ANDROID_LTO" = "full" ]; then
 		lto_args=(-Db_lto=true -Db_lto_mode="$( [ "$ANDROID_LTO" = thin ] && echo thin || echo default )" -Dallow-broken-lto=true)
 	fi
-	echo "CPU flags: ${ANDROID_CPU_FLAGS:-none}, Link flags: ${ANDROID_LINK_FLAGS:-none}, LTO: $ANDROID_LTO"
+	echo "CPU flags: ${ANDROID_CPU_FLAGS:-none}, Link flags: ${ANDROID_LINK_FLAGS:-none}, LTO: $ANDROID_LTO, ZSTD: $ANDROID_ZSTD, PGO: $ANDROID_PGO"
 
 	cat <<EOF >"$workdir/native.txt"
 [build_machine]
@@ -476,6 +562,11 @@ compile_mesa(){
 
 	setup_android_toolchain
 
+	local zstd_arg="-Dzstd=auto"
+	if [ "$ANDROID_ZSTD" = "1" ]; then
+		zstd_arg="-Dzstd=enabled"
+	fi
+
 	echo "Configuring ..."
 	(cd "$srcdir" && meson setup "$builddir" \
 		--cross-file "$workdir/android-aarch64.txt" \
@@ -493,6 +584,9 @@ compile_mesa(){
 		-Dvulkan-beta=true \
 		-Dfreedreno-kmds=kgsl \
 		-Degl=disabled \
+		-Dshader-cache=enabled \
+		-Dshader-cache-max-size=4G \
+		"$zstd_arg" \
 		-Dandroid-libbacktrace=disabled)
 
 	echo "Compiling ..."

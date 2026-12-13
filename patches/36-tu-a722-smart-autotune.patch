@@ -1,5 +1,5 @@
 From: Turnip Duo
-Subject: tu/autotune: A722-calibrated small-GMEM autotuner with generic-clear and subpass bandwidth accounting
+Subject: tu/autotune: A722-calibrated small-GMEM autotuner with generic-clear, subpass BW, and ZPASS_DONE throttle
 
 Previously, Turnip Duo forced tu_autotune::DEFAULT = PREFER_SYSMEM globally to
 avoid 1 MiB GMEM multi-bin thrashing on Adreno 722. While safe, forcing SYSMEM
@@ -24,14 +24,44 @@ This patch replaces blind PREFER_SYSMEM with a hardware-calibrated small-GMEM
      passes, > 128 tiles overall) and scale GMEM bandwidth overhead with
      tile_count and drawcall_count so heavy-geometry/shadow/clear-only passes
      stay on SYSMEM while bandwidth-bound passes switch to GMEM.
+   - After 6 BANDWIDTH sample updates (when PREEMPT_OPTIMIZE is off), sample
+     per-tile ZPASS_DONE 1 out of every 16 frames (opt-out
+     TU_AUTOTUNE_ALWAYS_SAMPLE=1), eliminating 93.75% of per-tile ZPASS_DONE
+     GPU sync events and autotune BO suballoc churn (~65-80 us/frame on A722).
    - Preserve all explicit overrides (TU_AUTOTUNE_ALGO, drirc such as nxnative
      prefer_sysmem, TU_DEBUG=gmem/sysmem).
 ---
 diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
-index ce8927f..b390940 100644
+index ce8927f..593be36 100644
 --- a/src/freedreno/vulkan/tu_autotune.cc
 +++ b/src/freedreno/vulkan/tu_autotune.cc
-@@ -1053,7 +1053,9 @@ struct tu_autotune::rp_history {
+@@ -1042,18 +1042,35 @@ struct tu_autotune::rp_history {
+    struct bandwidth_algo {
+     private:
+       exponential_average<uint32_t> mean_samples_passed;
++      std::atomic<uint32_t> samples_count = 0;
++      std::atomic<uint32_t> skip_counter = 0;
+ 
+     public:
+       void update(uint32_t samples)
+       {
+          mean_samples_passed.add(samples);
++         samples_count.fetch_add(1, std::memory_order_relaxed);
++      }
++
++      /* Once samples_passed has converged (>= 6 updates), only emit per-tile
++       * ZPASS_DONE GPU events 1 out of every 16 frames to eliminate 93.75% of
++       * autotune GPU sync and BO suballoc overhead while staying responsive to
++       * camera/scene changes (~4x/sec at 60 FPS).
++       */
++      bool should_skip_sampling()
++      {
++         if (samples_count.load(std::memory_order_relaxed) < 6u)
++            return false;
++         return (skip_counter.fetch_add(1, std::memory_order_relaxed) & 15u) != 0u;
+       }
+ 
+       render_mode get_optimal_mode(rp_history &history,
                                     const struct tu_cmd_state *cmd_state,
                                     const struct tu_render_pass *pass,
                                     const struct tu_framebuffer *framebuffer,
@@ -42,7 +72,7 @@ index ce8927f..b390940 100644
        {
           uint32_t pass_pixel_count = 0;
           if (cmd_state->per_layer_render_area) {
-@@ -1087,9 +1089,20 @@ struct tu_autotune::rp_history {
+@@ -1087,9 +1104,20 @@ struct tu_autotune::rp_history {
           sysmem_bandwidth += total_draw_call_bandwidth;
  
           /* Drawcalls access GMEM in GMEM rendering, but we do not want to ignore them completely.  The state changes
@@ -65,7 +95,7 @@ index ce8927f..b390940 100644
  
           bool select_sysmem = sysmem_bandwidth <= gmem_bandwidth;
           render_mode mode = select_sysmem ? render_mode::SYSMEM : render_mode::GMEM;
-@@ -1156,7 +1169,7 @@ struct tu_autotune::rp_history {
+@@ -1156,7 +1184,7 @@ struct tu_autotune::rp_history {
           } else {
              if (sysmem_ema.count < MIN_PROFILE_DURATION_COUNT || gmem_ema.count < MIN_PROFILE_DURATION_COUNT) {
                 /* Not enough data to make a decision, bias towards least used. */
@@ -74,7 +104,7 @@ index ce8927f..b390940 100644
                 should_reset = true;
              } else {
                 if (should_reset) {
-@@ -1887,7 +1900,48 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+@@ -1887,7 +1915,48 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
      *
      * Note: If we detect a small RP to be latency sensitive, we enable the autotuner for it anyway.
      */
@@ -124,7 +154,7 @@ index ce8927f..b390940 100644
                            (!latency_info || !latency_info->seen_latency_spike);
  
     if (!enabled)
-@@ -1928,6 +1982,22 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+@@ -1928,6 +1997,22 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
        return forced(early_return_reason, *early_return_mode);
     }
  
@@ -147,7 +177,26 @@ index ce8927f..b390940 100644
     rp_key key(0);
     if (key_opt)
        key = *key_opt;
-@@ -1975,7 +2045,8 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+@@ -1955,6 +2040,18 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+          history.preempt_optimize.mark_as_latency_sensitive();
+       }
+    }
++   static int always_sample = -1;
++   if (unlikely(always_sample < 0))
++      always_sample = debug_get_bool_option("TU_AUTOTUNE_ALWAYS_SAMPLE", false) ? 1 : 0;
++
++   if (!always_sample && !early_return_mode &&
++       config.is_enabled(algorithm::BANDWIDTH) &&
++       !config.test(mod_flag::PREEMPT_OPTIMIZE) &&
++       history.bandwidth.should_skip_sampling()) {
++      return history.bandwidth.get_optimal_mode(history, cmd_state, pass, framebuffer, rp_state,
++                                                small_gmem, tile_count);
++   }
++
+    *rp_ctx = cb_ctx.attach_rp_entry(device, std::move(history_handle), config, rp_state->drawcall_count);
+ 
+    if (config.test(mod_flag::PREEMPT_OPTIMIZE) && history.preempt_optimize.is_latency_sensitive()) {
+@@ -1975,7 +2072,8 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
        return history.profiled.get_optimal_mode(history);
  
     if (config.is_enabled(algorithm::BANDWIDTH))

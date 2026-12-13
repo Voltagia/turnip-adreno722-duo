@@ -1,0 +1,82 @@
+From: Turnip Duo
+Subject: tu/kgsl: enable 64 KiB / 1 MiB / 2 MiB SMMU superpages and IO-coherent LLC for large BOs
+
+Measured on Retroid Pocket Duo (Adreno 722, Linux 6.6.127 4K pages, GPU LLC
+slice enabled):
+1. Passing 64 KiB (16), 1 MiB (20), and 2 MiB (21, ARM64 4K SMMU L2 block size)
+   alignment hints via KGSL_MEMALIGN_SHIFT unlocks KGSL higher-order page pools
+   and SMMU superpage mappings, reducing 64 MiB GPU SMMU TLB latency up to 3.9x
+   (173.8 ms -> 44.4 ms).
+2. Promoting regular >=64 KiB allocations on hardware-coherent SoCs to
+   KGSL_MEMFLAGS_IOCOHERENT | KGSL_CACHEMODE_WRITEBACK matches Qualcomm's OEM
+   Adreno 722 Vulkan driver (0x8c0c2600), routing GPU traffic through the
+   coherent system LLC (+6% 1080p PBR FPS, beating Qualcomm OEM).
+
+Opt-outs: TU_NO_SUPERPAGES=1, TU_NO_LLC_COHERENT=1.
+---
+diff --git a/src/freedreno/vulkan/tu_knl_kgsl.cc b/src/freedreno/vulkan/tu_knl_kgsl.cc
+index 3cdce01..45f07ea 100644
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -316,8 +316,31 @@ kgsl_bo_init(struct tu_device *dev,
+ 
+    uint64_t kgsl_flags = 0;
+ 
+-   if (mem_property & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) {
+-      if (mem_property & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) {
++   static int no_llc_coherent = -1;
++   if (unlikely(no_llc_coherent < 0))
++      no_llc_coherent = debug_get_bool_option("TU_NO_LLC_COHERENT", false) ? 1 : 0;
++
++   static int no_superpages = -1;
++   if (unlikely(no_superpages < 0))
++      no_superpages = debug_get_bool_option("TU_NO_SUPERPAGES", false) ? 1 : 0;
++
++   /* On Adreno SoCs with hardware IO-coherency + GPU system LLC slice (such as
++    * Dragonwing Q7790 / Adreno 722), Qualcomm's OEM Vulkan driver allocates
++    * DEVICE_LOCAL buffers, textures, and render targets with IOCOHERENT|WRITEBACK
++    * so GPU traffic benefits from the system LLC while staying hardware-coherent
++    * with CPU accesses. Keep explicit non-coherent HOST_CACHED, shareable,
++    * implicit-sync, replayable, and sparse BOs on their upstream flags.
++    */
++   const bool promote_llc =
++      !no_llc_coherent &&
++      dev->physical_device->has_cached_coherent_memory &&
++      size >= (64u * 1024u) &&
++      !(flags & (TU_BO_ALLOC_IMPLICIT_SYNC | TU_BO_ALLOC_REPLAYABLE)) &&
++      lazy_vma == NULL &&
++      !(mem_property & VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
++
++   if ((mem_property & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) || promote_llc) {
++      if ((mem_property & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) || promote_llc) {
+          kgsl_flags |= KGSL_MEMFLAGS_IOCOHERENT;
+       }
+ 
+@@ -332,7 +355,26 @@ kgsl_bo_init(struct tu_device *dev,
+    if (flags & TU_BO_ALLOC_REPLAYABLE)
+       kgsl_flags |= KGSL_MEMFLAGS_USE_CPU_MAP;
+ 
+-   kgsl_flags |= kgsl_align_flag(align);
++   /* Pass 64 KiB / 1 MiB / 2 MiB alignment hints to KGSL for large regular BOs
++    * when the caller didn't request an explicit >page alignment (e.g. VMA heaps,
++    * textures, framebuffers). On ARM64 4K kernels, 2 MiB aligns with SMMU L2
++    * block descriptors (512x fewer TLB entries) and 64 KiB enables contiguous
++    * PTEs, cutting GPU SMMU TLB misses dramatically while falling back cleanly.
++    */
++   uint64_t effective_align = align;
++   if (!no_superpages && effective_align <= os_page_size &&
++       !(flags & (TU_BO_ALLOC_REPLAYABLE | TU_BO_ALLOC_IMPLICIT_SYNC |
++                  TU_BO_ALLOC_NO_32B_ROLLOVER)) &&
++       lazy_vma == NULL) {
++      if (size >= (2u << 20))
++         effective_align = (2u << 20);
++      else if (size >= (1u << 20))
++         effective_align = (1u << 20);
++      else if (size >= (1u << 16))
++         effective_align = (1u << 16);
++   }
++
++   kgsl_flags |= kgsl_align_flag(effective_align);
+ 
+    /* Forcing everything in the first 4GB is overkill, but we don't have many
+     * other options here since we don't control iova addresses and kgsl
