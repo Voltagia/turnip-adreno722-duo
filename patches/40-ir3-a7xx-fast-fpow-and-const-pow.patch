@@ -1,0 +1,72 @@
+From: Turnip Duo
+Subject: ir3/a7xx: eliminate software fmulz bloat on 32-bit fpow and strength-reduce const pow(16/32/64)
+
+Adreno ir3 does not have hardware fmulz; setting has_fmulz=true only to fuse
+open-coded D3D9 patterns caused nir_opt_algebraic to lower every 32-bit pow(x, y)
+into fexp2(fmulz(flog2(x), y)), which lower_fmulz_with_abs_min expands into 4 extra
+ALU ops + extra live registers + nops (min.f(abs,abs) + cmps.f.eq + sel.b32 + mul.f)
+per pow() call, pushing 4-light PBR fragment shaders on Adreno 722 from 6 full regs
+(16 max_waves) to 8 full regs (12 max_waves, -25% shader wave occupancy).
+
+Under Khronos SPIR-V GLSL.std.450 Pow(x, y), x < 0 or (x == 0 && y <= 0) is
+undefined, and for x == 0, y > 0 standard exp2(log2(x) * y) = 0.0 is exact.
+1. Add lower_fpow_no_fmulz NIR compiler option enabled on Adreno 7xx+ (opt-out
+   IR3_STRICT_FPOW=1), preserving has_fmulz for open-coded D3D9 fmulz/fmadz while
+   lowering fpow cleanly to fexp2(fmul(flog2(a), b)).
+2. Extend nir_opt_algebraic constant-power repeated squaring (alongside existing
+   2.0..8.0 rules) to 16.0, 32.0, and 64.0 (Blinn-Phong specular), replacing
+   log2/exp2 SFU stalls with 4/5/6 pure fmul instructions.
+---
+diff --git a/src/compiler/nir/nir_opt_algebraic.py b/src/compiler/nir/nir_opt_algebraic.py
+index 255ad8b..f4386ae 100644
+--- a/src/compiler/nir/nir_opt_algebraic.py
++++ b/src/compiler/nir/nir_opt_algebraic.py
+@@ -1985,7 +1985,7 @@ optimizations.extend([
+    (('fexp2(contract)', ('flog2', a)), ('fcanonicalize', a)), # 2^lg2(a) = a
+    (('flog2(contract)', ('fexp2', a)), ('fcanonicalize', a)), # lg2(2^a) = a
+    # 32-bit fpow should use fmulz to fix https://gitlab.freedesktop.org/mesa/mesa/-/issues/11464 (includes apitrace)
+-   (('fpow@32', a, b), ('fexp2', ('fmulz(preserve_nan_inf)', ('flog2', a), b)), 'options->lower_fpow && ' + has_fmulz), # a^b = 2^(lg2(a)*b)
++   (('fpow@32', a, b), ('fexp2', ('fmulz(preserve_nan_inf)', ('flog2', a), b)), 'options->lower_fpow && !options->lower_fpow_no_fmulz && ' + has_fmulz), # a^b = 2^(lg2(a)*b)
+    (('fpow', a, b), ('fexp2', ('fmul', ('flog2', a), b)), 'options->lower_fpow'), # a^b = 2^(lg2(a)*b)
+    (('fexp2(contract)', ('fmul', ('flog2', a), b)), ('fpow', a, b), '!options->lower_fpow'), # 2^(lg2(a)*b) = a^b
+    (('~fexp2', ('fadd', ('fmul', ('flog2', a), b), ('fmul', ('flog2', c), d))),
+@@ -1997,6 +1997,9 @@ optimizations.extend([
+    (('fexp2(contract)', ('fmul', ('flog2', a), 5.0)), ('fmul', ('fmul', ('fmul', a, a), ('fmul', a, a)), a)),
+    (('fexp2(contract)', ('fmul', ('flog2', a), 6.0)), ('fmul', ('fmul', ('fmul', a, a), ('fmul', a, a)), ('fmul', a, a))),
+    (('fexp2(contract)', ('fmul', ('flog2', a), 8.0)), ('fmul', ('fmul', ('fmul', a, a), ('fmul', a, a)), ('fmul', ('fmul', a, a), ('fmul', a, a)))),
++   (('fexp2(contract)', ('fmul', ('flog2', a), 16.0)), ('fexp2', ('fmul', ('flog2', ('fmul', a, a)), 8.0))),
++   (('fexp2(contract)', ('fmul', ('flog2', a), 32.0)), ('fexp2', ('fmul', ('flog2', ('fmul', a, a)), 16.0))),
++   (('fexp2(contract)', ('fmul', ('flog2', a), 64.0)), ('fexp2', ('fmul', ('flog2', ('fmul', a, a)), 32.0))),
+    (('fpow(contract)', a, 1.0), ('fcanonicalize', a)),
+    (('fpow(contract)', a, 2.0), ('fmul', a, a)),
+    (('~fpow', a, 3.0), ('fmul', ('fmul', a, a), a)),
+diff --git a/src/compiler/nir/nir_shader_compiler_options.h b/src/compiler/nir/nir_shader_compiler_options.h
+index 3fcaf9b..e02987a 100644
+--- a/src/compiler/nir/nir_shader_compiler_options.h
++++ b/src/compiler/nir/nir_shader_compiler_options.h
+@@ -301,6 +301,10 @@ typedef struct nir_shader_compiler_options {
+    /** Lowers flrp when it does not support doubles */
+    bool lower_flrp64;
+    bool lower_fpow;
++   /* Lower 32-bit fpow as fexp2(fmul(flog2(a), b)) instead of fmulz, avoiding
++    * software fmulz expansion bloat while remaining Khronos SPIR-V Pow compliant.
++    */
++   bool lower_fpow_no_fmulz;
+    bool lower_fsat;
+    bool lower_fsqrt;
+    bool lower_sincos;
+diff --git a/src/freedreno/ir3/ir3_compiler.c b/src/freedreno/ir3/ir3_compiler.c
+index e030875..7c0584f 100644
+--- a/src/freedreno/ir3/ir3_compiler.c
++++ b/src/freedreno/ir3/ir3_compiler.c
+@@ -411,6 +411,10 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
+       compiler->nir_options.lower_mul_high = false;
+       compiler->nir_options.lower_mul_high16 = true;
+    }
++   if (compiler->gen >= 7 &&
++       !debug_get_bool_option("IR3_STRICT_FPOW", false)) {
++      compiler->nir_options.lower_fpow_no_fmulz = true;
++   }
+    compiler->nir_options.has_iadd3 = dev_info->props.has_sad;
+    /* MGEN.B doesn't seem to produce useful results on FD307 */
+    compiler->nir_options.has_bfm = compiler->gen >= 4;

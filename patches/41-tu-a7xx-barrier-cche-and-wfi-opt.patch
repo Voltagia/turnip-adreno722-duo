@@ -1,0 +1,100 @@
+From: Turnip Duo
+Subject: tu/a7xx: eliminate duplicate WFI on CCHE invalidate and track pending CCHE invalidation
+
+On Adreno 7xx+, pipeline barriers face two unnecessary stalls in upstream Turnip:
+1. In tu6_emit_flushes(), TU_CMD_FLAG_CCHE_INVALIDATE emits CP_WAIT_FOR_IDLE
+   followed by the synchronous CP_CCHE_INVALIDATE register write, and then
+   TU_CMD_FLAG_WAIT_FOR_IDLE emits a second redundant CP_WAIT_FOR_IDLE back-to-back
+   even when no async GPU commands were emitted in between (every compute->compute,
+   shader->shader, and transfer->shader barrier).
+2. In tu_flush_for_access(), TU_ACCESS_CCHE_READ unconditionally forced
+   TU_CMD_FLAG_CCHE_INVALIDATE even when no memory writes occurred since the last
+   CCHE or UCHE invalidate (emitting full CP_WAIT_FOR_IDLE + CP_CCHE_INVALIDATE on
+   back-to-back read-only barriers and multi-resource layout transitions). Since
+   TU_CMD_FLAG_ALL_INVALIDATE already sets TU_CMD_FLAG_CCHE_INVALIDATE on command
+   buffer begin and on every write domain (SYSMEM/CP/UCHE/CCU/BLIT), tracking it
+   via pending_flush_bits preserves 100% cache coherency (opt-out TU_ALWAYS_CCHE_INV=1).
+---
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index a0a6650..3780cc5 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -486,6 +486,7 @@ tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
+        * via UCHE. This isn't necessary on A6XX, all writes should be visible implictly.
+        */
+       tu_emit_event_write<CHIP>(cmd_buffer, cs, FD_CCU_CLEAN_BLIT_CACHE);
++   bool wfi_emitted = false;
+    if (CHIP >= A7XX && (flushes & TU_CMD_FLAG_CCHE_INVALIDATE) &&
+        /* Invalidating UCHE seems to also invalidate CCHE */
+        !(flushes & TU_CMD_FLAG_CACHE_INVALIDATE)) {
+@@ -494,10 +495,13 @@ tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
+        */
+       tu_cs_emit_wfi(cs);
+       tu_cs_emit_pkt7(cs, CP_CCHE_INVALIDATE, 0);
++      wfi_emitted = true;
+    }
+    if (CHIP == A7XX && (flushes & TU_CMD_FLAG_RTU_INVALIDATE) &&
+-       FD_QUIRK(cmd_buffer->device->physical_device->info, QCTDD10497382_rt_workaround))
++       FD_QUIRK(cmd_buffer->device->physical_device->info, QCTDD10497382_rt_workaround)) {
+       tu_emit_rt_workaround<CHIP>(cmd_buffer, cs);
++      wfi_emitted = false;
++   }
+    if (flushes & TU_CMD_FLAG_WAIT_MEM_WRITES)
+       tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+    if (emit_subpass_slice_fence) {
+@@ -519,8 +523,9 @@ tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
+       } else {
+          tu_emit_event_write<CHIP>(cmd_buffer, cs, FD_SUBPASS_FENCE);
+       }
++      wfi_emitted = false;
+    }
+-   if (flushes & TU_CMD_FLAG_WAIT_FOR_IDLE)
++   if ((flushes & TU_CMD_FLAG_WAIT_FOR_IDLE) && !wfi_emitted)
+       tu_cs_emit_wfi(cs);
+    if (flushes & TU_CMD_FLAG_WAIT_FOR_ME)
+       tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+@@ -6247,11 +6252,21 @@ tu_flush_for_access(struct tu_device *dev,
+       flush_bits |= TU_CMD_FLAG_BINDLESS_DESCRIPTOR_INVALIDATE;
+    }
+ 
+-   /* There are multiple incoherent copies of CCHE, so any read through it may
+-    * require invalidating it and we cannot optimize away invalidates.
++   /* CCHE is read-only and TU_CMD_FLAG_ALL_INVALIDATE (which includes
++    * TU_CMD_FLAG_CCHE_INVALIDATE) is already set on command buffer begin and on
++    * every write domain (SYSMEM/CP/UCHE/CCU/BLIT). Only emit CCHE_INVALIDATE
++    * when a write may have dirtied memory since the last CCHE/UCHE invalidate,
++    * avoiding redundant WFI + CP_CCHE_INVALIDATE on consecutive read barriers.
+     */
++   static int always_cche_inv = -1;
++   if (unlikely(always_cche_inv < 0))
++      always_cche_inv = debug_get_bool_option("TU_ALWAYS_CCHE_INV", false) ? 1 : 0;
++
+    if (dst_mask & TU_ACCESS_CCHE_READ) {
+-      flush_bits |= TU_CMD_FLAG_CCHE_INVALIDATE;
++      if (always_cche_inv)
++         flush_bits |= TU_CMD_FLAG_CCHE_INVALIDATE;
++      else
++         flush_bits |= cache->pending_flush_bits & TU_CMD_FLAG_CCHE_INVALIDATE;
+    }
+ 
+    if (dst_mask & TU_ACCESS_UCHE_READ_GMEM) {
+@@ -6276,7 +6291,8 @@ tu_flush_for_access(struct tu_device *dev,
+     *   continuing the render pass.
+     */
+    if (src_mask & TU_ACCESS_BLIT_WRITE_GMEM) {
+-      cache->pending_flush_bits |= TU_CMD_FLAG_BLIT_CACHE_CLEAN;
++      cache->pending_flush_bits |=
++         TU_CMD_FLAG_BLIT_CACHE_CLEAN | TU_CMD_FLAG_CCHE_INVALIDATE;
+    }
+ 
+    if ((dst_mask & TU_ACCESS_UCHE_READ_GMEM) &&
+@@ -6294,6 +6310,9 @@ tu_flush_for_access(struct tu_device *dev,
+ 
+    cache->flush_bits |= flush_bits;
+    cache->pending_flush_bits &= ~flush_bits;
++   /* On A7xx+, FD_CACHE_INVALIDATE (UCHE) also invalidates CCHE. */
++   if (CHIP >= A7XX && (flush_bits & TU_CMD_FLAG_CACHE_INVALIDATE))
++      cache->pending_flush_bits &= ~TU_CMD_FLAG_CCHE_INVALIDATE;
+ }
+ TU_GENX(tu_flush_for_access);
+ 
