@@ -1,0 +1,662 @@
+From: Turnip Duo
+Subject: tu: throttle steady-state SYSMEM autotune, cache dynamic GMEM config, and accelerate KGSL submits
+
+High-frequency dynamic-rendering and multi-submit CPU/GPU optimizations
+motivated by Zelda: Breath of the Wild on Peanuts Native (~200 dynamic render
+passes and ~33 partial queue submits per frame):
+
+1. tu_pass.cc / tu_cmd_buffer.h (tu_setup_dynamic_render_pass):
+   - Add a 16-slot lock-free direct-mapped dynamic_gmem_cache on tu_cmd_buffer
+     caching tu_render_pass_gmem_config() results for single-subpass passes
+     (<= 10 attachments), eliminating 200+/frame dual-layout GMEM allocation
+     and division loops.
+   - Preserve GMEM preference for genuine VK_KHR_dynamic_rendering_local_read
+     passes via rp_state->input_attachment_read_barrier in tu_autotune.cc.
+2. tu_autotune.{h,cc}:
+   - Allow converged steady-state SYSMEM passes (samples_count >= 6 with stable
+     pixel/draw/bandwidth baseline) to throttle ZPASS_DONE sampling 3 out of 4
+     frames just like GMEM, eliminating 75% of settled SYSMEM rp_entry BO
+     suballocs and per-submit CACHE_FLUSH_TS GPU pipeline stalls across
+     33 partial submits/frame.
+   - Replace per-command-buffer std::unordered_map all_renderpasses with an
+     inline 16-entry flat table + lazy overflow map (zero heap allocs for CBs
+     with <= 16 unique RPs) and reuse cmd_buf_ctx::batch in-place on reset
+     when unshared and inactive.
+   - Replace per-RP os_time_get_nano() in ~rp_history_handle() (200+/frame)
+     with a relaxed atomic load of approx_now_ns refreshed every 32 submits,
+     throttle 10-second reaping/latency cleanup in on_submit() to every 256
+     submits, and early-out process_entries() when active_batches is empty.
+3. tu_knl_kgsl.cc / tu_queue.cc / tu_cmd_buffer.cc / tu_device.h:
+   - Lock-free single-slot atomic reuse of tu_kgsl_queue_submit (preserving
+     backing command buffer capacity <= 64 KiB, freed in kgsl_device_finish()).
+   - Track device->timeline_waiters under submit_mutex and skip futile
+     u_cnd_monotonic_broadcast(&timeline_cond) calls when no thread waits.
+   - Skip redundant vis_stream_mtx locking in resolve_vis_stream_patchpoints()
+     on steady-state submits and skip vis_stream_suballocator_mtx on CB reset
+     when vis_stream_cs_bos is empty.
+---
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index b04f8b1..a46bd6b 100644
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -803,7 +803,7 @@ tu_autotune::rp_entry_batch::rp_entry_batch(struct tu_device *device, bool track
+ bool
+ tu_autotune::rp_entry_batch::requires_processing() const
+ {
+-   return !entries.empty() || (preempt_latency.allocated && !all_renderpasses.empty());
++   return !entries.empty() || (preempt_latency.allocated && has_renderpasses());
+ }
+ 
+ void
+@@ -1032,9 +1032,14 @@ struct tu_autotune::rp_history {
+    uint32_t duplicates; /* The amount of times we've seen this RP, used for identifying repeated RPs. */
+ 
+    std::atomic<uint32_t> refcount = 0; /* Reference count to prevent deletion when active. */
++   const std::atomic<uint64_t> *approx_now_ns;
+    std::atomic<uint64_t> last_use_ts;  /* Last time a reference was dropped, in monotonic nanoseconds. */
+ 
+-   rp_history(uint64_t hash): hash(hash), last_use_ts(os_time_get_nano()), profiled(hash)
++   rp_history(uint64_t hash, const std::atomic<uint64_t> *approx_now_ns)
++      : hash(hash),
++        approx_now_ns(approx_now_ns),
++        last_use_ts(approx_now_ns ? approx_now_ns->load(std::memory_order_relaxed) : os_time_get_nano()),
++        profiled(hash)
+    {
+    }
+ 
+@@ -1049,7 +1054,6 @@ struct tu_autotune::rp_history {
+       std::atomic<uint32_t> settled_pixels = 0;
+       std::atomic<uint32_t> pending_drawcalls = 0;
+       std::atomic<uint32_t> pending_pixels = 0;
+-      std::atomic<uint8_t> last_was_gmem = 0;
+       std::atomic<uint8_t> sample_step_streak = 0;
+ 
+     public:
+@@ -1139,10 +1143,14 @@ struct tu_autotune::rp_history {
+          if (pending_pixels.load(std::memory_order_relaxed) != 0u)
+             pending_pixels.store(0u, std::memory_order_relaxed);
+ 
+-         if (!last_was_gmem.load(std::memory_order_relaxed) ||
+-             samples_count.load(std::memory_order_relaxed) < 6u) {
++         /* Throttle both steady-state GMEM and steady-state SYSMEM passes once
++          * converged (>= 6 updates) so settled SYSMEM passes in multi-submit
++          * frames (e.g. 33 partial submits/frame in BOTW) don't allocate
++          * rp_entry BOs and emit per-submit CACHE_FLUSH_TS stalls on every frame.
++          * Any pixel/draw/bw shift still resumes sampling immediately on frame 0.
++          */
++         if (samples_count.load(std::memory_order_relaxed) < 6u)
+             return false;
+-         }
+ 
+          return (skip_counter.fetch_add(1, std::memory_order_relaxed) & 3u) != 0u;
+       }
+@@ -1219,7 +1227,6 @@ struct tu_autotune::rp_history {
+ 
+          bool select_sysmem = sysmem_bandwidth <= gmem_bandwidth;
+          render_mode mode = select_sysmem ? render_mode::SYSMEM : render_mode::GMEM;
+-         last_was_gmem.store(mode == render_mode::GMEM ? 1u : 0u, std::memory_order_relaxed);
+          if (settled_pixels.load(std::memory_order_relaxed) == 0u) {
+             settled_drawcalls.store(rp_state->drawcall_count, std::memory_order_relaxed);
+             settled_bw_sum.store(rp_state->drawcall_bandwidth_per_sample_sum, std::memory_order_relaxed);
+@@ -1524,7 +1531,10 @@ tu_autotune::rp_history_handle::~rp_history_handle()
+    if (!history)
+       return;
+ 
+-   history->last_use_ts.store(os_time_get_nano(), std::memory_order_relaxed);
++   const uint64_t ts = history->approx_now_ns
++      ? history->approx_now_ns->load(std::memory_order_relaxed)
++      : os_time_get_nano();
++   history->last_use_ts.store(ts, std::memory_order_relaxed);
+ 
+    /* Release, so that the reaper can't free the history before the accesses through this handle. */
+    ASSERTED uint32_t old_refcount = history->refcount.fetch_sub(1, std::memory_order_release);
+@@ -1559,7 +1569,10 @@ tu_autotune::find_or_create_rp_history(const rp_key &key)
+    auto it = rp_histories->find(key);
+    if (it != rp_histories->end())
+       return it->second; /* Another thread created the history while we were waiting for the lock. */
+-   auto history = rp_histories->emplace(std::make_pair(key, key.hash));
++   auto history = rp_histories->emplace(
++      std::piecewise_construct,
++      std::forward_as_tuple(key),
++      std::forward_as_tuple(key.hash, &approx_now_ns));
+    return rp_history_handle(history.first->second);
+ }
+ 
+@@ -1700,6 +1713,9 @@ tu_autotune::get_rp_latency_info(uint64_t rp_hash, bool unmark_sensitive)
+ void
+ tu_autotune::process_entries()
+ {
++   if (likely(active_batches.empty()))
++      return;
++
+    uint32_t current_fence = device->global_bo_map->autotune_fence;
+ 
+    while (!active_batches.empty()) {
+@@ -1790,13 +1806,19 @@ tu_autotune::on_submit(struct tu_cmd_buffer **cmd_buffers, uint32_t cmd_buffer_c
+     * processed all entries from prior CBs before we submit any new CBs with the same RP to the GPU.
+     */
+    process_entries();
+-   cleanup_latency_tracking();
+-   reap_old_rp_histories();
++   const uint32_t tick = ++submit_tick;
++   if (unlikely((tick & 31u) == 0u)) {
++      approx_now_ns.store(os_time_get_nano(), std::memory_order_relaxed);
++      if (unlikely((tick & 255u) == 0u)) {
++         cleanup_latency_tracking();
++         reap_old_rp_histories();
++      }
++   }
+ 
+    bool has_results = false;
+    for (uint32_t i = 0; i < cmd_buffer_count; i++) {
+       auto &batch = cmd_buffers[i]->autotune_ctx.batch;
+-      if (batch->requires_processing()) {
++      if (batch && batch->requires_processing()) {
+          has_results = true;
+          break;
+       }
+@@ -1830,7 +1852,7 @@ tu_autotune::on_submit(struct tu_cmd_buffer **cmd_buffers, uint32_t cmd_buffer_c
+ 
+ tu_autotune::tu_autotune(struct tu_device *device, VkResult &result)
+     : device(device), supported_mod_flags(get_supported_mod_flags(device)), active_config(get_env_config()),
+-      rp_histories(std::make_unique<rp_histories_t>())
++      rp_histories(std::make_unique<rp_histories_t>()), approx_now_ns(os_time_get_nano())
+ {
+    tu_bo_suballocator_init(&suballoc, device, 128 * 1024, TU_BO_ALLOC_INTERNAL_RESOURCE, "autotune_suballoc");
+ 
+@@ -1901,18 +1923,27 @@ tu_autotune::cmd_buf_ctx::~cmd_buf_ctx()
+ bool
+ tu_autotune::cmd_buf_ctx::tracks_preempt_latency() const
+ {
+-   return batch->preempt_latency.allocated;
++   return batch && batch->preempt_latency.allocated;
+ }
+ 
+ void
+ tu_autotune::cmd_buf_ctx::snapshot_preempt_data(struct tu_cs *cs)
+ {
+-   batch->snapshot_preempt_data(cs);
++   if (batch)
++      batch->snapshot_preempt_data(cs);
+ }
+ 
+ void
+ tu_autotune::cmd_buf_ctx::reset(struct tu_autotune &autotune)
+ {
++   const bool want_preempt =
++      autotune.active_config.load().test(mod_flag::PREEMPT_OPTIMIZE);
++   if (likely(batch && batch.use_count() == 1 && !batch->active &&
++              batch->preempt_latency.allocated == want_preempt)) {
++      batch->entries.clear();
++      batch->clear_renderpasses();
++      return;
++   }
+    batch = autotune.create_batch();
+ }
+ 
+@@ -1938,15 +1969,42 @@ tu_autotune::cmd_buf_ctx::generate_rp_key(const struct tu_render_pass *pass,
+     * unique hash for each instance to distinguish them. While this approach doesn't address identical renderpasses
+     * across different command buffers, it is good enough in most cases.
+     */
+-   auto it = this->batch->all_renderpasses.find(key.hash);
+-   if (it != this->batch->all_renderpasses.end()) {
+-      key = rp_key(key, it->second);
+-      if (record_instance)
+-         it->second++;
+-   } else {
+-      if (record_instance)
+-         this->batch->all_renderpasses[key.hash] = 1;
++   uint32_t dup_count = 0;
++   bool found = false;
++   for (uint32_t i = 0; i < this->batch->inline_rp_count; i++) {
++      if (this->batch->inline_rps[i].hash == key.hash) {
++         dup_count = this->batch->inline_rps[i].count;
++         if (record_instance)
++            this->batch->inline_rps[i].count++;
++         found = true;
++         break;
++      }
++   }
++   if (!found) {
++      if (likely(!this->batch->overflow_rps)) {
++         if (record_instance) {
++            if (likely(this->batch->inline_rp_count < rp_entry_batch::INLINE_RP_CAP)) {
++               this->batch->inline_rps[this->batch->inline_rp_count++] = { key.hash, 1 };
++            } else {
++               this->batch->overflow_rps =
++                  std::make_unique<std::unordered_map<uint64_t, uint32_t>>();
++               (*this->batch->overflow_rps)[key.hash] = 1;
++            }
++         }
++      } else {
++         auto it = this->batch->overflow_rps->find(key.hash);
++         if (it != this->batch->overflow_rps->end()) {
++            dup_count = it->second;
++            if (record_instance)
++               it->second++;
++            found = true;
++         } else if (record_instance) {
++            (*this->batch->overflow_rps)[key.hash] = 1;
++         }
++      }
+    }
++   if (found)
++      key = rp_key(key, dup_count);
+ 
+    return key;
+ }
+@@ -2026,8 +2084,8 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+             cmd_state->tiling->vsc.tile_count.height)
+          : 0;
+ 
+-   bool has_gmem_input_att = false;
+-   if (pass->subpass_count > 1) {
++   bool has_gmem_input_att = rp_state->input_attachment_read_barrier;
++   if (!has_gmem_input_att && pass->subpass_count > 1) {
+       for (uint32_t s = 0; s < pass->subpass_count && !has_gmem_input_att; s++) {
+          const struct tu_subpass *subpass = &pass->subpasses[s];
+          for (uint32_t j = 0; j < subpass->input_count; j++) {
+diff --git a/src/freedreno/vulkan/tu_autotune.h b/src/freedreno/vulkan/tu_autotune.h
+index 15a1901..0e1c1e4 100644
+--- a/src/freedreno/vulkan/tu_autotune.h
++++ b/src/freedreno/vulkan/tu_autotune.h
+@@ -127,8 +127,27 @@ struct tu_autotune {
+                          valid fence. */
+       uint32_t fence; /* The fence value which is used to signal the completion of the CB submission. This is used to
+                          determine when the entries can be processed. */
++      static constexpr uint32_t INLINE_RP_CAP = 16;
++      struct rp_seen {
++         uint64_t hash;
++         uint32_t count;
++      };
+       std::vector<std::unique_ptr<rp_entry>> entries;
+-      std::unordered_map<uint64_t, uint32_t> all_renderpasses;
++      rp_seen inline_rps[INLINE_RP_CAP];
++      uint32_t inline_rp_count = 0;
++      std::unique_ptr<std::unordered_map<uint64_t, uint32_t>> overflow_rps;
++
++      bool has_renderpasses() const
++      {
++         return inline_rp_count > 0 || (overflow_rps && !overflow_rps->empty());
++      }
++
++      void clear_renderpasses()
++      {
++         inline_rp_count = 0;
++         if (unlikely(overflow_rps != nullptr))
++            overflow_rps->clear();
++      }
+ 
+       rp_batch_preempt_latency preempt_latency;
+ 
+@@ -221,6 +240,8 @@ struct tu_autotune {
+    std::unique_ptr<rp_histories_t> rp_histories;
+    std::shared_mutex rp_mutex;
+    uint64_t last_reap_ts = 0;
++   std::atomic<uint64_t> approx_now_ns{0};
++   uint32_t submit_tick = 0;
+ 
+    /* Note: These will internally lock rp_mutex internally, no need to lock it. */
+    rp_history_handle find_rp_history(const rp_key &key);
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index f02970d..caf84d6 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -4486,16 +4486,18 @@ tu_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd_buffer)
+       tu_bo_finish(cmd_buffer->device, *bo);
+    }
+ 
+-   mtx_lock(&cmd_buffer->device->vis_stream_suballocator_mtx);
+-   util_dynarray_foreach (&cmd_buffer->vis_stream_cs_bos,
+-                          struct tu_vis_stream_patchpoint_cs,
+-                          bo) {
+-      tu_suballoc_bo_free(&cmd_buffer->device->vis_stream_suballocator,
+-                          &bo->cs_bo);
+-      tu_suballoc_bo_free(&cmd_buffer->device->vis_stream_suballocator,
+-                          &bo->fence_bo);
++   if (unlikely(cmd_buffer->vis_stream_cs_bos.size)) {
++      mtx_lock(&cmd_buffer->device->vis_stream_suballocator_mtx);
++      util_dynarray_foreach (&cmd_buffer->vis_stream_cs_bos,
++                             struct tu_vis_stream_patchpoint_cs,
++                             bo) {
++         tu_suballoc_bo_free(&cmd_buffer->device->vis_stream_suballocator,
++                             &bo->cs_bo);
++         tu_suballoc_bo_free(&cmd_buffer->device->vis_stream_suballocator,
++                             &bo->fence_bo);
++      }
++      mtx_unlock(&cmd_buffer->device->vis_stream_suballocator_mtx);
+    }
+-   mtx_unlock(&cmd_buffer->device->vis_stream_suballocator_mtx);
+ 
+    util_dynarray_fini(&cmd_buffer->vis_stream_bos);
+    util_dynarray_fini(&cmd_buffer->vis_stream_cs_bos);
+@@ -4596,16 +4598,18 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
+       tu_bo_finish(cmd_buffer->device, *bo);
+    }
+ 
+-   mtx_lock(&cmd_buffer->device->vis_stream_suballocator_mtx);
+-   util_dynarray_foreach (&cmd_buffer->vis_stream_cs_bos,
+-                          struct tu_vis_stream_patchpoint_cs,
+-                          bo) {
+-      tu_suballoc_bo_free(&cmd_buffer->device->vis_stream_suballocator,
+-                          &bo->cs_bo);
+-      tu_suballoc_bo_free(&cmd_buffer->device->vis_stream_suballocator,
+-                          &bo->fence_bo);
++   if (unlikely(cmd_buffer->vis_stream_cs_bos.size)) {
++      mtx_lock(&cmd_buffer->device->vis_stream_suballocator_mtx);
++      util_dynarray_foreach (&cmd_buffer->vis_stream_cs_bos,
++                             struct tu_vis_stream_patchpoint_cs,
++                             bo) {
++         tu_suballoc_bo_free(&cmd_buffer->device->vis_stream_suballocator,
++                             &bo->cs_bo);
++         tu_suballoc_bo_free(&cmd_buffer->device->vis_stream_suballocator,
++                             &bo->fence_bo);
++      }
++      mtx_unlock(&cmd_buffer->device->vis_stream_suballocator_mtx);
+    }
+-   mtx_unlock(&cmd_buffer->device->vis_stream_suballocator_mtx);
+ 
+    util_dynarray_clear(&cmd_buffer->vis_stream_bos);
+    util_dynarray_clear(&cmd_buffer->vis_stream_cs_bos);
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+index 97d2475..592ba84 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -801,6 +801,19 @@ struct tu_cmd_buffer
+       bool valid;
+    } dynamic_tiling_cache[TU_DYNAMIC_TILING_CACHE_SIZE];
+ 
++#define TU_DYNAMIC_GMEM_CACHE_SIZE 16
++#define TU_DYNAMIC_GMEM_CACHE_MAX_ATTS 10
++   struct tu_dynamic_gmem_cache_entry {
++      uint32_t sigs[TU_DYNAMIC_GMEM_CACHE_MAX_ATTS];
++      uint32_t tile_align_w;
++      uint32_t min_cpp;
++      uint32_t gmem_pixels[TU_GMEM_LAYOUT_COUNT];
++      uint32_t gmem_offset[TU_DYNAMIC_GMEM_CACHE_MAX_ATTS][TU_GMEM_LAYOUT_COUNT];
++      uint32_t gmem_offset_stencil[TU_DYNAMIC_GMEM_CACHE_MAX_ATTS][TU_GMEM_LAYOUT_COUNT];
++      uint8_t attachment_count;
++      bool valid;
++   } dynamic_gmem_cache[TU_DYNAMIC_GMEM_CACHE_SIZE];
++
+    struct tu_cs cs;
+    struct tu_cs draw_cs;
+    struct tu_cs tile_store_cs;
+diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+index 3392219..bd13ba8 100644
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -465,6 +465,7 @@ struct tu_device
+    /* Condition variable for timeline semaphore to notify waiters when a
+     * new submit is executed. */
+    struct u_cnd_monotonic timeline_cond;
++   uint32_t timeline_waiters;
+    mtx_t submit_mutex;
+ 
+    struct fd_perfcntr_state *perfcntrs;
+@@ -492,6 +493,7 @@ struct tu_device
+       uint64_t total_bytes;
+       bool initialized;
+    } kgsl_bo_cache;
++   struct tu_kgsl_queue_submit *kgsl_cached_submit;
+ #endif
+ 
+    uint32_t submit_count;
+diff --git a/src/freedreno/vulkan/tu_knl_kgsl.cc b/src/freedreno/vulkan/tu_knl_kgsl.cc
+index ce8bf37..b4ffe4e 100644
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -1286,6 +1286,7 @@ kgsl_syncobj_wait(struct tu_device *device,
+       struct timespec abstime;
+       timespec_from_nsec(&abstime, abs_timeout_ns);
+ 
++      device->timeline_waiters++;
+       while (s->state == KGSL_SYNCOBJ_STATE_UNSIGNALED) {
+          int ret;
+          if (abs_timeout_ns == UINT64_MAX) {
+@@ -1296,6 +1297,7 @@ kgsl_syncobj_wait(struct tu_device *device,
+                                             &device->submit_mutex, &abstime);
+          }
+          if (ret != thrd_success) {
++            device->timeline_waiters--;
+             mtx_unlock(&device->submit_mutex);
+             if (ret == thrd_timedout)
+                return VK_TIMEOUT;
+@@ -1303,6 +1305,7 @@ kgsl_syncobj_wait(struct tu_device *device,
+             return vk_errorf(device, VK_ERROR_UNKNOWN, "KGSL pending sync wait failed: %d", ret);
+          }
+       }
++      device->timeline_waiters--;
+ 
+       mtx_unlock(&device->submit_mutex);
+    }
+@@ -1744,9 +1747,24 @@ struct tu_kgsl_queue_submit {
+    unsigned cur_vma_range_start;
+ };
+ 
++static void
++kgsl_submit_destroy(struct tu_device *device,
++                    struct tu_kgsl_queue_submit *submit)
++{
++   util_dynarray_fini(&submit->commands);
++   util_dynarray_fini(&submit->ranges);
++   util_dynarray_fini(&submit->bind_cmds);
++   vk_free(&device->vk.alloc, submit);
++}
++
+ static void *
+ kgsl_submit_create(struct tu_device *device)
+ {
++   struct tu_kgsl_queue_submit *submit =
++      __atomic_exchange_n(&device->kgsl_cached_submit, nullptr, __ATOMIC_ACQ_REL);
++   if (likely(submit))
++      return submit;
++
+    return vk_zalloc(&device->vk.alloc, sizeof(struct tu_kgsl_queue_submit), 8,
+                     VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+ }
+@@ -1758,10 +1776,27 @@ kgsl_submit_finish(struct tu_device *device,
+    struct tu_kgsl_queue_submit *submit =
+       static_cast<struct tu_kgsl_queue_submit *>(_submit);
+ 
+-   util_dynarray_fini(&submit->commands);
+-   util_dynarray_fini(&submit->ranges);
+-   util_dynarray_fini(&submit->bind_cmds);
+-   vk_free(&device->vk.alloc, submit);
++   util_dynarray_clear(&submit->commands);
++   util_dynarray_clear(&submit->ranges);
++   util_dynarray_clear(&submit->bind_cmds);
++   submit->cur_vma = NULL;
++   submit->cur_vma_range_start = 0;
++
++   /* Trim oversized transient backing buffers so mega-submits don't pin RAM. */
++   if (unlikely(submit->commands.capacity > 64u * 1024u))
++      util_dynarray_fini(&submit->commands);
++   if (unlikely(submit->ranges.capacity > 16u * 1024u))
++      util_dynarray_fini(&submit->ranges);
++   if (unlikely(submit->bind_cmds.capacity > 16u * 1024u))
++      util_dynarray_fini(&submit->bind_cmds);
++
++   struct tu_kgsl_queue_submit *expected = nullptr;
++   if (likely(__atomic_compare_exchange_n(&device->kgsl_cached_submit,
++                                          &expected, submit, false,
++                                          __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)))
++      return;
++
++   kgsl_submit_destroy(device, submit);
+ }
+ 
+ static void
+@@ -2278,6 +2313,11 @@ kgsl_device_init(struct tu_device *dev)
+ static void
+ kgsl_device_finish(struct tu_device *dev)
+ {
++   struct tu_kgsl_queue_submit *cached =
++      __atomic_exchange_n(&dev->kgsl_cached_submit, nullptr, __ATOMIC_ACQ_REL);
++   if (cached)
++      kgsl_submit_destroy(dev, cached);
++
+    if (dev->kgsl_bo_cache.initialized) {
+       kgsl_bo_cache_drain(dev);
+       mtx_destroy(&dev->kgsl_bo_cache.mtx);
+diff --git a/src/freedreno/vulkan/tu_pass.cc b/src/freedreno/vulkan/tu_pass.cc
+index c762982..e9e2544 100644
+--- a/src/freedreno/vulkan/tu_pass.cc
++++ b/src/freedreno/vulkan/tu_pass.cc
+@@ -1923,7 +1923,67 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
+ 
+    tu_render_pass_check_ib2_skip(pass);
+    tu_render_pass_cond_config(device, pass);
+-   tu_render_pass_gmem_config(pass, device->physical_device);
++
++   if (likely(pass->subpass_count == 1 &&
++              pass->attachment_count > 0 &&
++              pass->attachment_count <= TU_DYNAMIC_GMEM_CACHE_MAX_ATTS)) {
++      static_assert(TU_GMEM_LAYOUT_COUNT == 2,
++                    "Update dynamic_gmem_cache for TU_GMEM_LAYOUT_COUNT");
++      uint32_t sigs[TU_DYNAMIC_GMEM_CACHE_MAX_ATTS];
++      uint32_t h = pass->attachment_count * 2654435761u;
++      for (uint32_t i = 0; i < pass->attachment_count; i++) {
++         const struct tu_render_pass_attachment *att = &pass->attachments[i];
++         uint32_t sig = (att->gmem ? 1u : 0u) |
++                        ((att->format == VK_FORMAT_D32_SFLOAT_S8_UINT ? 1u : 0u) << 1) |
++                        ((uint32_t)att->samples << 2) |
++                        ((uint32_t)att->cpp << 10);
++         sigs[i] = sig;
++         h = (h ^ sig) * 2246822519u;
++      }
++      h ^= h >> 16;
++      struct tu_cmd_buffer::tu_dynamic_gmem_cache_entry *entry =
++         &cmd_buffer->dynamic_gmem_cache[h & (TU_DYNAMIC_GMEM_CACHE_SIZE - 1)];
++
++      if (likely(entry->valid &&
++                 entry->attachment_count == pass->attachment_count &&
++                 memcmp(entry->sigs, sigs,
++                        pass->attachment_count * sizeof(uint32_t)) == 0)) {
++         pass->tile_align_w = entry->tile_align_w;
++         pass->min_cpp = entry->min_cpp;
++         pass->gmem_pixels[0] = entry->gmem_pixels[0];
++         pass->gmem_pixels[1] = entry->gmem_pixels[1];
++         for (uint32_t i = 0; i < pass->attachment_count; i++) {
++            struct tu_render_pass_attachment *att = &pass->attachments[i];
++            if (!att->gmem)
++               continue;
++            att->gmem_offset[0] = entry->gmem_offset[i][0];
++            att->gmem_offset[1] = entry->gmem_offset[i][1];
++            if (att->format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
++               att->gmem_offset_stencil[0] = entry->gmem_offset_stencil[i][0];
++               att->gmem_offset_stencil[1] = entry->gmem_offset_stencil[i][1];
++            }
++         }
++      } else {
++         tu_render_pass_gmem_config(pass, device->physical_device);
++         entry->attachment_count = pass->attachment_count;
++         memcpy(entry->sigs, sigs, pass->attachment_count * sizeof(uint32_t));
++         entry->tile_align_w = pass->tile_align_w;
++         entry->min_cpp = pass->min_cpp;
++         entry->gmem_pixels[0] = pass->gmem_pixels[0];
++         entry->gmem_pixels[1] = pass->gmem_pixels[1];
++         for (uint32_t i = 0; i < pass->attachment_count; i++) {
++            const struct tu_render_pass_attachment *att = &pass->attachments[i];
++            entry->gmem_offset[i][0] = att->gmem_offset[0];
++            entry->gmem_offset[i][1] = att->gmem_offset[1];
++            entry->gmem_offset_stencil[i][0] = att->gmem_offset_stencil[0];
++            entry->gmem_offset_stencil[i][1] = att->gmem_offset_stencil[1];
++         }
++         entry->valid = true;
++      }
++   } else {
++      tu_render_pass_gmem_config(pass, device->physical_device);
++   }
++
+    tu_render_pass_bandwidth_config(pass, device->physical_device);
+    tu_render_pass_calc_views(pass);
+ }
+diff --git a/src/freedreno/vulkan/tu_queue.cc b/src/freedreno/vulkan/tu_queue.cc
+index bc9d049..1fc06ec 100644
+--- a/src/freedreno/vulkan/tu_queue.cc
++++ b/src/freedreno/vulkan/tu_queue.cc
+@@ -188,25 +188,34 @@ resolve_vis_stream_patchpoints(struct tu_queue *queue,
+       1 : MIN2(MAX2(rp_count, 1), TU_MAX_VIS_STREAMS);
+    uint32_t vis_stream_count;
+ 
+-   mtx_lock(&dev->vis_stream_mtx);
+-
+-   if (!dev->vis_stream_bo || max_size > dev->vis_stream_size ||
+-       min_vis_stream_count > dev->vis_stream_count) {
+-      dev->vis_stream_count = MAX2(dev->vis_stream_count,
+-                                   min_vis_stream_count);
+-      dev->vis_stream_size = MAX2(dev->vis_stream_size, max_size);
+-      if (dev->vis_stream_bo)
+-         tu_bo_finish(dev, dev->vis_stream_bo);
+-      result = tu_bo_init_new(dev, &dev->vk.base, &dev->vis_stream_bo,
+-                              dev->vis_stream_size * dev->vis_stream_count, 
+-                              TU_BO_ALLOC_INTERNAL_RESOURCE,
+-                              "visibility stream");
+-   }
++   /* Caller holds dev->submit_mutex; skip vis_stream_mtx on the steady-state
++    * path when the visibility stream BO is already large enough.
++    */
++   if (likely(dev->vis_stream_bo && max_size <= dev->vis_stream_size &&
++              min_vis_stream_count <= dev->vis_stream_count)) {
++      bo = dev->vis_stream_bo;
++      vis_stream_count = dev->vis_stream_count;
++   } else {
++      mtx_lock(&dev->vis_stream_mtx);
++
++      if (!dev->vis_stream_bo || max_size > dev->vis_stream_size ||
++          min_vis_stream_count > dev->vis_stream_count) {
++         dev->vis_stream_count = MAX2(dev->vis_stream_count,
++                                      min_vis_stream_count);
++         dev->vis_stream_size = MAX2(dev->vis_stream_size, max_size);
++         if (dev->vis_stream_bo)
++            tu_bo_finish(dev, dev->vis_stream_bo);
++         result = tu_bo_init_new(dev, &dev->vk.base, &dev->vis_stream_bo,
++                                 dev->vis_stream_size * dev->vis_stream_count,
++                                 TU_BO_ALLOC_INTERNAL_RESOURCE,
++                                 "visibility stream");
++      }
+ 
+-   bo = dev->vis_stream_bo;
+-   vis_stream_count = dev->vis_stream_count;
++      bo = dev->vis_stream_bo;
++      vis_stream_count = dev->vis_stream_count;
+ 
+-   mtx_unlock(&dev->vis_stream_mtx);
++      mtx_unlock(&dev->vis_stream_mtx);
++   }
+ 
+    if (!bo)
+       return result;
+@@ -428,9 +437,12 @@ queue_submit_sparse(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
+    }
+ 
+    device->submit_count++;
++   {
++      const bool wake_waiters = device->timeline_waiters > 0;
++      mtx_unlock(&device->submit_mutex);
++      if (unlikely(wake_waiters))
++         u_cnd_monotonic_broadcast(&queue->device->timeline_cond);
++   }
+ 
+-   mtx_unlock(&device->submit_mutex);
+-   u_cnd_monotonic_broadcast(&queue->device->timeline_cond);
+-
+ out:
+    tu_submit_finish(device, submit);
+@@ -620,9 +632,12 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
+    }
+ 
+    device->submit_count++;
++   {
++      const bool wake_waiters = device->timeline_waiters > 0;
++      mtx_unlock(&device->submit_mutex);
++      if (unlikely(wake_waiters))
++         u_cnd_monotonic_broadcast(&queue->device->timeline_cond);
++   }
+ 
+-   mtx_unlock(&device->submit_mutex);
+-   u_cnd_monotonic_broadcast(&queue->device->timeline_cond);
+-
+    u_trace_context_process(&device->trace_context, false);
+ 
