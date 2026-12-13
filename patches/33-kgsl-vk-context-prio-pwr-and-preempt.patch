@@ -9,8 +9,10 @@ On Retroid Pocket Duo (Adreno 722, Android 16 / Linux 6.6.127 KGSL):
 2. Apply thermally-safe KGSL_PROP_PWR_CONSTRAINT + KGSL_PROP_L3_PWR_CONSTRAINT
    (KGSL_CONSTRAINT_PWR_MAX, always bounded by kernel thermal_pwrlevel; never
    touches KGSL_PROP_PWRCTRL) on queue creation and clear both on queue destroy
-   (opt-out TU_NO_PWR_CONSTRAINT=1). Cuts 200-submit latency down to ~12.3 ms
-   and unlocks full L3/bus bandwidth during active GPU bursts.
+   (opt-out TU_NO_PWR_CONSTRAINT=1). For engines that run their own dynamic KGSL
+   clock-floor governor (Peanuts Native "nxnative"), keep KGSL_CONTEXT_PWR_CONSTRAINT
+   on the context but skip Turnip's permanent PWR_MAX override (opt-in
+   TU_FORCE_PWR_CONSTRAINT=1) to prevent thermal throttling during prewarm/menus.
 3. Restore SP_UPDATE_CNTL and tu_init_hw_rp() in tu_emit_bin_preamble() so L1
    skipsaverestore preemption between GMEM tiles cleanly restores SP/VPC/RB state
    (verified 30/30 bit-exact across active SurfaceFlinger preemptions).
@@ -66,16 +68,28 @@ index 4e71581..d173698 100644
           return vk_startup_errorf(device->instance, result, "bin restore");
  
 diff --git a/src/freedreno/vulkan/tu_knl_kgsl.cc b/src/freedreno/vulkan/tu_knl_kgsl.cc
-index 45f07ea..c51c048 100644
+index ba7ebd6..b080046 100644
 --- a/src/freedreno/vulkan/tu_knl_kgsl.cc
 +++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
-@@ -50,24 +50,99 @@ safe_ioctl(int fd, unsigned long request, void *arg)
+@@ -8,6 +8,7 @@
+ #include <linux/dma-heap.h>
+ #include <poll.h>
+ #include <stdint.h>
++#include <string.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
+ 
+@@ -50,24 +51,114 @@ safe_ioctl(int fd, unsigned long request, void *arg)
  static int
  kgsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
  {
 +   static int no_pwr_constraint = -1;
 +   if (unlikely(no_pwr_constraint < 0))
 +      no_pwr_constraint = debug_get_bool_option("TU_NO_PWR_CONSTRAINT", false) ? 1 : 0;
++
++   static int force_pwr_constraint = -1;
++   if (unlikely(force_pwr_constraint < 0))
++      force_pwr_constraint = debug_get_bool_option("TU_FORCE_PWR_CONSTRAINT", false) ? 1 : 0;
 +
 +   static int prio_opt = -1;
 +   if (unlikely(prio_opt < 0))
@@ -89,7 +103,18 @@ index 45f07ea..c51c048 100644
 +    * request interactive gaming priority, and enable thermally-safe
 +    * KGSL_CONTEXT_PWR_CONSTRAINT + L3_PWR_CONSTRAINT (bounded by kernel
 +    * thermal_pwrlevel; never touches KGSL_PROP_PWRCTRL).
++    *
++    * Peanuts Native (engine_name "nxnative") already runs its own dynamic
++    * KGSL clock-floor governor (dropping to 0% in prewarm/menus and raising
++    * under load); keep KGSL_CONTEXT_PWR_CONSTRAINT in drawctxt flags so it
++    * can manage clocks freely, but skip Turnip's permanent PWR_MAX override
++    * on nxnative (unless TU_FORCE_PWR_CONSTRAINT=1) to prevent premature
++    * thermal throttling during long sessions.
 +    */
++   const char *engine_name = dev->instance->vk.app_info.engine_name;
++   const bool is_nxnative = engine_name && strcmp(engine_name, "nxnative") == 0;
++   const bool apply_pwr_max = !no_pwr_constraint && (!is_nxnative || force_pwr_constraint);
++
 +   uint32_t base_flags = KGSL_CONTEXT_NO_GMEM_ALLOC |
 +                         KGSL_CONTEXT_PREAMBLE |
 +                         (KGSL_CONTEXT_TYPE_VK << KGSL_CONTEXT_TYPE_SHIFT) |
@@ -107,7 +132,7 @@ index 45f07ea..c51c048 100644
     int ret = safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_DRAWCTXT_CREATE, &req);
 -   if (ret)
 -      return ret;
-+   bool has_pwr_flag = !no_pwr_constraint && ret == 0;
++   bool has_pwr_flag = apply_pwr_max && ret == 0;
 +
 +   if (ret) {
 +      /* Fallback if an older KGSL kernel rejects NO_SNAPSHOT or PWR_CONSTRAINT */
