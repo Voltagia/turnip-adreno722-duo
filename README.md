@@ -56,6 +56,11 @@ Matched heat-soaked heavy open-world windows (`≥180` render passes, `≥4,000`
 
 ### 2. *Mario Kart 8 Deluxe — Sky-High Sundae* (`Peanuts Native 0.2.1`, 120 Hz Panel, 36 Race Windows / 13,200 Frames)
 
+| Before (`Turnip Duo v14.3` — far-plane 1-ULP depth loss) | After (`Turnip Duo v14.5` — Patch 43 far-plane fix) |
+| :---: | :---: |
+| ![Sky-High Sundae before fix on Turnip Duo v14.3](assets/screenshots/mk8d-sky-high-sundae-before-v14.3.jpg) | ![Sky-High Sundae after fix on Turnip Duo v14.5](assets/screenshots/mk8d-sky-high-sundae-after-v14.5.jpg) |
+| *Flickering salmon-pink skybox triangles · `GPU 10.5 ms` · `1% low 46 FPS`* | *100% clean blue sky · `GPU 9.5 ms` (`-1.0 ms`) · `1% low 49 FPS`* |
+
 | Live Metric (Sky-High Sundae Race, `SGSR1`, 60 FPS Cap) | Turnip Duo `v14.3` | **Turnip Duo `v14.4` / `v14.5`** | Delta |
 | :--- | :---: | :---: | :---: |
 | **Sky-High Sundae salmon skybox flicker** | Severe | **0 (100% clean blue sky)** | **100% Fixed (Patch 43)** |
