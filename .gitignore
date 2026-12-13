@@ -1,0 +1,15 @@
+# Build outputs and worktrees
+turnip_workdir/
+out/
+release/
+RELEASE_NOTES.md
+.ccache/
+
+# Logs and local PGO profiles
+*.log
+*.profraw
+*.profdata
+
+# Python cache
+__pycache__/
+*.pyc

@@ -12,12 +12,12 @@
 #            Zink dlopen()s libvulkan.so, so the launcher picks the Turnip.
 #
 # Usage:
-#   BUILD_VERSION=14.5 bash turnip_builder.sh
-#   BUILD_VERSION=14.5 BUILD_TARGET=glibc bash turnip_builder.sh
-#   BUILD_VERSION=14.5 BUILD_TARGET=zink bash turnip_builder.sh
+#   BUILD_VERSION=14.6 bash turnip_builder.sh
+#   BUILD_VERSION=14.6 BUILD_TARGET=glibc bash turnip_builder.sh
+#   BUILD_VERSION=14.6 BUILD_TARGET=zink bash turnip_builder.sh
 #
 # Settings (environment variables, all optional except BUILD_VERSION):
-#   BUILD_VERSION     Release version, e.g. 14.5 (used in zip name and meta.json)
+#   BUILD_VERSION     Release version, e.g. 14.6 (used in zip name and meta.json)
 #   BUILD_TARGET      android (default), glibc or zink
 #   MESA_REPO         Mesa git repository   (default: upstream GitLab)
 #   MESA_REF          Branch, tag or commit (default: main)

@@ -1,0 +1,305 @@
+From: Turnip Duo
+Subject: tu: eliminate static-state bind-pipeline ping-pong and dedup push descriptor templates
+
+1. When an app calls vkCmdBindVertexBuffers2(..., pStrides) on a pipeline with
+   static vertex input strides, Mesa sets MESA_VK_DYNAMIC_VI_BINDING_STRIDES in
+   dynamic_graphics_state.set and .dirty. Previously, rebinding the same
+   pipeline failed Patch 27's tu_bitset_disjoint() check on every draw, forcing
+   full CP_SET_DRAW_STATE re-emission and TU_CMD_DIRTY_DESC_SETS |
+   TU_CMD_DIRTY_SHADER_CONSTS | TU_CMD_DIRTY_VS_PARAMS | TU_CMD_DIRTY_PROGRAM.
+   Because pipeline->static_state_mask only contains states precompiled into
+   pipeline->dynamic_state[] and protected by cmd->state.pipeline_draw_states
+   in tu_emit_draw_state(), keep the same-pipeline fast path active whenever
+   pipeline_draw_states == pipeline->set_state_mask, while still clearing
+   static_state_mask from dyn.set and dyn.dirty.
+2. In tu6_draw_common(), mask out bound_gfx_pipeline->static_state_mask from
+   dyn.dirty before checking whether tu_emit_draw_state() and cached draw
+   bandwidth need to run.
+3. Deduplicate vkCmdPushDescriptorSetWithTemplate2KHR updates just like Patch 42
+   does for vkCmdPushDescriptorSetKHR, skipping sub_cs allocation, WC memcpy,
+   and bindless descriptor dirtying when pushed descriptors are unchanged.
+---
+--- a/src/freedreno/vulkan/tu_descriptor_set.h
++++ b/src/freedreno/vulkan/tu_descriptor_set.h
+@@ -238,6 +238,15 @@
+    VkDescriptorUpdateTemplate descriptorUpdateTemplate,
+    const void *pData);
+ 
++template <chip CHIP>
++bool
++tu_update_push_descriptor_set_with_template(
++   const struct tu_device *device,
++   struct tu_descriptor_set *set,
++   VkDescriptorUpdateTemplate descriptorUpdateTemplate,
++   const void *pData,
++   bool force_dirty);
++
+ static inline const struct tu_sampler *
+ tu_immutable_samplers(const struct tu_descriptor_set_layout *set,
+                       const struct tu_descriptor_set_binding_layout *binding)
+--- a/src/freedreno/vulkan/tu_descriptor_set.cc
++++ b/src/freedreno/vulkan/tu_descriptor_set.cc
+@@ -2083,6 +2083,154 @@
+ TU_GENX(tu_update_descriptor_set_with_template);
+ 
+ template <chip CHIP>
++bool
++tu_update_push_descriptor_set_with_template(
++   const struct tu_device *device,
++   struct tu_descriptor_set *set,
++   VkDescriptorUpdateTemplate descriptorUpdateTemplate,
++   const void *pData,
++   bool force_dirty)
++{
++   VK_FROM_HANDLE(tu_descriptor_update_template, templ,
++                  descriptorUpdateTemplate);
++   bool changed = force_dirty;
++
++   for (uint32_t i = 0; i < templ->entry_count; i++) {
++      const struct tu_descriptor_update_template_entry *e = &templ->entry[i];
++      uint32_t *ptr = set->mapped_ptr;
++      const void *src = static_cast<const char *>(pData) + e->src_offset;
++      const struct tu_descriptor_update_template_sampler *samplers =
++         e->immutable_samplers;
++
++      if (e->descriptor_type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
++         uint8_t *dst = reinterpret_cast<uint8_t *>(ptr) + e->dst_offset;
++         if (changed || memcmp(dst, src, e->descriptor_count) != 0) {
++            memcpy(dst, src, e->descriptor_count);
++            changed = true;
++         }
++         continue;
++      }
++
++      const uint32_t stride_dw = e->dst_stride;
++      const uint32_t stride_bytes = stride_dw * 4u;
++      ptr += e->dst_offset;
++
++      for (unsigned j = 0; j < e->descriptor_count; ++j) {
++         switch (e->descriptor_type) {
++         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: {
++            VkDescriptorAddressInfoEXT addr =
++               buffer_info_to_address(static_cast<const VkDescriptorBufferInfo *>(src));
++            uint64_t va = addr.address;
++            uint32_t range = va ? DIV_ROUND_UP(addr.range, 16) : 0;
++            uint32_t d0 = A6XX_UBO_0_BASE_LO(va);
++            uint32_t d1 = A6XX_UBO_1_BASE_HI(va >> 32) | A6XX_UBO_1_SIZE(range);
++            if (changed || ptr[0] != d0 || ptr[1] != d1) {
++               ptr[0] = d0;
++               ptr[1] = d1;
++               memset(ptr + 2, 0, (FDL6_TEX_CONST_DWORDS - 2) * sizeof(uint32_t));
++               changed = true;
++            }
++            break;
++         }
++         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: {
++            uint32_t tmp[3 * FDL6_TEX_CONST_DWORDS];
++            if (changed || stride_bytes > sizeof(tmp)) {
++               write_buffer_descriptor<CHIP>(device, ptr,
++                                             static_cast<const VkDescriptorBufferInfo *>(src));
++               changed = true;
++            } else {
++               write_buffer_descriptor<CHIP>(device, tmp,
++                                             static_cast<const VkDescriptorBufferInfo *>(src));
++               if (memcmp(ptr, tmp, stride_bytes) != 0) {
++                  memcpy(ptr, tmp, stride_bytes);
++                  changed = true;
++               }
++            }
++            break;
++         }
++         case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
++         case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
++         case VK_DESCRIPTOR_TYPE_SAMPLE_WEIGHT_IMAGE_QCOM:
++         case VK_DESCRIPTOR_TYPE_BLOCK_MATCH_IMAGE_QCOM:
++         case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: {
++            uint32_t tmp[2 * FDL6_TEX_CONST_DWORDS];
++            if (changed || stride_bytes > sizeof(tmp)) {
++               write_image_descriptor(ptr, e->descriptor_type,
++                                      static_cast<const VkDescriptorImageInfo *>(src));
++               changed = true;
++            } else {
++               write_image_descriptor(tmp, e->descriptor_type,
++                                      static_cast<const VkDescriptorImageInfo *>(src));
++               if (memcmp(ptr, tmp, stride_bytes) != 0) {
++                  memcpy(ptr, tmp, stride_bytes);
++                  changed = true;
++               }
++            }
++            break;
++         }
++         case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: {
++            uint32_t tmp[2 * FDL6_TEX_CONST_DWORDS];
++            if (changed || stride_bytes > sizeof(tmp)) {
++               write_combined_image_sampler_descriptor(ptr, e->descriptor_type,
++                                                       static_cast<const VkDescriptorImageInfo *>(src),
++                                                       !samplers,
++                                                       sampler_has_subsampled_bit(samplers, j));
++               if (e->copy_immutable_samplers)
++                  write_sampler_push(ptr + FDL6_TEX_CONST_DWORDS, &samplers[j]);
++               changed = true;
++            } else {
++               memcpy(tmp, ptr, stride_bytes);
++               write_combined_image_sampler_descriptor(tmp, e->descriptor_type,
++                                                       static_cast<const VkDescriptorImageInfo *>(src),
++                                                       !samplers,
++                                                       sampler_has_subsampled_bit(samplers, j));
++               if (e->copy_immutable_samplers)
++                  write_sampler_push(tmp + FDL6_TEX_CONST_DWORDS, &samplers[j]);
++               if (memcmp(ptr, tmp, stride_bytes) != 0) {
++                  memcpy(ptr, tmp, stride_bytes);
++                  changed = true;
++               }
++            }
++            break;
++         }
++         case VK_DESCRIPTOR_TYPE_SAMPLER: {
++            uint32_t tmp[FDL6_TEX_CONST_DWORDS];
++            if (changed || stride_bytes > sizeof(tmp)) {
++               if (!samplers)
++                  write_sampler_descriptor(ptr, static_cast<const VkDescriptorImageInfo *>(src)->sampler);
++               else if (e->copy_immutable_samplers)
++                  write_sampler_push(ptr, &samplers[j]);
++               changed = true;
++            } else {
++               memcpy(tmp, ptr, stride_bytes);
++               if (!samplers)
++                  write_sampler_descriptor(tmp, static_cast<const VkDescriptorImageInfo *>(src)->sampler);
++               else if (e->copy_immutable_samplers)
++                  write_sampler_push(tmp, &samplers[j]);
++               if (memcmp(ptr, tmp, stride_bytes) != 0) {
++                  memcpy(ptr, tmp, stride_bytes);
++                  changed = true;
++               }
++            }
++            break;
++         }
++         default:
++            /* Rare types (texel buffers, acceleration structures): fall back cleanly */
++            tu_update_descriptor_set_with_template<CHIP>(device, set,
++                                                         descriptorUpdateTemplate,
++                                                         pData);
++            return true;
++         }
++         src = static_cast<const char *>(src) + e->src_stride;
++         ptr += stride_dw;
++      }
++   }
++
++   return changed;
++}
++TU_GENX(tu_update_push_descriptor_set_with_template);
++
++template <chip CHIP>
+ VKAPI_ATTR void VKAPI_CALL
+ tu_UpdateDescriptorSetWithTemplate(
+    VkDevice _device,
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -5618,28 +5618,31 @@
+    struct tu_descriptor_set *set =
+       &tu_get_descriptors_state(cmd, templ->bind_point)->push_set;
+ 
+-   struct tu_cs_memory set_mem;
+-   VkResult result = tu_cs_alloc(&cmd->sub_cs,
+-                                 DIV_ROUND_UP(layout->size, FDL6_TEX_CONST_DWORDS * 4),
+-                                 FDL6_TEX_CONST_DWORDS, &set_mem);
+-   if (result != VK_SUCCESS) {
++   VkResult result = tu_push_descriptor_set_update_layout(cmd->device, set, layout);
++   if (unlikely(result != VK_SUCCESS)) {
+       vk_command_buffer_set_error(&cmd->vk, result);
+       return;
+    }
+ 
+-   result = tu_push_descriptor_set_update_layout(cmd->device, set, layout);
+-   if (result != VK_SUCCESS) {
+-      vk_command_buffer_set_error(&cmd->vk, result);
+-      return;
+-   }
+-
+-   tu_update_descriptor_set_with_template<CHIP>(
++   const bool force_dirty = (set->va == 0);
++   const bool changed = tu_update_push_descriptor_set_with_template<CHIP>(
+       cmd->device, set,
+       pPushDescriptorSetWithTemplateInfo->descriptorUpdateTemplate,
+-      pPushDescriptorSetWithTemplateInfo->pData);
+-
+-   memcpy(set_mem.map, set->mapped_ptr, layout->size);
+-   set->va = set_mem.iova;
++      pPushDescriptorSetWithTemplateInfo->pData,
++      force_dirty);
++
++   if (changed) {
++      struct tu_cs_memory set_mem;
++      result = tu_cs_alloc(&cmd->sub_cs,
++                           DIV_ROUND_UP(layout->size, FDL6_TEX_CONST_DWORDS * 4),
++                           FDL6_TEX_CONST_DWORDS, &set_mem);
++      if (unlikely(result != VK_SUCCESS)) {
++         vk_command_buffer_set_error(&cmd->vk, result);
++         return;
++      }
++      memcpy(set_mem.map, set->mapped_ptr, layout->size);
++      set->va = set_mem.iova;
++   }
+ 
+    tu_bind_push_descriptor_set(
+       cmd, pPushDescriptorSetWithTemplateInfo->layout, pipe_layout, set, layout,
+@@ -6067,20 +6070,30 @@
+    struct tu_graphics_pipeline *gfx_pipeline = tu_pipeline_to_graphics(pipeline);
+ 
+    /* Skip redundant re-binds of the exact same graphics pipeline within the
+-    * same render pass and subpass when draw states are live and no precompiled
+-    * static state was overwritten by a vkCmdSet* call. Any non-precompiled
+-    * static state in gfx_pipeline->dynamic_state is still synced (no-op unless
+-    * a vkCmdSet* disturbed it), avoiding CP_SET_DRAW_STATE emission and
+-    * unnecessary DESC_SETS/SHADER_CONSTS/VS_PARAMS/PROGRAM dirtying.
++    * same render pass and subpass when draw states are live and all precompiled
++    * static draw states remain active (protected from dynamic overwrite by
++    * cmd->state.pipeline_draw_states in tu_emit_draw_state()).
++    *
++    * Clear pipeline->static_state_mask from dyn.set and dyn.dirty (e.g.
++    * VI_BINDING_STRIDES set by vkCmdBindVertexBuffers2 with pStrides) so that
++    * a subsequent dynamic pipeline still detects changes, without falling back
++    * to full CP_SET_DRAW_STATE and DESC_SETS/SHADER_CONSTS/PROGRAM re-emission.
+     */
+    if (cmd->state.bound_gfx_pipeline == pipeline &&
+        !(cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE) &&
+        cmd->state.pass != NULL &&
+        cmd->state.pass == cmd->state.bound_gfx_pass &&
+        cmd->state.subpass == cmd->state.bound_gfx_subpass &&
+-       tu_bitset_disjoint(cmd->vk.dynamic_graphics_state.set,
+-                          pipeline->static_state_mask,
+-                          ARRAY_SIZE(pipeline->static_state_mask))) {
++       (cmd->state.pipeline_draw_states == pipeline->set_state_mask ||
++        tu_bitset_disjoint(cmd->vk.dynamic_graphics_state.set,
++                           pipeline->static_state_mask,
++                           ARRAY_SIZE(pipeline->static_state_mask)))) {
++      BITSET_ANDNOT(cmd->vk.dynamic_graphics_state.set,
++                    cmd->vk.dynamic_graphics_state.set,
++                    pipeline->static_state_mask);
++      BITSET_ANDNOT(cmd->vk.dynamic_graphics_state.dirty,
++                    cmd->vk.dynamic_graphics_state.dirty,
++                    pipeline->static_state_mask);
+       if (!BITSET_IS_EMPTY(gfx_pipeline->dynamic_state.set))
+          vk_cmd_set_dynamic_graphics_state(&cmd->vk,
+                                            &gfx_pipeline->dynamic_state);
+@@ -9159,6 +9172,19 @@
+       TU_CMD_DIRTY_RAST_ORDER | TU_CMD_DIRTY_FEEDBACK_LOOPS;
+ 
+    bool dyn_dirty = !BITSET_IS_EMPTY(cmd->vk.dynamic_graphics_state.dirty);
++   if (dyn_dirty && cmd->state.bound_gfx_pipeline &&
++       cmd->state.pipeline_draw_states ==
++          cmd->state.bound_gfx_pipeline->set_state_mask) {
++      /* Mask out precompiled static draw-state bits (such as VI_BINDING_STRIDES
++       * dirtied by vkCmdBindVertexBuffers2 with pStrides on a static-stride
++       * pipeline) so tu_emit_draw_state() and bandwidth recalculation are
++       * skipped when no actual dynamic state changed.
++       */
++      BITSET_ANDNOT(cmd->vk.dynamic_graphics_state.dirty,
++                    cmd->vk.dynamic_graphics_state.dirty,
++                    cmd->state.bound_gfx_pipeline->static_state_mask);
++      dyn_dirty = !BITSET_IS_EMPTY(cmd->vk.dynamic_graphics_state.dirty);
++   }
+    uint32_t dynamic_draw_state_dirty = 0;
+    if (dyn_dirty ||
+        (cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE_EMIT_MASK)) {

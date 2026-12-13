@@ -1,0 +1,91 @@
+From: Turnip Duo
+Subject: tu: keep per-draw LRZ write disable for opaque read-only stencil tests
+
+Upstream tu6_calculate_lrz_state() permanently disables LRZ writes for the
+entire remainder of a render pass whenever any draw enables stencil testing
+with a compare op other than ALWAYS and depth write enabled, even when no
+stencil writes have occurred in the render pass and the draw is opaque.
+
+In 3DS (Azahar / PICA200) and Switch workloads that toggle stencil tests
+mid-pass before subsequent opaque layers, permanently disabling LRZ writes
+eliminates cross-layer binning-pass LRZ culling for every draw that follows.
+
+Disable gras_lrz_cntl.lrz_write for the stencil-tested draw itself (just like
+FS discard / alpha-to-coverage), and only escalate to
+tu_lrz_disable_write_for_rp() when stencil was written in the render pass
+(tracked across secondary cmdbuf / suspend-resume boundaries), an occlusion
+query may be running, or the draw is recorded in a secondary / resumed
+pre-chain command buffer. Blending, partial color masks, and skipped color
+writes remain guarded by the existing conservative LRZ checks immediately below.
+---
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -339,6 +339,8 @@
+    struct {
+       uint8_t write_mask;
+       bool has_depth_dependent_stencil_write;
++      bool has_stencil_write;
++      bool has_stencil_test_depth_write;
+       bool incompatible;
+    } lrz_stencil_tag;
+ 
+--- a/src/freedreno/vulkan/tu_lrz.cc
++++ b/src/freedreno/vulkan/tu_lrz.cc
+@@ -1132,13 +1132,17 @@
+    const auto &src = secondary_rp.lrz_stencil_tag;
+ 
+    dst.has_depth_dependent_stencil_write |= src.has_depth_dependent_stencil_write;
++   dst.has_stencil_write |= src.has_stencil_write;
++   dst.has_stencil_test_depth_write |= src.has_stencil_test_depth_write;
+    dst.incompatible |= src.incompatible;
+    if (!dst.write_mask)
+       dst.write_mask = src.write_mask;
+    else if (src.write_mask && dst.write_mask != src.write_mask)
+       dst.incompatible = true;
+ 
+-   if (!cmd->state.rp.lrz_write_disabled && dst.has_depth_dependent_stencil_write && dst.incompatible) {
++   if (!cmd->state.rp.lrz_write_disabled &&
++       ((dst.has_depth_dependent_stencil_write && dst.incompatible) ||
++        (dst.has_stencil_write && dst.has_stencil_test_depth_write))) {
+       tu_lrz_disable_write_for_rp(cmd, "incompatible stencil writes based on depth test in s/r chain or secondary");
+       TU_CALLX(cmd->device, tu_lrz_emit_disable_write_for_rp)(cs);
+    }
+@@ -1478,6 +1482,9 @@
+    if (z_write_enable && lrz_direction != TU_LRZ_UNKNOWN)
+       cmd->state.lrz.prev_direction = lrz_direction;
+ 
++   if (cmd->state.stencil_front_write || cmd->state.stencil_back_write)
++      cmd->state.rp.lrz_stencil_tag.has_stencil_write = true;
++
+    if (cmd->vk.dynamic_graphics_state.ds.stencil.test_enable) {
+       bool frag_may_be_killed_by_stencil =
+          !(cmd->vk.dynamic_graphics_state.ds.stencil.front.op.compare ==
+@@ -1486,10 +1493,26 @@
+               VK_COMPARE_OP_ALWAYS);
+ 
+       /* Stencil test happens after LRZ is written, so if stencil could kill
+-       * the fragment - we cannot write LRZ.
++       * the fragment - this draw cannot write LRZ during binning.
++       *
++       * When no stencil writes have occurred in this RP (and this draw is not
++       * writing stencil, not in a secondary/resumed pre-chain, and not inside
++       * an occlusion query), culling an earlier draw via a later opaque draw's
++       * LRZ behaves identically to FS discard / alpha-to-coverage: blending,
++       * partial color masks, and skipped color writes are already guarded
++       * below. Only disable LRZ writes for the entire RP if stencil writes
++       * exist in the RP or cannot be tracked locally.
+        */
+       if (frag_may_be_killed_by_stencil && z_write_enable) {
+-         tu_lrz_disable_write_for_rp(cmd, "Stencil may kill fragments");
++         gras_lrz_cntl.lrz_write = false;
++         cmd->state.rp.lrz_stencil_tag.has_stencil_test_depth_write = true;
++
++         if (cmd->state.rp.lrz_stencil_tag.has_stencil_write ||
++             cmd->state.occlusion_query_may_be_running ||
++             cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY ||
++             cmd->state.suspend_resume == SR_IN_PRE_CHAIN) {
++            tu_lrz_disable_write_for_rp(cmd, "Stencil may kill fragments");
++         }
+       }
+ 
+       /* Because the LRZ test runs first, failing the LRZ test may result in

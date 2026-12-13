@@ -1,0 +1,245 @@
+From: Turnip Duo
+Subject: ir3/tu: skip unnecessary safe_const_variant compilations
+
+On A7xx, max_const_safe is sized for 5 simultaneous graphics stages (100 vec4s
+out of the 512-vec4 shared const file). As a result, every Switch/3D vertex
+shader using UBO skinning or camera matrices (typical constlen 128-200) compiles
+four full ir3 variants (VS + binning VS + safe VS + safe binning VS), doubling
+backend compile time, GPU shader BO footprint, and disk-cache size even when
+VS + FS << 512 and safe_const_variant is never used.
+
+1. In ir3_exceeds_safe_constlen(): for standalone VS (!has_gs && !tessellation)
+   on gen >= 6, raise the threshold to min((max_const_pipeline - shared)/2,
+   max_const_geom - shared_geom) (256 vec4s on A722). Since ir3_trim_constlen()
+   always trims the largest stage first, a VS <= 256 paired with any FS <= 512
+   can never be selected for trimming (FS > 256 is always trimmed to 100 first,
+   and 256 + 100 = 356 <= 512) — safe for both GPL libraries and monolithic
+   pipelines.
+2. In tu_compile_shaders(): for monolithic (non-library) pipelines, defer
+   safe_const_variant compilation until all stages' primary variants exist and
+   ir3_trim_constlen() confirms which stages actually exceed 512.
+---
+--- a/src/freedreno/ir3/ir3_shader.h
++++ b/src/freedreno/ir3/ir3_shader.h
+@@ -1212,6 +1212,34 @@
+ static inline bool
+ ir3_exceeds_safe_constlen(const struct ir3_shader_variant *v)
+ {
++   const struct ir3_compiler *compiler = v->compiler;
++
++   /* A standalone vertex shader (no geometry or tessellation stages) can only
++    * ever be paired with at most a fragment shader. Because ir3_trim_constlen()
++    * always trims the stage with the largest constlen first, whenever
++    * VS.constlen <= pipeline_limit / 2 and VS + FS > pipeline_limit, we must
++    * have FS > VS, so FS is always trimmed to safe_limit first and
++    * VS + safe_limit <= pipeline_limit already fits. Thus VS safe_const_variant
++    * can never be selected even when linked dynamically via GPL.
++    */
++   if (v->type == MESA_SHADER_VERTEX &&
++       !v->key.has_gs && !v->key.tessellation &&
++       compiler->gen >= 6) {
++      bool shared_consts_enable =
++         ir3_const_state(v)->push_consts_type == IR3_PUSH_CONSTS_SHARED;
++      uint32_t shared_consts_size = shared_consts_enable ?
++         compiler->shared_consts_size : 0;
++      uint32_t shared_consts_size_geom = shared_consts_enable ?
++         compiler->geom_shared_consts_size_quirk : 0;
++      uint32_t safe_limit = _ir3_max_const(v, true);
++      uint32_t pipeline_limit = compiler->max_const_pipeline - shared_consts_size;
++      uint32_t geom_limit = compiler->max_const_geom - shared_consts_size_geom;
++      uint32_t two_stage_limit = MIN2(pipeline_limit / 2, geom_limit);
++
++      if (two_stage_limit + safe_limit <= pipeline_limit)
++         return v->constlen > two_stage_limit;
++   }
++
+    return v->constlen > _ir3_max_const(v, true);
+ }
+ 
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -3834,17 +3834,18 @@
+    return nir_progress(true, impl, nir_metadata_control_flow);
+ }
+ 
+-VkResult
+-tu_shader_create(struct tu_device *dev,
+-                 struct tu_shader **shader_out,
+-                 nir_shader *nir,
+-                 const struct tu_shader_key *key,
+-                 const struct tu_shader_info *info,
+-                 const struct ir3_shader_key *ir3_key,
+-                 const void *key_data,
+-                 size_t key_size,
+-                 struct tu_pipeline_layout *layout,
+-                 bool executable_info)
++static VkResult
++tu_shader_create_internal(struct tu_device *dev,
++                          struct tu_shader **shader_out,
++                          nir_shader *nir,
++                          const struct tu_shader_key *key,
++                          const struct tu_shader_info *info,
++                          const struct ir3_shader_key *ir3_key,
++                          const void *key_data,
++                          size_t key_size,
++                          struct tu_pipeline_layout *layout,
++                          bool executable_info,
++                          struct ir3_shader **deferred_ir3_out)
+ {
+    struct tu_shader *shader = tu_shader_init(dev, key_data, key_size);
+ 
+@@ -3932,15 +3933,19 @@
+    shader->variant =
+       ir3_shader_create_variant(ir3_shader, ir3_key, executable_info);
+ 
+-   if (ir3_exceeds_safe_constlen(shader->variant)) {
+-      struct ir3_shader_key safe_constlen_key = *ir3_key;
+-      safe_constlen_key.safe_constlen = true;
+-      shader->safe_const_variant =
+-         ir3_shader_create_variant(ir3_shader, &safe_constlen_key,
+-                                   executable_info);
+-   }
+-
+-   ir3_shader_destroy(ir3_shader);
++   if (deferred_ir3_out) {
++      *deferred_ir3_out = ir3_shader;
++   } else {
++      if (ir3_exceeds_safe_constlen(shader->variant)) {
++         struct ir3_shader_key safe_constlen_key = *ir3_key;
++         safe_constlen_key.safe_constlen = true;
++         shader->safe_const_variant =
++            ir3_shader_create_variant(ir3_shader, &safe_constlen_key,
++                                      executable_info);
++      }
++
++      ir3_shader_destroy(ir3_shader);
++   }
+ 
+    shader->view_mask = key->multiview_mask;
+ 
+@@ -4007,14 +4012,33 @@
+       break;
+    }
+ 
+-   VkResult result = tu_upload_shader(dev, shader);
+-   if (result != VK_SUCCESS) {
+-      vk_free(&dev->vk.alloc, shader);
+-      return result;
++   if (!deferred_ir3_out) {
++      VkResult result = tu_upload_shader(dev, shader);
++      if (result != VK_SUCCESS) {
++         vk_free(&dev->vk.alloc, shader);
++         return result;
++      }
+    }
+ 
+    *shader_out = shader;
+    return VK_SUCCESS;
++}
++
++VkResult
++tu_shader_create(struct tu_device *dev,
++                 struct tu_shader **shader_out,
++                 nir_shader *nir,
++                 const struct tu_shader_key *key,
++                 const struct tu_shader_info *info,
++                 const struct ir3_shader_key *ir3_key,
++                 const void *key_data,
++                 size_t key_size,
++                 struct tu_pipeline_layout *layout,
++                 bool executable_info)
++{
++   return tu_shader_create_internal(dev, shader_out, nir, key, info, ir3_key,
++                                    key_data, key_size, layout, executable_info,
++                                    NULL);
+ }
+ 
+ static void
+@@ -4092,6 +4116,16 @@
+    struct tu_shader_info info[MESA_SHADER_STAGES] = {};
+    VkResult result = VK_SUCCESS;
+    void *mem_ctx = ralloc_context(NULL);
++   /* For complete (non-library) graphics pipelines, pipeline_blake3 hashes all
++    * stages together so cached tu_shaders are only ever reused with this exact
++    * stage combination. Defer safe_const_variant compilation until all primary
++    * variants are compiled and ir3_trim_constlen() confirms which stages (if
++    * any) actually exceed the combined pipeline constlen limit.
++    */
++   const bool monolithic =
++      !(pipeline_flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR);
++   struct ir3_shader *deferred_ir3[MESA_SHADER_STAGES] = {};
++
+ 
+    for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
+         stage = static_cast<mesa_shader_stage>(stage + 1)) {
+@@ -4229,11 +4263,12 @@
+       memcpy(shader_blake3, pipeline_blake3, BLAKE3_KEY_LEN);
+       shader_blake3[BLAKE3_KEY_LEN] = static_cast<unsigned char>(stage);
+ 
+-      result = tu_shader_create(device,
+-                                &shaders[stage], nir[stage], &keys[stage],
+-                                &info[stage],
+-                                &ir3_key, shader_blake3, sizeof(shader_blake3),
+-                                layout, !!nir_initial_disasm);
++      result = tu_shader_create_internal(device,
++                                         &shaders[stage], nir[stage], &keys[stage],
++                                         &info[stage],
++                                         &ir3_key, shader_blake3, sizeof(shader_blake3),
++                                         layout, !!nir_initial_disasm,
++                                         monolithic ? &deferred_ir3[stage] : NULL);
+       if (result != VK_SUCCESS) {
+          goto fail;
+       }
+@@ -4241,6 +4276,43 @@
+       stage_feedbacks[stage].duration += os_time_get_nano() - stage_start;
+    }
+ 
++   if (monolithic) {
++      const struct ir3_shader_variant *variants[MESA_SHADER_STAGES] = {};
++      for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
++           stage = static_cast<mesa_shader_stage>(stage + 1)) {
++         if (shaders[stage])
++            variants[stage] = shaders[stage]->variant;
++      }
++
++      uint32_t safe_variants = ir3_trim_constlen(variants, device->compiler);
++
++      for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
++           stage = static_cast<mesa_shader_stage>(stage + 1)) {
++         if (!deferred_ir3[stage])
++            continue;
++
++         int64_t stage_start = os_time_get_nano();
++
++         if (safe_variants & (1u << stage)) {
++            struct ir3_shader_key safe_constlen_key = ir3_key;
++            safe_constlen_key.safe_constlen = true;
++            shaders[stage]->safe_const_variant =
++               ir3_shader_create_variant(deferred_ir3[stage], &safe_constlen_key,
++                                         !!nir_initial_disasm);
++         }
++
++         ir3_shader_destroy(deferred_ir3[stage]);
++         deferred_ir3[stage] = NULL;
++
++         result = tu_upload_shader(device, shaders[stage]);
++         if (result != VK_SUCCESS) {
++            goto fail;
++         }
++
++         stage_feedbacks[stage].duration += os_time_get_nano() - stage_start;
++      }
++   }
++
+    ralloc_free(mem_ctx);
+ 
+    return VK_SUCCESS;
+@@ -4250,6 +4322,8 @@
+ 
+    for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
+         stage = static_cast<mesa_shader_stage>(stage + 1)) {
++      if (deferred_ir3[stage])
++         ir3_shader_destroy(deferred_ir3[stage]);
+       if (shaders[stage]) {
+          tu_shader_destroy(device, shaders[stage]);
+       }

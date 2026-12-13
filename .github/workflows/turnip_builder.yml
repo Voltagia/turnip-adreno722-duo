@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version, e.g. 14.5. Empty = one minor step after the latest N.N release.'
+        description: 'Release version, e.g. 14.6. Empty = one minor step after the latest N.N release.'
         required: false
         type: string
         default: ''
@@ -16,7 +16,7 @@ on:
         type: string
         default: ''
       mesa_ref:
-        description: 'Mesa branch, tag or commit. Default = pinned Mesa 27.0.0-devel commit for Turnip Duo v14.5.'
+        description: 'Mesa branch, tag or commit. Default = pinned Mesa 27.0.0-devel commit for Turnip Duo v14.6.'
         required: false
         type: string
         default: 'dbfb907dbf0dcc32f49434c7d4d1ba81876ad280'
