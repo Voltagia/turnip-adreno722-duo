@@ -1,21 +1,34 @@
 #!/usr/bin/env python3
-"""FD722 (Retroid Pocket Duo, chip_id 0x43020100): guard only, never edits files.
+"""FD722 (Retroid Pocket Duo, chip_id 0x43020100): read-only invariant guard.
 
-Runs after 05-upstream-8c589b89-a722-ccu-count.patch and 56-fd722-blob.py and
-fails the build if the FD722 block is not what the Duo was tested with:
+Runs after 56-fd722-blob.py and fails the build if the FD722, a7xx_gen1, or
+a7xx_base blocks in src/freedreno/common/freedreno_devices.py drift from the
+hardware parameters and critical A7xx gen1 silicon invariants for Adreno 722:
 
-  num_ccu = 2            upstream 8c589b89: A722 pvtmem is sized per SP, so 2 CCUs.
-                         num_ccu is multiplied into the colour/depth CCU offsets in
-                         GMEM, so a change must be looked at by a human.
-  tile_align_h = 16      upstream value.
-  cs_shared_mem_size = 32 * 1024
-                         the OEM blob reports maxComputeSharedMemorySize = 32768;
-                         advertising more broke compute shaders (blank Mario Kart 8 icon).
-  raw_magic_regs = a722_raw_magic_regs
-                         set by 56-fd722-blob.py.
+  FD722 block:
+    gmem_size = 1024 * 1024
+    num_ccu = 2                  (2 CCUs / 2 SPs; 1 causes spilling corruption)
+    tile_align_w = 64
+    tile_align_h = 16
+    cs_shared_mem_size = 32 * 1024 (matches OEM blob maxComputeSharedMemorySize)
+    raw_magic_regs = a722_raw_magic_regs
+    enable_tp_ubwc_flag_hint = False
+    QCTDD11168486 = True         (early-preamble ldc.k c256+ sync quirk)
 
-Prints "guard ok (...)" and exits 0, or says which value differs and exits 1.
+  a7xx_gen1 block:
+    max_desc_prefetches_fs = 4
+    max_desc_prefetches_non_fs = 8
+    max_desc_prefetches_binning_vs = 16
+    QCTDD07824087 = True
+    QCTDD08049535 = True
+    has_subpass_fence != True    (A7xx gen1 silicon has no SUBPASS_FENCE)
+    has_fsr_attachment_tile_mode != True (A7xx gen1 requires linear FSR)
 
+  a7xx_base block:
+    has_generic_clear = True
+    has_early_preamble = True
+
+Never edits files. Prints "guard ok (...)" and exits 0, or exits 1 on mismatch.
 Run from the Mesa source root.
 """
 import re
@@ -24,12 +37,54 @@ import sys
 NAME = "57-fd722-duo.py"
 DEVICES_PY = "src/freedreno/common/freedreno_devices.py"
 
-EXPECT = (
+EXPECT_FD722 = (
+    ("gmem_size", r"gmem_size\s*=\s*1024\s*\*\s*1024\s*,", "gmem_size = 1024 * 1024"),
     ("num_ccu", r"num_ccu\s*=\s*2\s*,", "num_ccu = 2"),
+    ("tile_align_w", r"tile_align_w\s*=\s*64\s*,", "tile_align_w = 64"),
     ("tile_align_h", r"tile_align_h\s*=\s*16\s*,", "tile_align_h = 16"),
     ("cs_shared_mem_size", r"cs_shared_mem_size\s*=\s*32\s*\*\s*1024\s*,", "cs_shared_mem_size = 32 * 1024"),
     ("raw_magic_regs", r"raw_magic_regs\s*=\s*a722_raw_magic_regs\s*,", "raw_magic_regs = a722_raw_magic_regs"),
+    ("enable_tp_ubwc_flag_hint", r"enable_tp_ubwc_flag_hint\s*=\s*False\b", "enable_tp_ubwc_flag_hint = False"),
+    ("QCTDD11168486", r"QCTDD11168486\s*=\s*True\b", "QCTDD11168486 = True"),
 )
+
+EXPECT_GEN1 = (
+    ("max_desc_prefetches_fs", r"max_desc_prefetches_fs\s*=\s*4\s*,", "max_desc_prefetches_fs = 4"),
+    ("max_desc_prefetches_non_fs", r"max_desc_prefetches_non_fs\s*=\s*8\s*,", "max_desc_prefetches_non_fs = 8"),
+    ("max_desc_prefetches_binning_vs", r"max_desc_prefetches_binning_vs\s*=\s*16\s*,", "max_desc_prefetches_binning_vs = 16"),
+    ("QCTDD07824087", r"QCTDD07824087\s*=\s*True\s*,", "QCTDD07824087 = True"),
+    ("QCTDD08049535", r"QCTDD08049535\s*=\s*True\s*,", "QCTDD08049535 = True"),
+)
+
+FORBID_GEN1 = (
+    ("has_subpass_fence", r"has_subpass_fence\s*=\s*True\b"),
+    ("has_fsr_attachment_tile_mode", r"has_fsr_attachment_tile_mode\s*=\s*True\b"),
+)
+
+EXPECT_BASE = (
+    ("has_generic_clear", r"has_generic_clear\s*=\s*True\s*,", "has_generic_clear = True"),
+    ("has_early_preamble", r"has_early_preamble\s*=\s*True\s*,", "has_early_preamble = True"),
+)
+
+
+def extract_gpuprops_block(src, name):
+    m = re.search(rf"^{name}\s*=\s*GPUProps\((.*?)\n\s*\)", src, re.M | re.S)
+    return m.group(1) if m else None
+
+
+def check_expect(scope, block, checks):
+    bad = False
+    for key, pattern, text in checks:
+        if not re.search(r"\b" + pattern, block):
+            m = re.search(rf"\b{key}\s*=\s*([^,\n)]+)", block)
+            print(
+                f"{NAME}: ERROR {scope} {key} is "
+                f"{m.group(1).strip() if m else 'missing'}, "
+                f"expected {text.split('= ', 1)[1]}",
+                file=sys.stderr,
+            )
+            bad = True
+    return bad
 
 
 def main():
@@ -37,27 +92,41 @@ def main():
         with open(DEVICES_PY, encoding="utf-8") as f:
             src = f.read()
     except OSError as e:
-        print(f"{NAME}: ERROR cannot read {DEVICES_PY}: {e}")
+        print(f"{NAME}: ERROR cannot read {DEVICES_PY}: {e}", file=sys.stderr)
         return 1
 
     idx = src.find("GPUId(chip_id=0x43020100")
     start = src.rfind("add_gpus([", 0, idx) if idx != -1 else -1
     end = src.find("\n    ))", idx) if idx != -1 else -1
     if start == -1 or end == -1:
-        print(f"{NAME}: ERROR FD722 (0x43020100) block not found")
+        print(f"{NAME}: ERROR FD722 (0x43020100) block not found", file=sys.stderr)
         return 1
-    block = src[start:end]
+    fd722_block = src[start:end]
+
+    gen1_block = extract_gpuprops_block(src, "a7xx_gen1")
+    base_block = extract_gpuprops_block(src, "a7xx_base")
+    if gen1_block is None:
+        print(f"{NAME}: ERROR a7xx_gen1 GPUProps block not found", file=sys.stderr)
+        return 1
+    if base_block is None:
+        print(f"{NAME}: ERROR a7xx_base GPUProps block not found", file=sys.stderr)
+        return 1
 
     bad = False
-    for key, pattern, text in EXPECT:
-        if not re.search(r"\b" + pattern, block):
-            m = re.search(rf"\b{key}\s*=\s*([^,\n]+)", block)
-            print(f"{NAME}: ERROR FD722 {key} is {m.group(1).strip() if m else 'missing'}, expected {text.split('= ', 1)[1]}")
+    bad |= check_expect("FD722", fd722_block, EXPECT_FD722)
+    bad |= check_expect("a7xx_gen1", gen1_block, EXPECT_GEN1)
+    bad |= check_expect("a7xx_base", base_block, EXPECT_BASE)
+
+    for key, pattern in FORBID_GEN1:
+        if re.search(r"\b" + pattern, gen1_block) or re.search(r"\b" + pattern, fd722_block):
+            print(f"{NAME}: ERROR {key} must not be True on FD722 / a7xx_gen1", file=sys.stderr)
             bad = True
+
     if bad:
         return 1
 
-    print("guard ok (" + ", ".join(t for _, _, t in EXPECT) + ")")
+    summary = ", ".join(t for _, _, t in EXPECT_FD722)
+    print(f"guard ok ({summary}; a7xx_gen1 & a7xx_base verified)")
     return 0
 
 

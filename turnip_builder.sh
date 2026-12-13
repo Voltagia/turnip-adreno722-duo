@@ -77,11 +77,12 @@ GLIBC_ROOTFS_LIBS="${GLIBC_ROOTFS_LIBS-libz.so.1 libdrm.so.2 libxcb.so.1 libX11-
 
 # CPU-side tuning for the Android builds (idea from turnip-sd865-z, change 4).
 # Only the code that runs on the CPU (command recording, shader compiler) is
-# affected. armv8.2-a runs on every core in the 710/720/722 SoCs (A55, A78,
-# A510, A715); the tuning target is Cortex-A78. Set ANDROID_CPU_FLAGS= for a
-# plain build. LTO stays off by default: Mesa's meson.build refuses it
-# ("Building Mesa with LTO is not supported").
-ANDROID_CPU_FLAGS="${ANDROID_CPU_FLAGS-}"
+# affected. armv8.2-a enables hardware LSE atomics and runs on every core in
+# Adreno 7xx/8xx SoCs (A55, A78, A510, A520, A715, A720); cortex-a720 tunes
+# scheduling for the Retroid Pocket Duo's Dragonwing Q7790 big/mid cores.
+# Set ANDROID_CPU_FLAGS= for a plain build. LTO stays off by default: Mesa's
+# meson.build refuses it ("Building Mesa with LTO is not supported").
+ANDROID_CPU_FLAGS="${ANDROID_CPU_FLAGS--march=armv8.2-a -mtune=cortex-a720}"
 ANDROID_LTO="${ANDROID_LTO:-false}"
 
 # The API level the NDK compiler targets, and the one Mesa is configured for.
@@ -195,7 +196,10 @@ prepare_ndk(){
 	[ -f "$ndk/aarch64-linux-android${cver}-clang" ] || cver="34"
 	[ -x "$ndk/aarch64-linux-android${cver}-clang" ] || die "NDK compiler not found in $ndk"
 	sdkver="$cver"
-	echo "NDK_VERSION=$(basename "$ndkroot"), compiler=android${cver}" > "$OUT_DIR/android-info.env"
+	cat <<EOF >"$OUT_DIR/android-info.env"
+NDK_VERSION=$(basename "$ndkroot"), compiler=android${cver}
+ANDROID_CPU_FLAGS=${ANDROID_CPU_FLAGS:-none}
+EOF
 }
 
 clone_mesa(){

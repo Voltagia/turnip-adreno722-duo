@@ -45,16 +45,16 @@ def main():
     try:
         s = open(IMAGE, encoding="utf-8").read()
     except OSError as e:
-        print(f"{NAME}: WARNING cannot read {IMAGE}: {e}; skipped")
-        return 0
+        print(f"{NAME}: ERROR cannot read {IMAGE}: {e}", file=sys.stderr)
+        return 1
 
     if NEW in s:
         print(f"{NAME}: already applied")
         return 0
 
     if s.count(OLD) != 1:
-        print(f"{NAME}: WARNING anchor matched {s.count(OLD)}x in {IMAGE}; skipped")
-        return 0
+        print(f"{NAME}: ERROR anchor matched {s.count(OLD)}x in {IMAGE}", file=sys.stderr)
+        return 1
 
     s = s.replace(OLD, NEW, 1)
     with open(IMAGE, "w", encoding="utf-8", newline="\n") as f:

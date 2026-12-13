@@ -1,0 +1,108 @@
+From: Turnip Duo
+Subject: tu/kgsl: chunk large command submissions at 256 IBs per ioctl
+
+KGSL can reject or fail IOCTL_KGSL_GPU_COMMAND with VK_ERROR_DEVICE_LOST when
+a single submission packs thousands of IB1 entries (for example emulators or
+games submitting >1000 command buffers in one vkQueueSubmit). Split large
+IB-list submissions into sequential chunks of at most 256 IBs on the same KGSL
+draw context.
+
+The common <= 256 IB case executes a single ioctl identically to upstream. For
+multi-chunk submissions, chunk 0 carries the input syncpoint, KGSL executes
+chunks in FIFO order on the same draw context, the last chunk carries any
+profiling buffer and supplies the final timestamp for queue->fence and output
+signal syncobjs, and mid-batch failure cleans up wait_sync and marks the device
+lost cleanly.
+---
+diff --git a/src/freedreno/vulkan/tu_knl_kgsl.cc b/src/freedreno/vulkan/tu_knl_kgsl.cc
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -1726,37 +1726,57 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
+    }
+ 
+    if (submit->bind_cmds.size == 0) {
+-      struct kgsl_gpu_command req = {
+-         .flags = KGSL_CMDBATCH_SUBMIT_IB_LIST,
+-         .cmdlist = reinterpret_cast<uintptr_t>(submit->commands.data),
+-         .cmdsize = sizeof(struct kgsl_command_object),
+-         .numcmds = util_dynarray_num_elements(&submit->commands,
+-                                               struct kgsl_command_object),
+-         .synclist = reinterpret_cast<uintptr_t>(&sync),
+-         .syncsize = sizeof(sync),
+-         .numsyncs = has_sync != 0 ? 1 : 0,
+-         .context_id = queue->msm_queue_id,
+-      };
+-
+-      if (profiling_buffer) {
+-         req.flags |= KGSL_CMDBATCH_PROFILING;
+-         req.objlist = reinterpret_cast<uintptr_t>(&profile_obj);
+-         req.objsize = sizeof(profile_obj);
+-         req.numobjs = 1;
+-      }
+-
+-      ret = safe_ioctl(queue->device->physical_device->local_fd,
+-                       IOCTL_KGSL_GPU_COMMAND, &req);
+-
+-      const int error = errno;
+-      /* EPROTO - Device faulted since the last check. */
+-      profiling_submitted = profiling_buffer && (ret == 0 || error == EPROTO);
+-      if (ret) {
+-         kgsl_syncobj_destroy(&wait_sync);
+-         result = vk_device_set_lost(&queue->device->vk, "submit failed: %s\n", strerror(error));
+-         goto fail_submit;
+-      }
+-      timestamp = req.timestamp;
++      /* KGSL can reject IOCTL_KGSL_GPU_COMMAND when a single submit carries
++       * too many IB entries. Split large submits into sequential chunks on the
++       * same draw context; the common <= 256 case runs a single ioctl.
++       */
++      static const uint32_t max_cmds_per_submit = 256;
++      const struct kgsl_command_object *all_cmds =
++         static_cast<const struct kgsl_command_object *>(submit->commands.data);
++      const uint32_t total_cmds =
++         util_dynarray_num_elements(&submit->commands,
++                                    struct kgsl_command_object);
++
++      for (uint32_t offset = 0; offset < total_cmds;
++           offset += max_cmds_per_submit) {
++         const uint32_t chunk_cmds =
++            MIN2(total_cmds - offset, max_cmds_per_submit);
++         const bool is_first = (offset == 0);
++         const bool is_last = (offset + chunk_cmds == total_cmds);
++
++         struct kgsl_gpu_command req = {
++            .flags = KGSL_CMDBATCH_SUBMIT_IB_LIST,
++            .cmdlist = reinterpret_cast<uintptr_t>(all_cmds + offset),
++            .cmdsize = sizeof(struct kgsl_command_object),
++            .numcmds = chunk_cmds,
++            .synclist = is_first ? reinterpret_cast<uintptr_t>(&sync) : 0,
++            .syncsize = is_first ? sizeof(sync) : 0,
++            .numsyncs = (is_first && has_sync) ? 1u : 0u,
++            .context_id = queue->msm_queue_id,
++         };
++
++         if (is_last && profiling_buffer) {
++            req.flags |= KGSL_CMDBATCH_PROFILING;
++            req.objlist = reinterpret_cast<uintptr_t>(&profile_obj);
++            req.objsize = sizeof(profile_obj);
++            req.numobjs = 1;
++         }
++
++         ret = safe_ioctl(queue->device->physical_device->local_fd,
++                          IOCTL_KGSL_GPU_COMMAND, &req);
++
++         const int error = errno;
++         /* EPROTO - Device faulted since the last check. */
++         if (is_last && profiling_buffer && (ret == 0 || error == EPROTO))
++            profiling_submitted = true;
++         if (ret) {
++            kgsl_syncobj_destroy(&wait_sync);
++            result = vk_device_set_lost(&queue->device->vk,
++                                        "submit failed: %s\n", strerror(error));
++            goto fail_submit;
++         }
++         timestamp = req.timestamp;
++      }
+    } else {
+       /* kgsl doesn't support multiple bind commands at once */
+       uint32_t i = 0;

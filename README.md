@@ -7,78 +7,72 @@ Custom Mesa Freedreno (Turnip) Vulkan driver for the Retroid Pocket Duo (Qualcom
 ## Target Hardware and Identity
 
 * Device: Retroid Pocket Duo
-* Chipset: Qualcomm Dragonwing Q7790 (CQ7790S)
+* Chipset: Qualcomm Dragonwing Q7790 (CQ7790S — 1× Cortex-A720 + 4× Cortex-A720 + 3× Cortex-A520, ARMv9.2-A)
 * Platform / SoC ID: sun / SoC ID 732 (Codename: kera)
 * GPU Model: Qualcomm Adreno (TM) 722
 * GPU Chip ID: 0x43020100 (1124204800)
 * Kernel Driver: msm_kgsl (adreno_gpu_core_gen7_17_0, gpurev 0x00071100)
-* Operating System: Android 16 (API Level 36)
+* Operating System: Android 16 (API Level 36, 16 KB page alignment)
 
 ---
 
 ## Hardware Ground Truth
 
-Parameters as read from the Duo (device tree, msm_kgsl.ko, vendor driver blobs, stock vkjson). The magic register table is inherited and unverified (see the last row).
+Parameters as read from the Duo (device tree, `msm_kgsl.ko`, vendor driver blobs, stock vkjson) and verified against upstream Mesa's `freedreno_devices.py` / generated `freedreno_devices.h`.
 
 | Hardware Parameter | Value | Source / Verification |
 | :--- | :--- | :--- |
-| On-Chip GMEM | 1 MiB (0x100000) | Kernel core structure; queried directly via KGSL at runtime |
-| Highest Bank Bit | 15 (0xf) | Device tree, verified against kernel RB_NC_MODE_CNTL = 0x814 (bits 2:1 = hbb - 13) |
-| Compute Shared Memory | 32 KiB (32768 bytes) | Matches the OEM blob's maxComputeSharedMemorySize and upstream FD722; patch 57 fails the build if it changes |
-| Subgroup Size | 64 (OEM blob) | The OEM blob reports 64; Turnip reports 128 (a7xx double threadsize), no patch changes this |
-| CCU Geometry | num_ccu = 2, tile_align_h = 16 | Upstream Mesa 8c589b89 ("Fix the A722 CCU count"): the A722 has 2 CCUs / 2 SPs; with 1, spilling shaders overrun their private memory. Builds before v8 used 1 |
-| Async Compute (LPAC) | Upstream default | has_lpac is only read on A6XX in Turnip, so the old has_lpac = False override had no effect and was dropped in v8 |
-| UBWC Configuration | Mode 4.0, 32-byte min access | Device tree (qcom,ubwc-mode = 4, qcom,min-access-length = 0x20) |
-| Hardware Magic Registers | Dedicated a722_raw_magic_regs | 37-entry table carried over from earlier Duo releases; its provenance is not independently verified |
+| On-Chip GMEM | 1 MiB (`0x100000`) | Kernel core structure; matches upstream FD722 (`gmem_size = 1024 * 1024`) and queried via KGSL at runtime |
+| Highest Bank Bit | 15 (`0xf`) | Device tree, verified against kernel `RB_NC_MODE_CNTL = 0x814` (bits 2:1 = `hbb - 13`); queried via KGSL at runtime |
+| Compute Shared Memory | 32 KiB (32768 bytes) | Matches OEM blob `maxComputeSharedMemorySize` and upstream FD722; patch 57 fails the build if it changes |
+| Subgroup Size | 64 (OEM blob) | OEM blob reports 64; Turnip reports 128 (`a7xx` double threadsize), no patch changes this |
+| CCU Geometry | `num_ccu = 2`, `tile_align_w = 64`, `tile_align_h = 16` | Upstream Mesa `8c589b89` ("Fix the A722 CCU count"): A722 has 2 CCUs / 2 SPs; with 1, spilling shaders overrun private memory |
+| Descriptor Prefetches | `fs = 4`, `non_fs = 8`, `binning_vs = 16` | Upstream `a7xx_gen1` limits (`8d91b023`), guarded by patch 57 |
+| Subpass Fence / FSR | `has_subpass_fence = false`, linear FSR | Upstream Mesa (`b3068ad7`, `34ac5bb8`): A7xx gen1 silicon lacks `SUBPASS_FENCE` and requires linear FSR attachments |
+| UBWC Configuration | Mode 4.0, 32-byte min access | Device tree (`qcom,ubwc-mode = 4`, `qcom,min-access-length = 0x20`) |
+| Hardware Magic Registers | Dedicated `a722_raw_magic_regs` (37 entries) | Carried over from earlier Duo releases; aligns with upstream `a710`/`a720` register trends (notably `TPL1_DBG_ECO_CNTL1 = 0x00000700` without bit 18, matching `enable_tp_ubwc_flag_hint = False`), though not freshly re-traced on Duo silicon |
 
 ---
 
 ## Performance and Compatibility
 
-The results below were measured on v5.x builds (which still had the KGSL governor lock); v8 has not been re-measured yet.
+The gameplay numbers below were measured on v5.x builds (which still had the KGSL governor lock); v8.x and v9.0 have not yet been re-measured on a physical Retroid Pocket Duo (v9.0 has been built and verified locally via ELF/ABI/16KB-alignment/LSE-codegen checks, generated FD722 struct assertions, and ASan/UBSan unit tests).
 
 ### 1. Eden (Nintendo Switch)
-* Mario Kart 8 Deluxe: Locked 55 to 60 FPS in 1080p docked mode, locked 60 FPS in 720p handheld mode with zero stability crashes.
-* Display Pipeline: Android 16 IMapper5 stable-C SP-HAL gralloc backend (Patch 15), eliminating the 30 FPS swapchain limitation.
-* GPU clocks: from v8 the driver no longer disables the KGSL governor (the pre-v8 governor patch). GPU power management is left to the kernel and the app; Peanuts Native, for example, sets its own GPU clock floor.
-* In-Race Item Roulette Note: Static 2D HUD components (minimap, coin counter, lap counter, position rank, and item container outline) and 3D geometry render cleanly. The spinning item texture inside the top-left circle was stale on older builds; patch 25 targets it (stale UCHE lines after SUBPASS_FENCE), not yet confirmed on v8.
+* Mario Kart 8 Deluxe: Locked 55 to 60 FPS in 1080p docked mode, locked 60 FPS in 720p handheld mode with zero stability crashes (v5.x baseline).
+* Display Pipeline: Android 16 IMapper5 stable-C SP-HAL gralloc backend (Patch 15) + UBWC swapchain usage (Patch 16), eliminating the 30 FPS swapchain limitation.
+* GPU clocks: from v8 the driver no longer disables the KGSL governor. GPU power management is left to the kernel and the app (e.g. Peanuts Native sets its own GPU clock floor).
+* In-Race Item Roulette Note: Static 2D HUD components and 3D geometry render cleanly. Upstream Mesa `b3068ad7` now properly restricts `SUBPASS_FENCE` to A7xx gen2+ and emits cache invalidate + WFI on A7xx gen1 (replacing the old v8 patch 25 workaround).
 
 ### 2. Cemu (Nintendo Wii U)
-* The Legend of Zelda: The Wind Waker HD: Solid 30 FPS with no vertical purple or black grid artifacts (earlier builds). The highest bank bit (15) is read from the kernel (KGSL) at runtime; v8 does not override it.
+* The Legend of Zelda: The Wind Waker HD: Solid 30 FPS with no vertical purple or black grid artifacts (v5.x baseline). The highest bank bit (15) is read from KGSL at runtime.
 
 ### 3. Azahar (Nintendo 3DS)
-* The Legend of Zelda: Ocarina of Time 3D: Locked 30 FPS at 4x native resolution with 1080p high-resolution custom texture packs enabled.
+* The Legend of Zelda: Ocarina of Time 3D: Locked 30 FPS at 4x native resolution with 1080p high-resolution custom texture packs enabled (v5.x baseline).
 
 ---
 
-## Architecture and Patch Stack
+## Architecture and Patch Stack (v9.0)
 
-Built on upstream Mesa 27.0.0-devel pinned to commit 74920caaa0be, using Android NDK r29 targeting Platform SDK 36.
+Built on upstream Mesa 27.0.0-devel pinned to commit `e925789d72df` (2026-12-12, Vulkan 1.4.370), using Android NDK r29 targeting Platform SDK 36 with `-march=armv8.2-a -mtune=cortex-a720` (inlines hardware LSE atomics while remaining compatible with all ARMv8.2-A+ Adreno 7xx/8xx cores; override via `ANDROID_CPU_FLAGS=`).
 
-* Patches 01 & 15: u_gralloc UBWC detection and Android 16 IMapper5 SP-HAL loader.
-* Patches 05-14 (v8): upstream Mesa fixes backported to the pinned commit, with their upstream headers (07 is a combined hand backport):
-  A722 CCU count (8c589b89), a7xx gen1 varying padding (2fae1d0d), alias.tex array/collect-src checks
-  (1446d7f9 + 79cb50651 + 2bbd85f54) and alias.tex half/full quirk (51310dda),
-  per-GPU descriptor prefetch limits (8d91b023), KGSL FORCE_32BIT and IB1 rollover (df911094, cc656a6c),
-  KGSL wait_any and VA-size fallback (baa85bd0, b10b47de), and s/r-chain pending flushes (8a494f24).
-* Patch 16: UBWC-compressed swapchain framebuffers.
-* Patches 17-24 and 26-28 (v8.1): further upstream ir3/tu fixes, each with its upstream header: ir3 opt_jump keeps sync (a4a7807c),
-  local atomic ss producer (046f0aea), cf original opcode (175382d0), cf same-size uses (71b1ea63),
-  array-to-ssa deleted phi (df84ca3e), empty FS dynamic offset (5de9701e), late algebraic fixed point (3fb7bed4),
-  cat2/3 float helper move (87afb02b), fsat only on float (5a9db0be), descriptor set UAF (09a0d205)
-  and descriptor set alignment after pool reset (cd38201d).
-* Patch 25: emits the cache invalidate + WFI unconditionally instead of SUBPASS_FENCE, which only invalidates the GMEM aperture (stale UCHE lines in sysmem render-to-texture).
-* Patch 30: keeps QCOM_COMPRESSED (UBWC) swapchain images tiled.
-* Patch 36: tu_autotune defaults to PREFER_SYSMEM; the build now fails if it cannot apply.
-* Patch 37: driconf entry so Peanuts Native (engine `nxnative`) keeps sysmem autotune even if patch 36 is ever dropped.
-* Patch 56 (56-fd722-blob.py): the A722 magic register table and enable_tp_ubwc_flag_hint = False, edited into the upstream FD722 entry without touching anything else.
-* Patch 57 (57-fd722-duo.py): read-only guard; the build fails unless FD722 has num_ccu = 2, tile_align_h = 16, cs_shared_mem_size = 32 KiB and the A722 register table.
-* Patch 58: no forced per-sample interpolation under sample shading.
-* Patch 59: in deferred queue mode (always the case on KGSL), QueueSignalReleaseImageANDROID waits up to 50 ms for a held-back release signal
-  to reach the driver before it exports the fence. After that it exports as before and logs one warning.
-  `MESA_VK_ANB_DEFERRED_WAIT_MS=<ms>` changes the limit; `0` turns the wait off (v8.0 behaviour).
+Rebasing from `74920caaa0be` (2026-10-21) to `e925789d72df` (2026-12-12) absorbs all 21 v8/v8.1 backports plus patch 25 (`b3068ad7`), and brings major upstream A722/Turnip/ir3 improvements including generic clear (`BLIT_EVENT_CLEAR`) on A7xx, linear FSR on `a7xx_gen1`, `(ei)` placement in non-start blocks, CS UBWC macrotile alignment, 64-byte `optimalBufferCopy` alignment, `VK_KHR_calibrated_timestamps` on KGSL, `VK_EXT_pipeline_robustness`, `VK_KHR_shader_maximal_reconvergence`, 8/16-bit push constants & buffers, submit-thread CPU affinity decoupling for big.LITTLE SoCs, and dozens of `ir3`/LRZ/FDM/occlusion/autotune fixes.
 
-Earlier experiments (inactive `.off` patches, legacy patches, bisect workflows) were removed in v8; they remain in the git history.
+Active patches (`patches/`):
+
+* **Patch 01** (`01-u_gralloc-always-use-ubwc-detection.patch`): fallback UBWC flag detection on modern Qualcomm gralloc handles without `'gmsm'` magic.
+* **Patch 15** (`15-wn-add-aimapper-gralloc.py` + `aimapper/u_gralloc_aimapper.c`): Android 16 IMapper5 stable-C SP-HAL gralloc backend. Collapses single-plane QTI UBWC `(data, meta)` layouts to 1 compressed plane while preserving multi-plane YCbCr formats (collapsing 4-plane `[Y_data, Y_meta, UV_data, UV_meta]` to 2 planes and keeping 2/3-plane YUV intact), logs UBWC detection once, and fails the build if any Mesa anchor drifts.
+* **Patch 16** (`16-wn-add-ubwc-swapchain-usage.py`): requests UBWC-compressed swapchain allocations via Qualcomm's vendor AHB usage bit (`0x10000000`) on non-CPU-accessible allocations.
+* **Patch 20** (`20-kgsl-chunk-large-submits.patch`): splits large KGSL IB-list submissions into sequential 256-IB chunks on the same draw context to prevent `VK_ERROR_DEVICE_LOST` on giant command batches (zero overhead for <= 256 IBs).
+* **Patch 21** (`21-android-shader-disk-cache.patch`): enables Mesa's Vulkan shader disk cache by default on Android with an SELinux-safe directory creator (avoids `stat()` on `/data/user/0`) and safe `/data/user/<uid/100000>/<pkg>/cache` fallback resolved from `/proc/self/cmdline` without `setenv()`. Override with `MESA_SHADER_CACHE_DIR` or disable with `MESA_SHADER_CACHE_DISABLE=true`.
+* **Patch 22** (`22-tu-dedup-vertex-buffers.patch`): skips redundant `sub_cs` draw-state allocation and `VFD_VERTEX_BUFFER_BASE/SIZE` writes in `tu_CmdBindVertexBuffers2` when bound `(base, size)` ranges are unchanged (while always applying dynamic `pStrides`).
+* **Patch 30** (`30-tu-z-mutable.py`): keeps `DRM_FORMAT_MOD_QCOM_COMPRESSED` swapchain images tiled (`TILE6_3`) while leaving game-internal mutable image handling pure upstream; fails the build if its anchor is missing.
+* **Patch 36** (`36-tu-z-sysmem-only.py`): defaults `tu_autotune` to `PREFER_SYSMEM` for A722's 1 MiB GMEM (still honors GMEM-required passes and runtime `TU_AUTOTUNE_ALGO`).
+* **Patch 37** (`37-tu-driconf-nxnative.patch`): driconf rule keeping `prefer_sysmem` for Peanuts Native (engine `nxnative`) even if patch 36 is ever dropped.
+* **Patch 56** (`56-fd722-blob.py`): applies `a722_raw_magic_regs`, `enable_tp_ubwc_flag_hint = False`, and `QCTDD11168486 = True` (early-preamble `ldc.k` c256+ sync quirk) to the FD722 entry.
+* **Patch 57** (`57-fd722-duo.py`): read-only build guard that fails the build unless FD722, `a7xx_gen1`, and `a7xx_base` match all expected hardware parameters and gen1 silicon invariants.
+* **Patch 58** (`58-tu-no-force-sample-interp.patch`): keeps `force_sample_interp = false` by default for Eden MSAA blit compatibility (matching MrPurple T30), with runtime opt-in via `TU_FORCE_SAMPLE_INTERP=1`.
+* **Patch 59** (`59-vk-android-release-fence-deferred.patch`): in deferred queue mode (KGSL emulated timelines), `QueueSignalReleaseImageANDROID` waits up to 50 ms for a held-back release signal before exporting the fence. Uses lazy deadline computation (zero clock syscalls on normal frames) and wakes waiters immediately if `vk_queue_flush()` loses the device. `MESA_VK_ANB_DEFERRED_WAIT_MS=<ms>` tunes the timeout (`0` disables it).
 
 ---
 
@@ -101,6 +95,6 @@ Earlier experiments (inactive `.off` patches, legacy patches, bisect workflows) 
 ## Credits and Licenses
 
 * Mesa Freedreno Project: Mesa graphics development team.
-* Base Patch Set: vauzi (sw branch).
+* Base Patch Set: vauzi (sw branch) and WinNative-Emu (IMapper5 / UBWC swapchain).
 * Adreno 722 hardware profiling and earlier Duo releases: sherft2607.
-* v8 upstream backports and cleanup: chendo24.
+* v8/v9 upstream rebases, optimizations, and verification: chendo24.

@@ -1,22 +1,38 @@
-Turnip: don't force per-sample interpolation when sample shading is on.
+From: Turnip Duo
+Subject: tu: do not force per-sample interpolation under sample shading by default (opt-in via TU_FORCE_SAMPLE_INTERP=1)
 
-MrPurple666's T30 (clean MK8 menu icons in Eden on A722) always leaves
+MrPurple666's T30 (clean MK8 menu icons in Eden on A722) leaves
 tu_shader_key::force_sample_interp false; upstream sets it whenever
 sampleShadingEnable is set, so every non-centroid FS input is evaluated
 at its sample position. Eden's MSAA blits (blit_color_msaa.frag:
 texelFetch(tex, ivec2(texcoord), gl_SampleID), sampleShadingEnable with
 minSampleShading 1.0) then fetch different source texels per sample when
-the blit is scaled. Match T30.
-
+the blit is scaled. Default to false to match T30 while allowing opt-in
+via TU_FORCE_SAMPLE_INTERP=1.
+---
 diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
 --- a/src/freedreno/vulkan/tu_pipeline.cc
 +++ b/src/freedreno/vulkan/tu_pipeline.cc
-@@ -1945,6 +1945,6 @@
+@@ -32,6 +32,8 @@
+ #include "tu_pass.h"
+ #include "tu_rmv.h"
+ 
++DEBUG_GET_ONCE_BOOL_OPTION(tu_force_sample_interp, "TU_FORCE_SAMPLE_INTERP", false)
++
+ /* Emit IB that preloads the descriptors that the shader uses */
+ 
+ static void
+@@ -1966,8 +1968,12 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
         * just checked in tu6_emit_fs_inputs.  We will also copy the value to
         * tu_shader_key::force_sample_interp in a bit.
         */
--      keys[MESA_SHADER_FRAGMENT].force_sample_interp =
++      /* Like MrPurple T30: Eden's MSAA blits expect pixel-center inputs.
++       * Set TU_FORCE_SAMPLE_INTERP=1 to restore per-sample interpolation.
++       */
+       keys[MESA_SHADER_FRAGMENT].force_sample_interp =
 -         !builder->rasterizer_discard && msaa_info && msaa_info->sampleShadingEnable;
-+      /* Like MrPurple T30: Eden's MSAA blits expect pixel-center inputs. */
-+      keys[MESA_SHADER_FRAGMENT].force_sample_interp = false;
++         debug_get_option_tu_force_sample_interp() &&
++         !builder->rasterizer_discard && msaa_info && msaa_info->sampleShadingEnable;
     }
+ 
+    unsigned char pipeline_blake3[BLAKE3_KEY_LEN];

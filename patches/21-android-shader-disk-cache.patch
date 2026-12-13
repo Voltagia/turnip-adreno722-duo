@@ -1,0 +1,223 @@
+From: Turnip Duo
+Subject: util/disk_cache: enable shader disk cache on Android with safe app cache dir fallback
+
+Upstream Mesa disables the disk shader cache by default on Android because EGL
+layers can use EGL_ANDROID_blob_cache, and it has no Android cache directory
+fallback (HOME/XDG_CACHE_HOME are typically unset or "/" and getpwuid_r returns
+"/"). Vulkan drivers loaded into Android apps (e.g. Turnip via AdrenoTools) have
+no EGL blob cache, so device->vk.disk_cache was completely inert.
+
+This patch:
+1. Adds a direct stat()/mkdir() fast path and deepest-existing-ancestor search
+   in find_or_create_dir() so creating a directory inside an app's private cache
+   does not stat() /data or /data/user/0 (which Android SELinux can deny).
+2. Enables the disk cache by default on Android (still opt-out via
+   MESA_SHADER_CACHE_DISABLE=true or -Dshader-cache-default=false).
+3. Resolves /data/user/<uid/100000>/<pkg>/cache (falling back to
+   /data/data/<pkg>/cache for user 0) from /proc/self/cmdline when no explicit
+   cache dir env var is set, strictly validating the package name and verifying
+   writability without calling setenv().
+---
+diff --git a/src/util/disk_cache_os.c b/src/util/disk_cache_os.c
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -153,18 +153,66 @@ find_or_mkdir_if_needed(const char *path, bool mkdir_if_needed)
+ static int
+ find_or_create_dir(const char *path, bool mkdir_with_parents_if_needed)
+ {
++   struct stat sb;
+    char *p;
+    const char *end;
+ 
+    if (path[0] == '\0')
+       return -1;
+ 
++   if (stat(path, &sb) == 0) {
++      if (S_ISDIR(sb.st_mode))
++         return 0;
++      fprintf(stderr, "Cannot use %s for shader cache (not a directory)"
++                      "---disabling.\n", path);
++      return -1;
++   }
++
++   if (!mkdir_with_parents_if_needed)
++      return -1;
++
++   /* Fast path: create the leaf directory directly when its parent already
++    * exists. On Android, SELinux can deny stat() on /data or /data/user/0 even
++    * when /data/user/0/<pkg>/cache is fully writable by the app.
++    */
++   if (mkdir(path, 0700) == 0)
++      return 0;
++   if (errno == EEXIST) {
++      if (stat(path, &sb) == 0 && S_ISDIR(sb.st_mode))
++         return 0;
++      return -1;
++   }
++   if (errno != ENOENT) {
++      fprintf(stderr, "Failed to create %s for shader cache (%s)---disabling.\n",
++              path, strerror(errno));
++      return -1;
++   }
++
+    p = strdup(path);
++   if (!p)
++      return -1;
++
++   /* Walk upward to find the deepest existing ancestor so we never stat()
++    * restricted parent directories above the writable subtree.
++    */
++   char *slash = strrchr(p, '/');
++   while (slash && slash > p) {
++      *slash = '\0';
++      if (stat(p, &sb) == 0) {
++         *slash = '/';
++         break;
++      }
++      char *prev = strrchr(p, '/');
++      *slash = '/';
++      slash = prev;
++   }
++
+    end = p + strlen(p) + 1; /* end points to the \0 terminator */
+-   for (char *q = p; q != end; q++) {
++   char *start = (slash && slash > p) ? slash + 1 : p;
++   for (char *q = start; q != end; q++) {
+       if (*q == '/' || q == end - 1) {
+-         if (q == p) {
+-            /* Skip the first / of an absolute path. */
++         if (q == p || (q > p && *(q - 1) == '/')) {
++            /* Skip leading, trailing or duplicate slashes. */
+             continue;
+          }
+ 
+@@ -952,6 +995,70 @@ disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job,
+    blob_finish(&cache_blob);
+ }
+ 
++#if DETECT_OS_ANDROID
++static bool
++android_is_valid_package_name(const char *pkg)
++{
++   size_t len = strlen(pkg);
++   if (len < 3 || len > 255)
++      return false;
++   if (pkg[0] == '.' || pkg[len - 1] == '.')
++      return false;
++
++   bool has_dot = false;
++   for (size_t i = 0; i < len; i++) {
++      unsigned char c = (unsigned char)pkg[i];
++      if (c == '.') {
++         if (i > 0 && pkg[i - 1] == '.')
++            return false;
++         has_dot = true;
++      } else if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++                   (c >= '0' && c <= '9') || c == '_' || c == '-')) {
++         return false;
++      }
++   }
++   return has_dot;
++}
++
++static bool
++android_resolve_app_cache_dir(char *out, size_t out_size)
++{
++   int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
++   if (fd < 0)
++      return false;
++
++   char pkg[256];
++   ssize_t nread = read(fd, pkg, sizeof(pkg) - 1);
++   close(fd);
++   if (nread <= 0)
++      return false;
++   pkg[nread] = '\0';
++
++   /* Strip Android process suffix (e.g. com.example.app:gpu -> com.example.app). */
++   char *colon = strchr(pkg, ':');
++   if (colon)
++      *colon = '\0';
++
++   if (!android_is_valid_package_name(pkg))
++      return false;
++
++   unsigned user_id = (unsigned)(getuid() / 100000u);
++   struct stat st;
++   int n = snprintf(out, out_size, "/data/user/%u/%s/cache", user_id, pkg);
++   if (n > 0 && (size_t)n < out_size &&
++       stat(out, &st) == 0 && S_ISDIR(st.st_mode) && access(out, W_OK | X_OK) == 0)
++      return true;
++
++   if (user_id == 0) {
++      n = snprintf(out, out_size, "/data/data/%s/cache", pkg);
++      if (n > 0 && (size_t)n < out_size &&
++          stat(out, &st) == 0 && S_ISDIR(st.st_mode) && access(out, W_OK | X_OK) == 0)
++         return true;
++   }
++   return false;
++}
++#endif
++
+ /* Determine path for cache based on the first defined name as follows:
+  *
+  *   $MESA_SHADER_CACHE_DIR/mesa_shader_cache*
+@@ -1017,17 +1120,34 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
+    if (!path) {
+       const char *home = os_get_option("HOME");
+ 
++#if DETECT_OS_ANDROID
++      if (home && (home[0] == '\0' || strcmp(home, "/") == 0))
++         home = NULL;
++#endif
+       if (home) {
+          path = concatenate_and_mkdir(mem_ctx, home, ".cache", mkdir);
+-         if (!path)
+-            return NULL;
+-
+-         path = concatenate_and_mkdir(mem_ctx, path, cache_dir_name, mkdir);
++         if (path)
++            path = concatenate_and_mkdir(mem_ctx, path, cache_dir_name, mkdir);
++#if !DETECT_OS_ANDROID
+          if (!path)
+             return NULL;
++#endif
+       }
+    }
+ 
++#if DETECT_OS_ANDROID
++   if (!path) {
++      char android_cache_dir[512];
++      if (android_resolve_app_cache_dir(android_cache_dir,
++                                        sizeof(android_cache_dir))) {
++         path = concatenate_and_mkdir(mem_ctx, android_cache_dir,
++                                      cache_dir_name, mkdir);
++         if (!path)
++            return NULL;
++      }
++   }
++#endif
++
+    if (!path) {
+       char *buf;
+       size_t buf_size;
+@@ -1084,14 +1203,12 @@ disk_cache_enabled()
+       return false;
+ 
+    /* At user request, disable shader cache entirely.
+-    * Disk cache is not enabled by default for android, for most
+-    * applications the EGL layer uses EGL_ANDROID_blob_cache to manage
+-    * the cache itself, however those that wish to use the cache directly
+-    * can set `mesa.shader.cache.disable=false` property.
+-    * Don't forget to also set the shader cache path to something readable
+-    * and writable by the application via `mesa.shader.cache.dir`.
++    * On Android, Vulkan drivers do not have EGL_ANDROID_blob_cache, so keep
++    * the Mesa disk cache enabled by default and resolve the app's private
++    * cache directory above unless the user explicitly disables it via
++    * MESA_SHADER_CACHE_DISABLE=true.
+     */
+-#if defined(SHADER_CACHE_DISABLE_BY_DEFAULT) || DETECT_OS_ANDROID
++#if defined(SHADER_CACHE_DISABLE_BY_DEFAULT)
+    bool disable_by_default = true;
+ #else
+    bool disable_by_default = false;

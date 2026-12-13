@@ -258,6 +258,9 @@ def main():
     add(f"| Vulkan | {info['VULKAN_VERSION']} |")
     if ndk:
         add(f"| Android NDK | {ndk} |")
+    cpu_flags = android.get("ANDROID_CPU_FLAGS", "")
+    if cpu_flags and cpu_flags != "none":
+        add(f"| CPU flags | `{cpu_flags}` |")
     if glibc:
         add(f"| glibc build host | {glibc.get('GLIBC_BUILD_HOST', '')} |")
         add(f"| glibc build requires | glibc {glibc.get('GLIBC_REQUIRED', '?')} or newer in the rootfs |")

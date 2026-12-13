@@ -17,8 +17,8 @@ WHY
 
     Device-confirmed on RedMagic 11 Pro / Adreno 840 / Android 16.
 
-Idempotent. Follows MAINTENANCE.md's three states: already-applied / anchor
-present / anchor absent (log and exit 0 - never break the build).
+Idempotent. Strict: fails the build (exit 1) if any required anchor is absent,
+so the IMapper5 SP-HAL backend can never silently drop out of a release.
 """
 import os
 import shutil
@@ -34,23 +34,25 @@ failed = False
 
 
 def edit(path, old, new, what):
-    """Three-state in-place edit."""
+    """Strict three-state in-place edit."""
     global failed
     if not os.path.exists(path):
-        print(f"  WARNING: {path} missing - skipping {what}", file=sys.stderr)
+        print(f"  ERROR: {path} missing - cannot apply {what}", file=sys.stderr)
+        failed = True
         return
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         content = f.read()
 
     if new in content:
         print(f"  {path}: {what} already applied")
         return
     if old not in content:
-        print(f"  WARNING: {path}: anchor absent for {what} "
-              f"- upstream refactored? skipping", file=sys.stderr)
+        print(f"  ERROR: {path}: anchor absent for {what} "
+              f"- upstream refactored?", file=sys.stderr)
+        failed = True
         return
 
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write(content.replace(old, new, 1))
     print(f"  {path}: {what} applied")
 
@@ -58,10 +60,9 @@ def edit(path, old, new, what):
 # --- 1. drop the backend source in ------------------------------------------
 dst = os.path.join(GRALLOC_DIR, SRC_NAME)
 if not os.path.isdir(GRALLOC_DIR):
-    print(f"  WARNING: {GRALLOC_DIR} missing - u_gralloc restructured upstream?",
+    print(f"  FATAL: {GRALLOC_DIR} missing - u_gralloc restructured upstream?",
           file=sys.stderr)
-    print("add_aimapper_gralloc.py: done (nothing to do)")
-    sys.exit(0)
+    sys.exit(1)
 
 if not os.path.exists(SRC_PATH):
     print(f"  FATAL: companion source {SRC_PATH} not found", file=sys.stderr)
@@ -110,5 +111,10 @@ edit(
     "   {.type = U_GRALLOC_TYPE_LIBDRM, .create = u_gralloc_libdrm_create},",
     "backend selection table",
 )
+
+if failed:
+    print("  FATAL: a required anchor was missing - aimapper gralloc backend "
+          "would silently not be in this build", file=sys.stderr)
+    sys.exit(1)
 
 print("add_aimapper_gralloc.py: done")

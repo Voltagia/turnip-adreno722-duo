@@ -6,22 +6,35 @@ VK_QUEUE_SUBMIT_MODE_DEFERRED. A submit queued behind a wait-before-signal
 on a timeline stays in queue->submit.submits. vk_common_QueueSignalReleaseImageANDROID
 then exports the anb semaphore before its signal reached the kernel and
 hands Android -1 or the previous frame's fence, so the image can be shown
-before it is rendered. THREADED mode would wait here. This waits at most
-50 ms for the signal to reach the driver (MESA_VK_ANB_DEFERRED_WAIT_MS,
-0 turns the wait off) and otherwise behaves as before.
+before it is rendered. THREADED mode would wait here.
+
+This waits at most 50 ms for the signal to reach the driver
+(MESA_VK_ANB_DEFERRED_WAIT_MS, 0 turns the wait off) and otherwise behaves as
+before. Computes the deadline lazily (zero clock syscalls on normal frames
+without a held-back signal) and broadcasts submit.pop when vk_queue_flush()
+fails so waiters wake immediately on device loss.
 ---
 diff --git a/src/vulkan/runtime/vk_queue.c b/src/vulkan/runtime/vk_queue.c
 --- a/src/vulkan/runtime/vk_queue.c
 +++ b/src/vulkan/runtime/vk_queue.c
-@@ -25,6 +25,7 @@
- 
+@@ -26,6 +26,7 @@
  #include "util/perf/cpu_trace.h"
  #include "util/u_debug.h"
+ #include "util/u_thread.h"
 +#include "util/timespec.h"
  #include <inttypes.h>
  
  #include "vk_alloc.h"
-@@ -732,6 +733,63 @@ done:
+@@ -750,7 +751,7 @@ vk_queue_flush(struct vk_queue *queue, uint32_t *submit_count_out)
+    }
+ 
+ done:
+-   if (submit_count)
++   if (submit_count || result != VK_SUCCESS)
+       cnd_broadcast(&queue->submit.pop);
+ 
+    mtx_unlock(&queue->submit.mutex);
+@@ -761,6 +762,71 @@ done:
     return result;
  }
  
@@ -47,11 +60,8 @@ diff --git a/src/vulkan/runtime/vk_queue.c b/src/vulkan/runtime/vk_queue.c
 +   if (device->submit_mode != VK_QUEUE_SUBMIT_MODE_DEFERRED)
 +      return VK_SUCCESS;
 +
-+   /* cnd_timedwait() takes a TIME_UTC deadline */
-+   struct timespec now = { 0 }, deadline;
-+   if (timespec_get(&now, TIME_UTC) != TIME_UTC)
-+      return VK_TIMEOUT;
-+   timespec_add_nsec(&deadline, &now, timeout_ns);
++   bool have_deadline = false;
++   struct timespec deadline = { 0 };
 +
 +   vk_foreach_queue(queue, device) {
 +      mtx_lock(&queue->submit.mutex);
@@ -62,6 +72,17 @@ diff --git a/src/vulkan/runtime/vk_queue.c b/src/vulkan/runtime/vk_queue.c
 +         if (vk_device_is_lost(device)) {
 +            mtx_unlock(&queue->submit.mutex);
 +            return VK_ERROR_DEVICE_LOST;
++         }
++
++         if (!have_deadline) {
++            /* cnd_timedwait() takes a TIME_UTC deadline */
++            struct timespec now = { 0 };
++            if (timespec_get(&now, TIME_UTC) != TIME_UTC) {
++               mtx_unlock(&queue->submit.mutex);
++               return VK_TIMEOUT;
++            }
++            timespec_add_nsec(&deadline, &now, timeout_ns);
++            have_deadline = true;
 +         }
 +
 +         int ret = cnd_timedwait(&queue->submit.pop, &queue->submit.mutex,
@@ -88,7 +109,7 @@ diff --git a/src/vulkan/runtime/vk_queue.c b/src/vulkan/runtime/vk_queue.c
 diff --git a/src/vulkan/runtime/vk_queue.h b/src/vulkan/runtime/vk_queue.h
 --- a/src/vulkan/runtime/vk_queue.h
 +++ b/src/vulkan/runtime/vk_queue.h
-@@ -248,6 +248,21 @@ VkResult vk_queue_enable_submit_thread(struct vk_queue *queue);
+@@ -250,6 +250,21 @@ VkResult vk_queue_enable_submit_thread(struct vk_queue *queue);
  
  VkResult vk_queue_flush(struct vk_queue *queue, uint32_t *submit_count_out);
  

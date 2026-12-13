@@ -8,7 +8,7 @@ Subject: tu: prefer sysmem autotune for Peanuts Native (engine nxnative)
 diff --git a/src/freedreno/vulkan/00-turnip-defaults.conf b/src/freedreno/vulkan/00-turnip-defaults.conf
 --- a/src/freedreno/vulkan/00-turnip-defaults.conf
 +++ b/src/freedreno/vulkan/00-turnip-defaults.conf
-@@ -73,6 +73,15 @@
+@@ -93,6 +93,15 @@
               -->
              <option name="tu_allow_oob_indirect_ubo_loads" value="true" />
          </engine>

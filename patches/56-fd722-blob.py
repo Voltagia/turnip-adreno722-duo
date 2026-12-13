@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
-"""FD722 (Retroid Pocket Duo, chip_id 0x43020100): own raw_magic_regs table, no UBWC flag hint.
+"""FD722 (Retroid Pocket Duo, chip_id 0x43020100): own raw_magic_regs table, no UBWC flag hint, QCTDD11168486 quirk.
 
 Surgical edit of the FD722 add_gpus block in src/freedreno/common/freedreno_devices.py:
   1. adds a722_raw_magic_regs (37 entries) right before that block;
   2. in that block only, raw_magic_regs = a730_raw_magic_regs becomes a722_raw_magic_regs;
   3. in that block only, [a7xx_base, a7xx_gen1] becomes
-     [a7xx_base, a7xx_gen1, GPUProps(enable_tp_ubwc_flag_hint = False)].
+     [a7xx_base, a7xx_gen1, GPUProps(enable_tp_ubwc_flag_hint = False, QCTDD11168486 = True)].
 
-The register values in a722_raw_magic_regs come from the previous Duo releases.
-They are NOT verified against anything newer (no fresh trace or blob comparison
-backs them), so treat them as inherited, not as ground truth.
+a722_raw_magic_regs matches upstream a710/a720 magic register trends (notably
+TPL1_DBG_ECO_CNTL1 = 0x00000700 without bit 18 TP_UBWC_FLAG_HINT, matching
+enable_tp_ubwc_flag_hint = False). QCTDD11168486 inserts a (sy)nop at the end of
+early preambles that write high draw constants (c256+) via ldc.k; A722 inherits
+has_early_preamble = True from a7xx_base so enabling this quirk prevents const
+corruption at virtually zero cost.
 
-Nothing else in the block is touched: num_ccu comes from upstream (see
-05-upstream-8c589b89-a722-ccu-count.patch and the guard in 57-fd722-duo.py),
-and tile_align_*, highest_bank_bit, cs_shared_mem_size, gmem_size and has_lpac
-stay as upstream has them.
+Nothing else in the block is touched: num_ccu, tile_align_*, cs_shared_mem_size,
+and gmem_size stay as upstream has them and are verified by 57-fd722-duo.py.
 
 Strict: if the FD722 block or either anchor is not found exactly once, prints an
 error and exits 1. Already applied: prints so and exits 0 without changing anything.
@@ -30,7 +31,7 @@ CHIP_ANCHOR = "GPUId(chip_id=0x43020100"
 OLD_REGS = "raw_magic_regs = a730_raw_magic_regs,"
 NEW_REGS = "raw_magic_regs = a722_raw_magic_regs,"
 OLD_PROPS = "[a7xx_base, a7xx_gen1],"
-NEW_PROPS = "[a7xx_base, a7xx_gen1, GPUProps(enable_tp_ubwc_flag_hint = False)],"
+NEW_PROPS = "[a7xx_base, a7xx_gen1, GPUProps(enable_tp_ubwc_flag_hint = False, QCTDD11168486 = True)],"
 TABLE_HEAD = "a722_raw_magic_regs = [\n"
 
 MAGIC_TABLE = TABLE_HEAD + """\
@@ -127,7 +128,7 @@ def main():
 
     with open(DEVICES, "w", encoding="utf-8", newline="") as f:
         f.write(s)
-    print(f"{NAME}: applied (a722_raw_magic_regs table, FD722 uses it, enable_tp_ubwc_flag_hint = False)")
+    print(f"{NAME}: applied (a722_raw_magic_regs, enable_tp_ubwc_flag_hint = False, QCTDD11168486 = True)")
     return 0
 
 

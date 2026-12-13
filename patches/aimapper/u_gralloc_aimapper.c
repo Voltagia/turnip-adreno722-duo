@@ -29,6 +29,7 @@
 
 #include "drm-uapi/drm_fourcc.h"
 #include "util/log.h"
+#include "util/u_atomic.h"
 #include "util/u_memory.h"
 
 #include "u_gralloc_internal.h"
@@ -225,6 +226,33 @@ md_compression(struct aimapper_gralloc *gr, const native_handle_t *handle,
 }
 
 static int
+drm_fourcc_logical_planes(uint32_t fourcc)
+{
+   switch (fourcc) {
+   case DRM_FORMAT_NV12:
+   case DRM_FORMAT_NV21:
+   case DRM_FORMAT_NV16:
+   case DRM_FORMAT_NV61:
+   case DRM_FORMAT_NV24:
+   case DRM_FORMAT_NV42:
+   case DRM_FORMAT_P010:
+   case DRM_FORMAT_P012:
+   case DRM_FORMAT_P016:
+   case DRM_FORMAT_P210:
+      return 2;
+   case DRM_FORMAT_YUV420:
+   case DRM_FORMAT_YVU420:
+   case DRM_FORMAT_YUV422:
+   case DRM_FORMAT_YVU422:
+   case DRM_FORMAT_YUV444:
+   case DRM_FORMAT_YVU444:
+      return 3;
+   default:
+      return 1;
+   }
+}
+
+static int
 aimapper_get_buffer_basic_info(struct u_gralloc *gralloc,
                                struct u_gralloc_buffer_handle *hnd,
                                struct u_gralloc_buffer_basic_info *out)
@@ -346,18 +374,21 @@ aimapper_get_buffer_basic_info(struct u_gralloc *gralloc,
 
    out->num_planes = (int)num_planes;
 
-   /* QTI's mapper describes a UBWC buffer as TWO planes with the metadata plane
-    * FIRST in the allocation (offset 0) and the pixel data after it, while
-    * reporting modifier LINEAR regardless. Mesa's generic path then rejects the
-    * buffer as disjoint, because it treats any plane n>0 sitting at offset 0 as
-    * a separate allocation (vk_android.c vk_gralloc_to_drm_explicit_layout).
+   /* QTI's mapper describes a single-plane UBWC buffer as TWO planes with the
+    * metadata plane FIRST in the allocation (offset 0) and the pixel data after
+    * it, while reporting modifier LINEAR regardless. Mesa's generic path then
+    * rejects the buffer as disjoint, because it treats any plane n>0 sitting at
+    * offset 0 as a separate allocation (vk_android.c
+    * vk_gralloc_to_drm_explicit_layout).
     *
     * Observed on an A840, 1216x2688 RGBA8888:
     *   plane[0] offset=86016 stride=4864   <- data (4864 = 1216 * 4)
     *   plane[1] offset=0     stride=128    <- UBWC metadata (128 * 672 = 86016)
     *
-    * Collapse it to the single-plane compressed description the legacy backends
-    * produced and that Turnip already lays out correctly for itself.
+    * Collapse single-plane UBWC descriptions to the 1-plane compressed layout
+    * Turnip expects, while preserving multi-plane YCbCr formats (e.g. NV12 /
+    * P010), which need 2 planes (collapsing 4-plane [Y_data, Y_meta, UV_data,
+    * UV_meta] pairs into 2 planes when QTI reports metadata planes separately).
     */
    char compr_name[128] = "";
    int64_t compr_value = 0;
@@ -373,30 +404,83 @@ aimapper_get_buffer_basic_info(struct u_gralloc *gralloc,
        strcmp(compr_name,
               "android.hardware.graphics.common.Compression") != 0);
 
+   int logical_planes = drm_fourcc_logical_planes(fourcc);
+
    /* Fallback: QTI's mapper has already been observed lying about this buffer
     * (modifier=LINEAR, fourcc=0 on a demonstrably UBWC allocation), so if the
     * standard query is unhelpful, fall back to the layout signature.
     */
-   bool layout_says_ubwc =
-      num_planes == 2 && out->offsets[1] == 0 && out->offsets[0] > 0 &&
+   bool single_plane_ubwc_sig =
+      logical_planes == 1 && num_planes == 2 &&
+      out->offsets[1] == 0 && out->offsets[0] > 0 &&
       out->strides[1] < out->strides[0];
 
-   if (compr_says_compressed || layout_says_ubwc) {
-      /* The one observable sign that the whole UBWC path fired. Without it the
-       * only way to tell a working driver from one that quietly fell back is to
-       * look at the screen, which reads the same for several different faults.
-       */
-      mesa_logi("aimapper: compressed layout detected via %s (meta stride=%d @%d, "
-                "data stride=%d @%d) - collapsing to 1 compressed plane",
-                compr_says_compressed ? "COMPRESSION metadata" : "plane signature",
-                out->strides[1], out->offsets[1], out->strides[0], out->offsets[0]);
+   bool two_plane_ubwc_sig =
+      logical_planes == 2 && num_planes == 4 &&
+      out->offsets[1] == 0 && out->offsets[0] > 0 &&
+      out->strides[1] < out->strides[0] &&
+      out->offsets[3] > 0 && out->offsets[2] > out->offsets[3] &&
+      out->strides[3] < out->strides[2];
+
+   if (logical_planes == 1 && (compr_says_compressed || single_plane_ubwc_sig)) {
+      static int logged_ubwc;
+      if (!p_atomic_xchg(&logged_ubwc, 1)) {
+         if (num_planes >= 2) {
+            mesa_logi("aimapper: compressed layout detected via %s "
+                      "(meta stride=%d @%d, data stride=%d @%d) - "
+                      "collapsing to 1 compressed plane",
+                      compr_says_compressed ? "COMPRESSION metadata"
+                                            : "plane signature",
+                      out->strides[1], out->offsets[1],
+                      out->strides[0], out->offsets[0]);
+         } else {
+            mesa_logi("aimapper: compressed single-plane layout detected via "
+                      "COMPRESSION metadata (stride=%d @%d)",
+                      out->strides[0], out->offsets[0]);
+         }
+      }
 
       out->offsets[0] = 0;
-      out->offsets[1] = 0;
-      out->strides[1] = 0;
+      for (int k = 1; k < 4; k++) {
+         out->offsets[k] = 0;
+         out->strides[k] = 0;
+      }
       out->num_planes = 1;
       num_planes = 1;
       out->modifier = DRM_FORMAT_MOD_QCOM_COMPRESSED;
+   } else if (two_plane_ubwc_sig) {
+      static int logged_yuv_ubwc;
+      if (!p_atomic_xchg(&logged_yuv_ubwc, 1)) {
+         mesa_logi("aimapper: 2-plane YCbCr UBWC layout detected "
+                   "(Y stride=%d @%d, UV stride=%d @%d) - collapsing to 2 planes",
+                   out->strides[0], out->offsets[1],
+                   out->strides[2], out->offsets[3]);
+      }
+
+      out->offsets[0] = 0;
+      /* out->strides[0] already holds Y data stride */
+      out->offsets[1] = out->offsets[3];
+      out->strides[1] = out->strides[2];
+      out->offsets[2] = 0;
+      out->strides[2] = 0;
+      out->offsets[3] = 0;
+      out->strides[3] = 0;
+      out->num_planes = 2;
+      num_planes = 2;
+      out->modifier = DRM_FORMAT_MOD_QCOM_COMPRESSED;
+   } else if (logical_planes > 1 && compr_says_compressed) {
+      /* Multi-plane YCbCr already reported with its logical plane count; keep
+       * all planes intact and record the QCOM compressed modifier if the
+       * mapper omitted it.
+       */
+      if (out->modifier == DRM_FORMAT_MOD_INVALID ||
+          out->modifier == DRM_FORMAT_MOD_LINEAR)
+         out->modifier = DRM_FORMAT_MOD_QCOM_COMPRESSED;
+   }
+
+   for (int64_t k = num_planes; k < 4; k++) {
+      out->offsets[k] = 0;
+      out->strides[k] = 0;
    }
 
    /* Plane layouts carry no fds. Mirror the other backends: one fd shared by

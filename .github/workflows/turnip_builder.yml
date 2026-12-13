@@ -16,10 +16,10 @@ on:
         type: string
         default: ''
       mesa_ref:
-        description: 'Mesa branch, tag or commit. Default = the commit vauzi 4.4-exp was built from.'
+        description: 'Mesa branch, tag or commit. Default = pinned Mesa 27.0.0-devel commit for Turnip Duo v9.0.'
         required: false
         type: string
-        default: '74920caaa0bed55313e7af00036c61515621913b'
+        default: 'e925789d72dfd3ea553630a49d0a7be9cb3c8211'
       variants:
         description: '"all" = standard build + every patches/variants/* folder, e.g. "base" / "base lf", or "none" for no Turnip build'
         required: false
@@ -86,7 +86,7 @@ jobs:
       env:
         GH_TOKEN: ${{ github.token }}
         INPUT_VERSION: ${{ inputs.version }}
-        MESA_REF: ${{ inputs.mesa_ref || '74920caaa0bed55313e7af00036c61515621913b' }}
+        MESA_REF: ${{ inputs.mesa_ref || 'e925789d72dfd3ea553630a49d0a7be9cb3c8211' }}
         # Scheduled runs have no inputs: release the Android build only.
         DO_RELEASE: ${{ github.event_name == 'schedule' || inputs.release }}
         GLIBC: ${{ github.event_name != 'schedule' && inputs.glibc }}
