@@ -2,36 +2,54 @@ From: Turnip Duo
 Subject: ir3/a7xx: skip obsolete trig range-reduction and emit native 5-instr mad32.u16 umul_high/imul_high
 
 Silicon-verified on Retroid Pocket Duo (Adreno 722):
-1. Hardware sin.f/cos.f on Adreno 7xx+ natively handles full-range inputs
-   to ~1 ULP (measured max error 1.19e-07 up to x=1e6, matching Qualcomm OEM
-   and 275,000x more accurate than the legacy 2016 A3xx-A6xx 4-instruction
-   fmad+ffract+fmad workaround which reached 3.27e-02 error at 1e6). Saves 4
-   ALU instructions and 4 constant registers per sin/cos (opt-out IR3_TRIG_WA=1).
+1. Hardware sin.f/cos.f on Adreno 7xx+ natively handles full-range positive and
+   negative inputs to ~1 ULP (measured max error 1.19e-07 across [-1e6, +1e6],
+   matching Qualcomm OEM and 275,000x more accurate than the legacy 2016
+   A3xx-A6xx 4-instruction fmad+ffract+fmad workaround which reached 3.27e-02
+   error at 1e6). Saves 4 ALU instructions and 4 constant registers per sin/cos
+   (opt-out IR3_TRIG_WA=1).
 2. Native 5-instruction 32x32->hi32 umul_high (mull.u + 3x mad32.u16 + shb)
    and 11-instruction signed imul_high on Adreno 7xx+ (opt-out
    IR3_NO_NATIVE_MULHI=1), slashing umulExtended and constant integer division
    from 14 ALU instructions + 1 constant to 5 instructions + 0 constants while
    reducing register pressure and shader compile time.
+3. Guard ir3_valid_flags() and ir3_cp lower_immed()/reg_cp() so IR3_REG_HI on
+   OPC_MAD32_U16 and >>16 SNEG on OPC_SHB are never stripped or misinterpreted
+   when copy-propagating constants or immediates (e.g. nir_opt_idiv_const).
 ---
 diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
-index 95a4658..80b3da8 100644
+index 95a4658..d581e29 100644
 --- a/src/freedreno/ir3/ir3.c
 +++ b/src/freedreno/ir3/ir3.c
-@@ -1818,6 +1818,13 @@ ir3_valid_flags(struct ir3_instruction *instr, unsigned n, unsigned flags)
+@@ -1818,6 +1818,14 @@ ir3_valid_flags(struct ir3_instruction *instr, unsigned n, unsigned flags)
        if (flags & ~valid_flags)
           return false;
  
 +      /* OPC_SHB uses src1 SNEG as a >>16 modifier, not arithmetic negation;
-+       * never fold an immediate into it in ir3_cp.
++       * never fold an immediate or constant into it in ir3_cp / ir3_const_find_imm.
 +       */
 +      if (instr->opc == OPC_SHB && n == 1 &&
-+          (flags & IR3_REG_SNEG) && (flags & IR3_REG_IMMED))
++          (flags & IR3_REG_SNEG) &&
++          (flags & (IR3_REG_IMMED | IR3_REG_CONST | IR3_REG_RELATIV)))
 +         return false;
 +
        /* Allow an immediate src1 for flat.b, since it's ignored */
        if (instr->opc == OPC_FLAT_B &&
            n == 1 && flags == IR3_REG_IMMED)
-@@ -2250,6 +2257,11 @@ ir3_cat2_absneg(struct ir3_compiler *compiler, opc_t opc, unsigned src_n)
+@@ -1886,7 +1894,11 @@ ir3_valid_flags(struct ir3_instruction *instr, unsigned n, unsigned flags)
+       case OPC_DP4ACC:
+          break;
+       case OPC_MAD32_U16:
+-         valid_flags = IR3_REG_CONST | IR3_REG_HI;
++         /* Never allow CONST with IR3_REG_HI (ir3_cp lower_immed strips
++          * IR3_REG_SRC_MODS including IR3_REG_HI and ir3_evaluate_src_mods does
++          * not evaluate .hi), while preserving GPR .hi and plain .lo CONST.
++          */
++         valid_flags = (flags & IR3_REG_HI) ? IR3_REG_HI : IR3_REG_CONST;
+          break;
+       default:
+          valid_flags |= IR3_REG_CONST;
+@@ -2250,6 +2262,11 @@ ir3_cat2_absneg(struct ir3_compiler *compiler, opc_t opc, unsigned src_n)
           return IR3_REG_BNOT;
        return 0;
  
@@ -135,6 +153,35 @@ index ebfca47..bea9875 100644
     case nir_op_imadsh_mix16_ir3:
        if (use_shared) {
           struct ir3_instruction_rpt sixteen =
+diff --git a/src/freedreno/ir3/ir3_cp.c b/src/freedreno/ir3/ir3_cp.c
+index a34c800..3b7a99c 100644
+--- a/src/freedreno/ir3/ir3_cp.c
++++ b/src/freedreno/ir3/ir3_cp.c
+@@ -129,6 +129,12 @@ lower_immed(struct ir3_cp_ctx *ctx, struct ir3_instruction *instr, unsigned n,
+    if (!(new_flags & IR3_REG_IMMED))
+       return false;
+ 
++   /* ir3_evaluate_src_mods() does not handle IR3_REG_HI (mad32.u16 .hi) and
++    * treats IR3_REG_SNEG as arithmetic negation rather than OPC_SHB's >>16.
++    */
++   if ((new_flags & IR3_REG_HI) || instr->opc == OPC_SHB)
++      return false;
++
+    new_flags &= ~IR3_REG_IMMED;
+    new_flags |= IR3_REG_CONST;
+ 
+@@ -330,6 +336,11 @@ reg_cp(struct ir3_cp_ctx *ctx, struct ir3_instruction *instr,
+           !(src->srcs[0]->flags & (IR3_REG_SHARED | IR3_REG_CONST | IR3_REG_SHARED)))
+          return false;
+ 
++      /* OPC_SHB src1 SNEG means >>16, never XOR arithmetic negation into it. */
++      if (instr->opc == OPC_SHB && n == 1 &&
++          (src_reg->flags & IR3_REG_SNEG))
++         return false;
++
+       combine_flags(&new_flags, src);
+ 
+       if (ir3_valid_flags(instr, n, new_flags)) {
 diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
 index 59b82db..52a9d42 100644
 --- a/src/freedreno/ir3/ir3_nir.c

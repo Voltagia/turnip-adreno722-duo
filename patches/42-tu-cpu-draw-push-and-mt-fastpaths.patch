@@ -1,13 +1,16 @@
 From: Turnip Duo
-Subject: tu: direct VK1.0/KHR command entrypoints, push-descriptor dedup, cached draw initiator/bw, and lock-free VSC
+Subject: tu: direct VK1.0/KHR command entrypoints, spec-safe push-descriptor dedup, cached draw initiator/bw, and lock-free VSC
 
 Targeted CPU recording & multi-threaded scalability optimizations for Adreno 722:
 1. Implement direct tu_CmdPushConstants, tu_CmdBindDescriptorSets,
    tu_CmdPushDescriptorSetKHR, and tu_CmdBindIndexBuffer entrypoints bypassing
    vk_common_* stack-struct + indirect-dispatch trampolines on every draw call.
-2. Add tu_update_push_descriptor_set() fast path: keep push_set.mapped_ptr alive
-   across tu_reset_cmd_buffer() (zeroed once on layout transition), skip 56B UBO
-   and 48B sampler dead-padding zero loops on every write, and deduplicate
+2. Add spec-safe tu_update_push_descriptor_set() fast path: keep
+   push_set.mapped_ptr alive across tu_reset_cmd_buffer() (zeroed once on
+   tu_cmd_buffer_begin() and on newly grown realloc tail only, preserving all
+   untouched push descriptors across compatible VkDescriptorSetLayout handles
+   for DM_VK_PUSH_DELTA / DXVK), compare/copy full binding_layout->size bytes
+   including multi-descriptor 8-bit/16-bit/32-bit SSBO slots, and deduplicate
    unchanged push descriptor updates to skip sub_cs allocation, WC memcpy, and
    bindless invalidation.
 3. Cache draw_initiator_base (topology + GS/TES) and per-draw autotuner bandwidth
@@ -18,7 +21,7 @@ Targeted CPU recording & multi-threaded scalability optimizations for Adreno 722
    tu_cs_bo_pool capacity (16->32 BOs/bucket, 8->16 MiB) for 4-thread recording.
 ---
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
-index 3780cc5..2d03b38 100644
+index 388229f..c049bd3 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
 @@ -257,27 +257,39 @@ tu6_lazy_init_vsc(struct tu_cmd_buffer *cmd)
@@ -88,15 +91,20 @@ index 3780cc5..2d03b38 100644
        cmd_buffer->descriptors[i].max_sets_bound = 0;
        cmd_buffer->descriptors[i].max_dynamic_offset_size = 0;
        cmd_buffer->descriptors[i].valid_sets_mask = 0;
-@@ -4624,6 +4639,7 @@ tu_cmd_buffer_begin(struct tu_cmd_buffer *cmd_buffer,
+@@ -4624,6 +4639,12 @@ tu_cmd_buffer_begin(struct tu_cmd_buffer *cmd_buffer,
     for (unsigned i = 0; i < MAX_BIND_POINTS; i++) {
        cmd_buffer->descriptors[i].valid_sets_mask = 0;
        cmd_buffer->descriptors[i].dynamic_desc_uploaded_size = 0;
 +      cmd_buffer->descriptors[i].push_set.va = 0;
++      if (cmd_buffer->descriptors[i].push_set.mapped_ptr &&
++          cmd_buffer->descriptors[i].push_set.host_size > 0) {
++         memset(cmd_buffer->descriptors[i].push_set.mapped_ptr, 0,
++                cmd_buffer->descriptors[i].push_set.host_size);
++      }
     }
     vk_dynamic_graphics_state_init(&cmd_buffer->vk.dynamic_graphics_state);
     cmd_buffer->vk.dynamic_graphics_state.vi = &cmd_buffer->state.vi;
-@@ -4926,6 +4942,18 @@ tu_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer,
+@@ -4926,6 +4947,18 @@ tu_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer,
  }
  TU_GENX(tu_CmdBindIndexBuffer2KHR);
  
@@ -115,7 +123,7 @@ index 3780cc5..2d03b38 100644
  template <chip CHIP>
  static void
  tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
-@@ -5247,6 +5275,31 @@ tu_CmdBindDescriptorSets2KHR(
+@@ -5247,6 +5280,31 @@ tu_CmdBindDescriptorSets2KHR(
  }
  TU_GENX(tu_CmdBindDescriptorSets2KHR);
  
@@ -147,19 +155,26 @@ index 3780cc5..2d03b38 100644
  VKAPI_ATTR void VKAPI_CALL
  tu_CmdBindDescriptorBuffersEXT(
     VkCommandBuffer commandBuffer,
-@@ -5382,6 +5435,11 @@ tu_push_descriptor_set_update_layout(struct tu_device *device,
+@@ -5379,9 +5437,18 @@ tu_push_descriptor_set_update_layout(struct tu_device *device,
+                     VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+       if (!new_buf)
+          return VK_ERROR_OUT_OF_HOST_MEMORY;
++      /* Zero only the newly grown tail; NEVER wipe [0, old_size) because
++       * Vulkan push descriptors persist across compatible VkDescriptorSetLayout
++       * handles (e.g. partial delta pushes in Peanuts Native / DXVK).
++       */
++      if (layout->size > set->host_size) {
++         memset(static_cast<uint8_t *>(new_buf) + set->host_size, 0,
++                layout->size - set->host_size);
++      }
        set->mapped_ptr = static_cast<uint32_t *>(new_buf);
        set->host_size = layout->size;
     }
-+   /* Zero staging buffer once on layout transition so dead UBO/sampler padding
-+    * bytes stay deterministically zero without per-write zero loops.
-+    */
-+   memset(set->mapped_ptr, 0, layout->size);
 +   set->va = 0;
     return VK_SUCCESS;
  }
  
-@@ -5447,42 +5505,61 @@ tu_bind_push_descriptor_set(struct tu_cmd_buffer *cmd,
+@@ -5447,42 +5514,61 @@ tu_bind_push_descriptor_set(struct tu_cmd_buffer *cmd,
  }
  
  template <chip CHIP>
@@ -245,7 +260,7 @@ index 3780cc5..2d03b38 100644
  
  template <chip CHIP>
  VKAPI_ATTR void VKAPI_CALL
-@@ -5493,13 +5570,19 @@ tu_CmdPushDescriptorSet2KHR(
+@@ -5493,13 +5579,19 @@ tu_CmdPushDescriptorSet2KHR(
     VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
  
     if (pPushDescriptorSetInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
@@ -269,7 +284,7 @@ index 3780cc5..2d03b38 100644
     }
  }
  TU_GENX(tu_CmdPushDescriptorSet2KHR);
-@@ -5699,13 +5782,12 @@ tu_CmdEndTransformFeedbackEXT(VkCommandBuffer commandBuffer,
+@@ -5699,13 +5791,12 @@ tu_CmdEndTransformFeedbackEXT(VkCommandBuffer commandBuffer,
  }
  TU_GENX(tu_CmdEndTransformFeedbackEXT);
  
@@ -288,7 +303,7 @@ index 3780cc5..2d03b38 100644
     if (unlikely(size == 0))
        return;
  
-@@ -5722,20 +5804,42 @@ tu_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
+@@ -5722,20 +5813,42 @@ tu_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
           : (((1ull << num_dwords) - 1ull) << first_dword);
  
        if ((cmd->state.push_constants_valid_mask & mask) == mask &&
@@ -334,7 +349,7 @@ index 3780cc5..2d03b38 100644
  /* Clean everything which has been made available but we haven't actually
   * cleaned yet.
   */
-@@ -7134,6 +7238,7 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+@@ -7071,6 +7184,7 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
     for (unsigned i = 0; i < MAX_BIND_POINTS; i++) {
        cmd->descriptors[i].valid_sets_mask = 0;
        cmd->descriptors[i].dynamic_desc_uploaded_size = 0;
@@ -342,7 +357,7 @@ index 3780cc5..2d03b38 100644
     }
  
     if (!cmd->state.lrz.gpu_dir_tracking && cmd->state.pass) {
-@@ -9114,24 +9219,34 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+@@ -9051,24 +9165,34 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
        dyn_dirty = true;
     }
  
@@ -394,7 +409,7 @@ index 3780cc5..2d03b38 100644
  
     if (cmd->state.dirty & TU_CMD_DIRTY_FS)
        tu_flush_dynamic_input_attachments<CHIP>(cmd);
-@@ -9391,43 +9506,53 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+@@ -9328,43 +9452,53 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
     return VK_SUCCESS;
  }
  
@@ -464,7 +479,7 @@ index 3780cc5..2d03b38 100644
  }
  
  
-@@ -9555,6 +9680,23 @@ tu6_emit_vs_params(struct tu_cmd_buffer *cmd,
+@@ -9492,6 +9626,23 @@ tu6_emit_vs_params(struct tu_cmd_buffer *cmd,
                     uint32_t draw_id_offset = 0,
                     bool indirect = false)
  {
@@ -472,7 +487,7 @@ index 3780cc5..2d03b38 100644
 +    * program->link[MESA_SHADER_VERTEX] in vs_params_offset().
 +    */
 +   if (likely(!(cmd->state.dirty & (TU_CMD_DIRTY_DRAW_STATE | TU_CMD_DIRTY_VS_PARAMS |
-+                                    TU_CMD_DIRTY_PROGRAM)) &&
++                                    TU_CMD_DIRTY_PROGRAM | TU_CMD_DIRTY_VS)) &&
 +              !cmd->state.last_vs_params.empty &&
 +              !cmd->state.sw_multiview &&
 +              !indirect &&
@@ -506,19 +521,20 @@ index 2fba1e7..cf99b4f 100644
      * there is an extra offset to deal with when it is
      * unaligned
 diff --git a/src/freedreno/vulkan/tu_descriptor_set.cc b/src/freedreno/vulkan/tu_descriptor_set.cc
-index 83aceee..ac8f574 100644
+index 83aceee..4cd581d 100644
 --- a/src/freedreno/vulkan/tu_descriptor_set.cc
 +++ b/src/freedreno/vulkan/tu_descriptor_set.cc
-@@ -1609,6 +1609,145 @@ tu_update_descriptor_sets(const struct tu_device *device,
+@@ -1609,6 +1609,177 @@ tu_update_descriptor_sets(const struct tu_device *device,
  }
  TU_GENX(tu_update_descriptor_sets);
  
 +/* Fast push-descriptor update path:
-+ * - set->mapped_ptr is pre-zeroed on layout change/allocation, so dead UBO
-+ *   padding (56 B) and sampler padding (48 B) never need per-write zeroing.
-+ * - Returns whether any descriptor bytes actually changed (when !force_dirty),
-+ *   allowing tu_push_descriptor_set() to reuse the live sub_cs IOVA and skip
-+ *   write-combined memcpy + bindless invalidation on duplicate pushes.
++ * - Preserves untouched bindings in set->mapped_ptr across compatible
++ *   VkDescriptorSetLayout switches (Vulkan spec §14.2.2 / DM_VK_PUSH_DELTA).
++ * - Compares full binding_layout->size bytes (including multi-descriptor
++ *   8-bit/16-bit/32-bit SSBO slots) and returns whether any descriptor bytes
++ *   actually changed, skipping sub_cs allocation + WC memcpy + bindless
++ *   invalidation on duplicate pushes.
 + */
 +template <chip CHIP>
 +bool
@@ -537,8 +553,11 @@ index 83aceee..ac8f574 100644
 +         layout->binding + writeset->dstBinding;
 +      const VkDescriptorType dtype = writeset->descriptorType;
 +
-+      /* Fall back to full generic path for rare descriptor types or immutable samplers */
++      /* Fall back to full generic path for rare descriptor types, mutable
++       * descriptors, or immutable samplers.
++       */
 +      if (unlikely(binding_layout->immutable_samplers_offset != 0 ||
++                   binding_layout->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT ||
 +                   dtype == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK ||
 +                   dtype == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR ||
 +                   dtype == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
@@ -549,7 +568,8 @@ index 83aceee..ac8f574 100644
 +         continue;
 +      }
 +
-+      const uint32_t stride_dw = binding_layout->size / 4u;
++      const uint32_t stride_bytes = binding_layout->size;
++      const uint32_t stride_dw = stride_bytes / 4u;
 +      uint32_t *ptr = set->mapped_ptr + binding_layout->offset / 4u +
 +                      stride_dw * writeset->dstArrayElement;
 +
@@ -565,18 +585,26 @@ index 83aceee..ac8f574 100644
 +            if (changed || ptr[0] != d0 || ptr[1] != d1) {
 +               ptr[0] = d0;
 +               ptr[1] = d1;
++               memset(ptr + 2, 0, (FDL6_TEX_CONST_DWORDS - 2) * sizeof(uint32_t));
 +               changed = true;
 +            }
 +            break;
 +         }
 +         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: {
++            uint32_t tmp[3 * FDL6_TEX_CONST_DWORDS];
++            if (unlikely(stride_bytes > sizeof(tmp))) {
++               tu_update_descriptor_sets<CHIP>(device, tu_descriptor_set_to_handle(set),
++                                               1, writeset, 0, NULL);
++               changed = true;
++               j = writeset->descriptorCount;
++               break;
++            }
 +            if (changed) {
 +               write_buffer_descriptor<CHIP>(device, ptr, writeset->pBufferInfo + j);
 +            } else {
-+               uint32_t tmp[FDL6_TEX_CONST_DWORDS];
 +               write_buffer_descriptor<CHIP>(device, tmp, writeset->pBufferInfo + j);
-+               if (memcmp(ptr, tmp, sizeof(tmp)) != 0) {
-+                  memcpy(ptr, tmp, sizeof(tmp));
++               if (memcmp(ptr, tmp, stride_bytes) != 0) {
++                  memcpy(ptr, tmp, stride_bytes);
 +                  changed = true;
 +               }
 +            }
@@ -621,21 +649,40 @@ index 83aceee..ac8f574 100644
 +                  changed = true;
 +               }
 +            }
++            uint32_t *sptr = ptr + FDL6_TEX_CONST_DWORDS;
 +            if (likely(info && info->sampler != VK_NULL_HANDLE)) {
 +               VK_FROM_HANDLE(tu_sampler, sampler, info->sampler);
-+               uint32_t *sptr = ptr + FDL6_TEX_CONST_DWORDS;
 +               if (changed || memcmp(sptr, sampler->descriptor, sizeof(sampler->descriptor)) != 0) {
 +                  memcpy(sptr, sampler->descriptor, sizeof(sampler->descriptor));
++                  memset(sptr + A6XX_TEX_SAMP_DWORDS, 0,
++                         (FDL6_TEX_CONST_DWORDS - A6XX_TEX_SAMP_DWORDS) * sizeof(uint32_t));
++                  changed = true;
++               }
++            } else {
++               static const uint32_t zeros[FDL6_TEX_CONST_DWORDS] = {0};
++               if (changed || memcmp(sptr, zeros, sizeof(zeros)) != 0) {
++                  memset(sptr, 0, sizeof(zeros));
 +                  changed = true;
 +               }
 +            }
 +            break;
 +         }
 +         case VK_DESCRIPTOR_TYPE_SAMPLER: {
-+            VK_FROM_HANDLE(tu_sampler, sampler, writeset->pImageInfo[j].sampler);
-+            if (changed || memcmp(ptr, sampler->descriptor, sizeof(sampler->descriptor)) != 0) {
-+               memcpy(ptr, sampler->descriptor, sizeof(sampler->descriptor));
-+               changed = true;
++            const VkDescriptorImageInfo *info = writeset->pImageInfo + j;
++            if (likely(info && info->sampler != VK_NULL_HANDLE)) {
++               VK_FROM_HANDLE(tu_sampler, sampler, info->sampler);
++               if (changed || memcmp(ptr, sampler->descriptor, sizeof(sampler->descriptor)) != 0) {
++                  memcpy(ptr, sampler->descriptor, sizeof(sampler->descriptor));
++                  memset(ptr + A6XX_TEX_SAMP_DWORDS, 0,
++                         (FDL6_TEX_CONST_DWORDS - A6XX_TEX_SAMP_DWORDS) * sizeof(uint32_t));
++                  changed = true;
++               }
++            } else {
++               static const uint32_t zeros[FDL6_TEX_CONST_DWORDS] = {0};
++               if (changed || memcmp(ptr, zeros, sizeof(zeros)) != 0) {
++                  memset(ptr, 0, sizeof(zeros));
++                  changed = true;
++               }
 +            }
 +            break;
 +         }
