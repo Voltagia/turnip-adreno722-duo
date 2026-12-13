@@ -1,24 +1,34 @@
 From: Turnip Duo
-Subject: tu: draw-state fast-path, differential pipeline emit, color-only LRZ/SYSMEM skip, and stencil LRZ guard
+Subject: tu: draw-state fast-path, inline push-descriptor bind, merged CP_SET_DRAW_STATE, cached dyn_dirty, and LRZ/SYSMEM skip
 
-Targeted directly at the top CPU & multi-renderpass GPU hotspots identified by
-on-device Clang PGO profiling on Retroid Pocket Duo (Adreno 722):
-1. Guard tu_emit_draw_state() (#4 hottest function, 2.36M hits) with the exact
-   dirty bitmask it consumes instead of ~TU_CMD_DIRTY_COMPUTE_DESC_SETS, and
-   test pipeline_draw_states before EMIT_STATE() bitset scans.
-2. Skip vk_cmd_set_dynamic_graphics_state() (#16 hottest function, 1.08M hits)
-   on pipeline switch when gfx_pipeline->dynamic_state.set is empty, and emit
-   differential CP_SET_DRAW_STATE packets skipping unchanged program/dynamic
-   groups (cutting draw_cs command traffic >50% across shader/material switches).
+Targeted directly at the top CPU & multi-renderpass hotspots identified by
+on-device Clang PGO profiling and Peanuts Native / Switch / 3DS tracing on
+Retroid Pocket Duo (Adreno 722):
+1. Guard tu_emit_draw_state() with the exact dirty bitmask it consumes instead
+   of ~TU_CMD_DIRTY_COMPUTE_DESC_SETS, and test pipeline_draw_states before
+   EMIT_STATE() bitset scans.
+2. Skip vk_cmd_set_dynamic_graphics_state() on pipeline switch when
+   gfx_pipeline->dynamic_state.set is empty, and emit differential
+   CP_SET_DRAW_STATE packets skipping unchanged program/dynamic groups.
 3. Skip redundant FD_LRZ_FLUSH on color-only render passes with no depth/LRZ
    attachment and skip CLEAR_RENDER_RESOURCE in tu6_sysmem_render_end() when
    concurrent binning is disabled.
 4. Only call tu_lrz_disable_write_for_rp("Stencil may kill fragments") when
    z_write_enable is true so read-only depth stencil draws do not permanently
    kill LRZ writes for subsequent opaque draws in the same render pass.
+5. Inline push-descriptor binding in tu_push_descriptor_set() and
+   tu_CmdPushDescriptorSetWithTemplate2KHR(), bypassing the indirect
+   vk_common_CmdBindDescriptorSets ICD dispatch and dynamic-offset loop on
+   every push-descriptor update (700+/frame in Peanuts Native / DXVK).
+6. Merge TU_DRAW_STATE_DESC_SETS emission from tu6_emit_descriptor_sets() into
+   tu6_draw_common()'s single CP_SET_DRAW_STATE packet, eliminating one
+   CP_SET_DRAW_STATE pkt7 on every descriptor-dirty draw.
+7. Cache dyn_dirty = !BITSET_IS_EMPTY(dynamic_graphics_state.dirty) in
+   tu6_draw_common() to skip 20 per-draw BITSET_TEST checks and BITSET_ZERO
+   whenever dynamic graphics state is clean.
 ---
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
-index 8963eea..ddde0e9 100644
+index 8963eeab..a0a6650b 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
 @@ -3534,9 +3534,10 @@ tu6_sysmem_render_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
@@ -34,7 +44,120 @@ index 8963eea..ddde0e9 100644
        tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, 4);
        tu_cs_emit(cs, CP_EVENT_WRITE7_0_EVENT(DUMMY_EVENT) |
                       CP_EVENT_WRITE7_0_CLEAR_RENDER_RESOURCE |
-@@ -5930,8 +5931,9 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
+@@ -4990,13 +4991,10 @@ tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
+ 
+    if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+       assert(cs->cur == cs->end); /* validate draw state size */
+-      /* note: this also avoids emitting draw states before renderpass clears,
+-       * which may use the 3D clear path (for MSAA cases)
++      /* TU_DRAW_STATE_DESC_SETS is emitted together with TU_DRAW_STATE_DESC_SETS_LOAD
++       * in tu6_draw_common()'s single CP_SET_DRAW_STATE packet, eliminating one
++       * CP_SET_DRAW_STATE packet on every descriptor-dirty draw.
+        */
+-      if (!(cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE)) {
+-         tu_cs_emit_pkt7(&cmd->draw_cs, CP_SET_DRAW_STATE, 3);
+-         tu_cs_emit_draw_state(&cmd->draw_cs, TU_DRAW_STATE_DESC_SETS, cmd->state.desc_sets);
+-      }
+    }
+ }
+ 
+@@ -5382,6 +5380,67 @@ tu_push_descriptor_set_update_layout(struct tu_device *device,
+    return VK_SUCCESS;
+ }
+ 
++static inline void
++tu_bind_push_descriptor_set(struct tu_cmd_buffer *cmd,
++                            VkPipelineLayout vk_layout,
++                            const struct tu_pipeline_layout *pipe_layout,
++                            struct tu_descriptor_set *set,
++                            const struct tu_descriptor_set_layout *layout,
++                            uint32_t set_idx,
++                            VkPipelineBindPoint bind_point)
++{
++   struct tu_descriptor_state *descriptors_state =
++      tu_get_descriptors_state(cmd, bind_point);
++   const uint32_t bit = 1u << set_idx;
++   const uint64_t new_iova = set->va | BINDLESS_DESCRIPTOR_64B;
++   bool sets_changed = false;
++
++   if (set_idx + 1 > descriptors_state->max_sets_bound) {
++      descriptors_state->max_sets_bound = set_idx + 1;
++      sets_changed = true;
++   }
++
++   if (!(descriptors_state->valid_sets_mask & bit) ||
++       descriptors_state->sets[set_idx] != set ||
++       descriptors_state->set_iova[set_idx] != new_iova) {
++      descriptors_state->sets[set_idx] = set;
++      descriptors_state->set_iova[set_idx] = new_iova;
++      descriptors_state->valid_sets_mask |= bit;
++      sets_changed = true;
++   }
++
++   if ((sets_changed &&
++        bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS &&
++        cmd->state.program &&
++        cmd->state.program->uses_bindless_base_addrs) ||
++       layout->has_inline_uniforms) {
++      cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS;
++   }
++
++   /* Rare fallback if earlier sets in pipe_layout carry dynamic offsets that
++    * have not yet been uploaded into the reserved dynamic descriptor set.
++    */
++   if (unlikely(set_idx > 0)) {
++      unsigned dynamic_offset_offset = 0;
++      for (unsigned i = 0; i < set_idx; i++) {
++         if (pipe_layout->set[i].layout)
++            dynamic_offset_offset += pipe_layout->set[i].layout->dynamic_offset_size;
++      }
++      if (unlikely(dynamic_offset_offset > descriptors_state->max_dynamic_offset_size ||
++                   (dynamic_offset_offset &&
++                    descriptors_state->dynamic_desc_uploaded_size <
++                       descriptors_state->max_dynamic_offset_size))) {
++         const VkDescriptorSet desc_set[] = { tu_descriptor_set_to_handle(set) };
++         vk_common_CmdBindDescriptorSets(tu_cmd_buffer_to_handle(cmd), bind_point,
++                                         vk_layout, set_idx, 1, desc_set, 0, NULL);
++         return;
++      }
++   }
++
++   if (sets_changed)
++      tu_dirty_desc_sets(cmd, bind_point);
++}
++
+ template <chip CHIP>
+ static void
+ tu_push_descriptor_set(struct tu_cmd_buffer *cmd,
+@@ -5416,10 +5475,8 @@ tu_push_descriptor_set(struct tu_cmd_buffer *cmd,
+    memcpy(set_mem.map, set->mapped_ptr, layout->size);
+    set->va = set_mem.iova;
+ 
+-   const VkDescriptorSet desc_set[] = { tu_descriptor_set_to_handle(set) };
+-   vk_common_CmdBindDescriptorSets(tu_cmd_buffer_to_handle(cmd), bind_point,
+-                                   info->layout, info->set, 1, desc_set, 0,
+-                                   NULL);
++   tu_bind_push_descriptor_set(cmd, info->layout, pipe_layout, set, layout,
++                               info->set, bind_point);
+ }
+ 
+ template <chip CHIP>
+@@ -5483,11 +5540,9 @@ tu_CmdPushDescriptorSetWithTemplate2KHR(
+    memcpy(set_mem.map, set->mapped_ptr, layout->size);
+    set->va = set_mem.iova;
+ 
+-   const VkDescriptorSet desc_set[] = { tu_descriptor_set_to_handle(set) };
+-   vk_common_CmdBindDescriptorSets(
+-      tu_cmd_buffer_to_handle(cmd), templ->bind_point,
+-      pPushDescriptorSetWithTemplateInfo->layout,
+-      pPushDescriptorSetWithTemplateInfo->set, 1, desc_set, 0, NULL);
++   tu_bind_push_descriptor_set(
++      cmd, pPushDescriptorSetWithTemplateInfo->layout, pipe_layout, set, layout,
++      pPushDescriptorSetWithTemplateInfo->set, templ->bind_point);
+ }
+ TU_GENX(tu_CmdPushDescriptorSetWithTemplate2KHR);
+ 
+@@ -5930,8 +5985,9 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
                   cmd->vk.dynamic_graphics_state.set,
                   pipeline->static_state_mask);
  
@@ -46,7 +169,7 @@ index 8963eea..ddde0e9 100644
     cmd->state.program = &pipeline->program;
  
     cmd->state.load_state = pipeline->load_state;
-@@ -5981,21 +5983,70 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
+@@ -5981,21 +6037,70 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
      */
     if (!(cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE)) {
        struct tu_cs *cs = &cmd->draw_cs;
@@ -91,9 +214,7 @@ index 8963eea..ddde0e9 100644
 +            if (!ds_eq(cmd->state.dynamic_state[i], pipeline->dynamic_state[i]))
 +               emit_dyn_mask |= 1u << i;
 +         }
- 
--      u_foreach_bit(i, set_state_mask)
--         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DYNAMIC + i, pipeline->dynamic_state[i]);
++
 +         uint32_t total = util_bitcount(prog_mask) + util_bitcount(emit_dyn_mask);
 +         if (total > 0) {
 +            tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3 * total);
@@ -123,14 +244,16 @@ index 8963eea..ddde0e9 100644
 +         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_FS, pipeline->program.fs_state);
 +         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VPC, pipeline->program.vpc_state);
 +         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_PRIM_MODE_GMEM, pipeline->prim_order.state_gmem);
-+
+ 
+-      u_foreach_bit(i, set_state_mask)
+-         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DYNAMIC + i, pipeline->dynamic_state[i]);
 +         u_foreach_bit(i, set_state_mask)
 +            tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DYNAMIC + i, pipeline->dynamic_state[i]);
 +      }
     }
  
     cmd->state.pipeline_draw_states = set_state_mask;
-@@ -8961,10 +9012,21 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+@@ -8961,20 +9066,33 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
        const_cast<char *>(program->stage_blake3[MESA_SHADER_GEOMETRY]),
        const_cast<char *>(program->stage_blake3[MESA_SHADER_FRAGMENT]));
  
@@ -147,15 +270,218 @@ index 8963eea..ddde0e9 100644
 +      TU_CMD_DIRTY_DISABLE_FS | TU_CMD_DIRTY_SHADING_RATE |
 +      TU_CMD_DIRTY_RAST_ORDER | TU_CMD_DIRTY_FEEDBACK_LOOPS;
 +
++   bool dyn_dirty = !BITSET_IS_EMPTY(cmd->vk.dynamic_graphics_state.dirty);
     uint32_t dynamic_draw_state_dirty = 0;
-    if (!BITSET_IS_EMPTY(cmd->vk.dynamic_graphics_state.dirty) ||
+-   if (!BITSET_IS_EMPTY(cmd->vk.dynamic_graphics_state.dirty) ||
 -       (cmd->state.dirty & ~TU_CMD_DIRTY_COMPUTE_DESC_SETS)) {
++   if (dyn_dirty ||
 +       (cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE_EMIT_MASK)) {
        dynamic_draw_state_dirty = tu_emit_draw_state<CHIP>(cmd);
     }
  
+    /* Primitive restart value works in non-indexed draws, we have to disable
+     * prim restart for such draws since we may read stale restart index.
+     */
+-   if (cmd->state.last_draw_indexed != indexed) {
++   if (unlikely(cmd->state.last_draw_indexed != indexed)) {
+       cmd->state.last_draw_indexed = indexed;
+       BITSET_SET(cmd->vk.dynamic_graphics_state.dirty,
+                  MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
++      dyn_dirty = true;
+    }
+ 
+    /* Fill draw stats for autotuner */
+@@ -9001,11 +9119,12 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+ 
+    tu_emit_cache_flush_renderpass<CHIP>(cmd);
+ 
+-  if (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+-                  MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE) ||
+-      BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+-                  MESA_VK_DYNAMIC_RS_PROVOKING_VERTEX) ||
+-      (cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE)) {
++   if ((dyn_dirty &&
++        (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
++                     MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE) ||
++         BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
++                     MESA_VK_DYNAMIC_RS_PROVOKING_VERTEX))) ||
++       (cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE)) {
+       bool primitive_restart_enabled =
+          cmd->vk.dynamic_graphics_state.ia.primitive_restart_enable;
+ 
+@@ -9024,8 +9143,9 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+       }
+    }
+ 
+-   if (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+-                   MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_INDEX) ||
++   if ((dyn_dirty &&
++        BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
++                    MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_INDEX)) ||
+        (cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE)) {
+       tu_cs_emit_regs(cs, PC_RESTART_INDEX(CHIP,
+          cmd->vk.dynamic_graphics_state.ia.primitive_restart_index));
+@@ -9042,10 +9162,10 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+       return VK_SUCCESS;
+ 
+    struct tu_tess_params *tess_params = &cmd->state.tess_params;
+-   if ((dirty & TU_CMD_DIRTY_TESS_PARAMS) ||
+-       BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+-                   MESA_VK_DYNAMIC_TS_DOMAIN_ORIGIN) ||
+-       (dirty & TU_CMD_DIRTY_DRAW_STATE)) {
++   if ((dirty & (TU_CMD_DIRTY_TESS_PARAMS | TU_CMD_DIRTY_DRAW_STATE)) ||
++       (dyn_dirty &&
++        BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
++                    MESA_VK_DYNAMIC_TS_DOMAIN_ORIGIN))) {
+       bool tess_upper_left_domain_origin =
+          static_cast<VkTessellationDomainOrigin>(cmd->vk.dynamic_graphics_state.ts.domain_origin) ==
+          VK_TESSELLATION_DOMAIN_ORIGIN_UPPER_LEFT;
+@@ -9056,9 +9176,10 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+                tess_params->output_lower_left));
+    }
+ 
+-   if (((cmd->state.dirty & (TU_CMD_DIRTY_TES | TU_CMD_DIRTY_TCS)) ||
+-        BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+-                    MESA_VK_DYNAMIC_TS_PATCH_CONTROL_POINTS)) &&
++   if (((dirty & (TU_CMD_DIRTY_TES | TU_CMD_DIRTY_TCS)) ||
++        (dyn_dirty &&
++         BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
++                     MESA_VK_DYNAMIC_TS_PATCH_CONTROL_POINTS))) &&
+        cmd->state.shaders[MESA_SHADER_TESS_CTRL]->variant) {
+       const struct tu_shader *tes = cmd->state.shaders[MESA_SHADER_TESS_EVAL];
+       const struct tu_shader *tcs = cmd->state.shaders[MESA_SHADER_TESS_CTRL];
+@@ -9085,24 +9206,25 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+ 
+    bool dirty_lrz =
+       (dirty & (TU_CMD_DIRTY_LRZ | TU_CMD_DIRTY_DISABLE_FS)) ||
+-      BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+-                  MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE) ||
+-      BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+-                  MESA_VK_DYNAMIC_DS_DEPTH_WRITE_ENABLE) ||
+-      BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+-                  MESA_VK_DYNAMIC_DS_DEPTH_BOUNDS_TEST_ENABLE) ||
+-      BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+-                  MESA_VK_DYNAMIC_DS_DEPTH_COMPARE_OP) ||
+-      BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+-                  MESA_VK_DYNAMIC_DS_STENCIL_TEST_ENABLE) ||
+-      BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+-                  MESA_VK_DYNAMIC_DS_STENCIL_OP) ||
+-      BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+-                  MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK) ||
+-      BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+-                  MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE) ||
+-      BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+-                  MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE);
++      (dyn_dirty &&
++       (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
++                    MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE) ||
++        BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
++                    MESA_VK_DYNAMIC_DS_DEPTH_WRITE_ENABLE) ||
++        BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
++                    MESA_VK_DYNAMIC_DS_DEPTH_BOUNDS_TEST_ENABLE) ||
++        BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
++                    MESA_VK_DYNAMIC_DS_DEPTH_COMPARE_OP) ||
++        BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
++                    MESA_VK_DYNAMIC_DS_STENCIL_TEST_ENABLE) ||
++        BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
++                    MESA_VK_DYNAMIC_DS_STENCIL_OP) ||
++        BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
++                    MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK) ||
++        BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
++                    MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE) ||
++        BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
++                    MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE)));
+ 
+    if (dirty_lrz) {
+       struct tu_cs cs;
+@@ -9117,7 +9239,8 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+       tu6_build_depth_plane_z_mode<CHIP>(cmd, &cs);
+    }
+ 
+-   if (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
++   if (dyn_dirty &&
++       BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+                    MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE)) {
+       if (cmd->vk.dynamic_graphics_state.feedback_loops &&
+           !cmd->state.rp.disable_gmem) {
+@@ -9136,29 +9259,31 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+    if (dirty & TU_CMD_DIRTY_DESC_SETS)
+       tu6_emit_descriptor_sets<CHIP>(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+ 
+-   if (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+-                   MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) ||
+-       BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+-                   MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY) ||
+-       BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+-                   MESA_VK_DYNAMIC_RS_LINE_MODE) ||
+-       (cmd->state.dirty & TU_CMD_DIRTY_TES) ||
+-       (cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE)) {
++   if ((dyn_dirty &&
++        (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
++                     MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) ||
++         BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
++                     MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY) ||
++         BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
++                     MESA_VK_DYNAMIC_RS_LINE_MODE))) ||
++       (dirty & (TU_CMD_DIRTY_TES | TU_CMD_DIRTY_DRAW_STATE))) {
+       tu6_update_msaa_disable<CHIP>(cmd);
+    }
+ 
+-   if (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+-                   MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) ||
+-       (cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE)) {
++   if ((dyn_dirty &&
++        BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
++                    MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES)) ||
++       (dirty & TU_CMD_DIRTY_DRAW_STATE)) {
+       tu6_update_msaa<CHIP>(cmd);
+    }
+ 
+    bool dirty_fs_params = false;
+-   if (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+-                   MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) ||
+-       BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+-                   MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE) ||
+-       (cmd->state.dirty & (TU_CMD_DIRTY_PROGRAM | TU_CMD_DIRTY_FDM))) {
++   if ((dyn_dirty &&
++        (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
++                     MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) ||
++         BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
++                     MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE))) ||
++       (dirty & (TU_CMD_DIRTY_PROGRAM | TU_CMD_DIRTY_FDM))) {
+       tu_emit_fs_params(cmd);
+       dirty_fs_params = true;
+    }
+@@ -9205,7 +9330,7 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+       uint32_t draw_state_count =
+          util_bitcount(dynamic_draw_state_dirty) +
+          ((dirty & TU_CMD_DIRTY_SHADER_CONSTS) ? 1 : 0) +
+-         ((dirty & TU_CMD_DIRTY_DESC_SETS) ? 1 : 0) +
++         ((dirty & TU_CMD_DIRTY_DESC_SETS) ? 2 : 0) +
+          ((dirty & TU_CMD_DIRTY_VERTEX_BUFFERS) ? 1 : 0) +
+          ((dirty & TU_CMD_DIRTY_VS_PARAMS) ? 1 : 0) +
+          (dirty_fs_params ? 1 : 0) +
+@@ -9217,7 +9342,7 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+       if (dirty & TU_CMD_DIRTY_SHADER_CONSTS)
+          tu_cs_emit_draw_state(cs, TU_DRAW_STATE_CONST, cmd->state.shader_const);
+       if (dirty & TU_CMD_DIRTY_DESC_SETS) {
+-         /* tu6_emit_descriptor_sets emitted the cmd->state.desc_sets draw state. */
++         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DESC_SETS, cmd->state.desc_sets);
+          tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DESC_SETS_LOAD, cmd->state.load_state);
+       }
+       if (dirty & TU_CMD_DIRTY_VERTEX_BUFFERS)
+@@ -9242,7 +9367,8 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+     * compute-related state.
+     */
+    cmd->state.dirty &= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+-   BITSET_ZERO(cmd->vk.dynamic_graphics_state.dirty);
++   if (dyn_dirty)
++      BITSET_ZERO(cmd->vk.dynamic_graphics_state.dirty);
+    return VK_SUCCESS;
+ }
+ 
 diff --git a/src/freedreno/vulkan/tu_lrz.cc b/src/freedreno/vulkan/tu_lrz.cc
-index 92b2453..bb32e12 100644
+index 92b24538..bb32e121 100644
 --- a/src/freedreno/vulkan/tu_lrz.cc
 +++ b/src/freedreno/vulkan/tu_lrz.cc
 @@ -884,6 +884,9 @@ template <chip CHIP>
@@ -178,7 +504,7 @@ index 92b2453..bb32e12 100644
        }
  
 diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
-index 18cb616..697242a 100644
+index 18cb616c..697242ae 100644
 --- a/src/freedreno/vulkan/tu_pipeline.cc
 +++ b/src/freedreno/vulkan/tu_pipeline.cc
 @@ -4259,8 +4259,8 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)

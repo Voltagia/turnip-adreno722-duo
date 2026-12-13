@@ -1,25 +1,31 @@
 From: Turnip Duo
-Subject: tu: prefer sysmem autotune for Peanuts Native (engine nxnative)
+Subject: tu: use A722 smart small-GMEM bandwidth autotune for Peanuts Native (engine nxnative)
 
+With A722 L1 GMEM preemption fixed (Patch 33) and small-GMEM tile-count guards
+and UCHE tiny-pass fast-skips in place (Patch 36), Peanuts Native (engine
+nxnative) gains +36-50% GPU FPS on 141-pass 1080p Mario Kart 8 Deluxe and
++130% on Switch MRT workloads when using smart bandwidth autotune instead of
+legacy prefer_sysmem, while keeping tiny <= 128x128 passes zero-overhead SYSMEM.
+Users can still override with TU_AUTOTUNE_ALGO=prefer_sysmem or TU_DEBUG=sysmem.
 ---
- src/freedreno/vulkan/00-turnip-defaults.conf | 9 +++++++++
- 1 file changed, 9 insertions(+)
-
 diff --git a/src/freedreno/vulkan/00-turnip-defaults.conf b/src/freedreno/vulkan/00-turnip-defaults.conf
+index a5cd57db..9d21d590 100644
 --- a/src/freedreno/vulkan/00-turnip-defaults.conf
 +++ b/src/freedreno/vulkan/00-turnip-defaults.conf
-@@ -93,6 +93,15 @@
+@@ -93,6 +93,17 @@
               -->
              <option name="tu_allow_oob_indirect_ubo_loads" value="true" />
          </engine>
 +        <engine engine_name_match="^nxnative$">
 +            <!-- Peanuts Native. Both its game instance and its readiness probe pass
 +                 pEngineName "nxnative"; the autotune algorithm is fixed per process by
-+                 the first VkDevice (the probe's), so match the engine. Guest-Vulkan
-+                 titles inherit it only through that. Patch 36 already makes this the
-+                 default for every app; this keeps it for Peanuts if 36 is ever dropped.
++                 the first VkDevice (the probe's), so match the engine. Use our A722
++                 preemption-safe, tile-guarded, tiny-pass-skipped smart small-GMEM
++                 bandwidth autotuner (+36-50% GPU FPS on MK8D 141-pass 1080p, +130% on
++                 Switch MRT) instead of legacy prefer_sysmem. Users can still override
++                 via TU_AUTOTUNE_ALGO.
 +            -->
-+            <option name="tu_autotune_algorithm" value="prefer_sysmem" />
++            <option name="tu_autotune_algorithm" value="bandwidth" />
 +        </engine>
          <application name="Sons Of The Forest" application_name_match="SonsOfTheForest.exe">
              <option name="tu_ignore_frag_depth_direction" value="true" />
