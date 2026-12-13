@@ -1,0 +1,88 @@
+From: Turnip Duo
+Subject: tu/kgsl: avoid dup/close syscalls on 0-wait and 1-wait queue submissions
+
+On every vkQueueSubmit, upstream kgsl_queue_submit() unconditionally invokes
+kgsl_syncobj_merge(), which calls os_dupfd_cloexec() and later close() even
+when waiting on a single sync_file FD (the common Android swapchain acquire
+fence path). Borrow the single wait syncobj directly for the synchronous
+IOCTL_KGSL_GPU_COMMAND call and bypass merge entirely when wait_count <= 1.
+---
+diff --git a/src/freedreno/vulkan/tu_knl_kgsl.cc b/src/freedreno/vulkan/tu_knl_kgsl.cc
+index f44c8ea..3cdce01 100644
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -1637,15 +1637,26 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
+    if (submit->bind_cmds.size != 0)
+       kgsl_bind_finalize(submit);
+ 
+-   const struct kgsl_syncobj *wait_semaphores[wait_count];
+-   for (uint32_t i = 0; i < wait_count; i++) {
+-      wait_semaphores[i] = &container_of(waits[i].sync, struct vk_kgsl_syncobj, vk)->syncobj;
+-   }
+-
+    struct kgsl_syncobj wait_sync;
+-   result = kgsl_syncobj_merge(queue->device, wait_semaphores, wait_count, &wait_sync);
+-   if (result != VK_SUCCESS)
+-      return result;
++   bool owns_wait_sync = false;
++   if (wait_count == 0) {
++      kgsl_syncobj_init(&wait_sync, true);
++   } else if (wait_count == 1) {
++      /* Fast path: borrow the single wait syncobj directly for the duration of
++       * this submit instead of dup()+close() on its sync_file FD.
++       */
++      wait_sync = container_of(waits[0].sync, struct vk_kgsl_syncobj, vk)->syncobj;
++   } else {
++      const struct kgsl_syncobj *wait_semaphores[wait_count];
++      for (uint32_t i = 0; i < wait_count; i++) {
++         wait_semaphores[i] = &container_of(waits[i].sync, struct vk_kgsl_syncobj, vk)->syncobj;
++      }
++
++      result = kgsl_syncobj_merge(queue->device, wait_semaphores, wait_count, &wait_sync);
++      if (result != VK_SUCCESS)
++         return result;
++      owns_wait_sync = true;
++   }
+    assert(wait_sync.state != KGSL_SYNCOBJ_STATE_UNSIGNALED); // Would wait forever
+ 
+    if (u_trace_submission_data) {
+@@ -1655,7 +1666,8 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
+                               sizeof(struct kgsl_cmdbatch_profiling_buffer), 4);
+       mtx_unlock(&queue->device->kgsl_profiling_mutex);
+       if (result != VK_SUCCESS) {
+-         kgsl_syncobj_destroy(&wait_sync);
++         if (owns_wait_sync)
++            kgsl_syncobj_destroy(&wait_sync);
+          return result;
+       }
+    }
+@@ -1770,7 +1782,8 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
+          if (is_last && profiling_buffer && (ret == 0 || error == EPROTO))
+             profiling_submitted = true;
+          if (ret) {
+-            kgsl_syncobj_destroy(&wait_sync);
++            if (owns_wait_sync)
++               kgsl_syncobj_destroy(&wait_sync);
+             result = vk_device_set_lost(&queue->device->vk,
+                                         "submit failed: %s\n", strerror(error));
+             goto fail_submit;
+@@ -1809,7 +1822,8 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
+ 
+          if (ret) {
+             const int error = errno;
+-            kgsl_syncobj_destroy(&wait_sync);
++            if (owns_wait_sync)
++               kgsl_syncobj_destroy(&wait_sync);
+             result = vk_device_set_lost(&queue->device->vk, "bind submit failed: %s\n", strerror(error));
+             goto fail_submit;
+          }
+@@ -1827,7 +1841,8 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
+    }
+ #endif
+ 
+-   kgsl_syncobj_destroy(&wait_sync);
++   if (owns_wait_sync)
++      kgsl_syncobj_destroy(&wait_sync);
+ 
+    p_atomic_set(&queue->fence, timestamp);
+ 

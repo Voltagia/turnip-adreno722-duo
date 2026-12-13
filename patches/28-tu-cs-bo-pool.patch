@@ -1,0 +1,290 @@
+From: Turnip Duo
+Subject: tu: add bounded command-stream BO recycling pool and use full 16 KB page capacity
+
+1) In tu_cs_add_bo(), set cs->end to cs->start + tu_sanitize_ib_size(new_bo->size / 4)
+   (matching tu_cs_reset() and tu_cs_set_writeable()). On Android 16 (16 KB pages),
+   sub_cs and tile_store_cs request 2048 dwords (8 KiB) while KGSL allocates a full
+   16 KiB page; exposing the full page capacity eliminates immediate half-page
+   overflows on first recording.
+
+2) Add a bounded, thread-safe read-only BO recycling pool on tu_device (2 buckets:
+   regular vs IB1, max 16 BOs/bucket, max 512 KiB/BO, max 8 MiB total) strictly for
+   per-command-buffer command streams (cs->recycle_bos = true) with refcnt == 1.
+   On KGSL, where there is no userspace BO cache, recycling command-stream BOs
+   across vkResetCommandBuffer / vkFreeCommandBuffers / vkDestroyCommandPool avoids
+   repeated IOCTL_KGSL_GPUMEM_ALLOC_ID + mmap + munmap (cross-core TLB shootdown) +
+   IOCTL_KGSL_GPUMEM_FREE_ID syscalls. Drained cleanly on tu_DestroyDevice.
+   Set TU_NO_CS_BO_POOL=1 to disable.
+---
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 3378325..ef22a76 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -4372,6 +4372,13 @@ tu_create_cmd_buffer(struct vk_command_pool *pool,
+    tu_cs_init(&cmd_buffer->sub_cs, device, TU_CS_MODE_SUB_STREAM, 2048, "draw sub cs");
+    tu_cs_init(&cmd_buffer->pre_chain.draw_cs, device, TU_CS_MODE_GROW, 4096, "prechain draw cs");
+    tu_cs_init(&cmd_buffer->pre_chain.draw_epilogue_cs, device, TU_CS_MODE_GROW, 4096, "prechain draw epiligoue cs");
++   cmd_buffer->cs.recycle_bos = true;
++   cmd_buffer->draw_cs.recycle_bos = true;
++   cmd_buffer->tile_store_cs.recycle_bos = true;
++   cmd_buffer->draw_epilogue_cs.recycle_bos = true;
++   cmd_buffer->sub_cs.recycle_bos = true;
++   cmd_buffer->pre_chain.draw_cs.recycle_bos = true;
++   cmd_buffer->pre_chain.draw_epilogue_cs.recycle_bos = true;
+ 
+    for (unsigned i = 0; i < MAX_BIND_POINTS; i++)
+       cmd_buffer->descriptors[i].push_set.base.type = VK_OBJECT_TYPE_DESCRIPTOR_SET;
+diff --git a/src/freedreno/vulkan/tu_cs.cc b/src/freedreno/vulkan/tu_cs.cc
+index 57508f8..16d2515 100644
+--- a/src/freedreno/vulkan/tu_cs.cc
++++ b/src/freedreno/vulkan/tu_cs.cc
+@@ -11,6 +11,99 @@
+ 
+ uint32_t tu_cs_fail_sink[TU_CS_FAIL_SINK_SIZE];
+ 
++static bool
++tu_cs_bo_pool_enabled(void)
++{
++   static int enabled = -1;
++   if (unlikely(enabled < 0))
++      enabled = debug_get_bool_option("TU_NO_CS_BO_POOL", false) ? 0 : 1;
++   return enabled != 0;
++}
++
++void
++tu_cs_bo_pool_init(struct tu_device *dev)
++{
++   mtx_init(&dev->cs_bo_pool.mtx, mtx_plain);
++   for (uint32_t b = 0; b < TU_CS_BO_POOL_BUCKETS; b++)
++      dev->cs_bo_pool.count[b] = 0;
++   dev->cs_bo_pool.total_bytes = 0;
++}
++
++void
++tu_cs_bo_pool_finish(struct tu_device *dev)
++{
++   mtx_lock(&dev->cs_bo_pool.mtx);
++   for (uint32_t b = 0; b < TU_CS_BO_POOL_BUCKETS; b++) {
++      for (uint32_t i = 0; i < dev->cs_bo_pool.count[b]; i++)
++         tu_bo_finish(dev, dev->cs_bo_pool.bos[b][i]);
++      dev->cs_bo_pool.count[b] = 0;
++   }
++   dev->cs_bo_pool.total_bytes = 0;
++   mtx_unlock(&dev->cs_bo_pool.mtx);
++}
++
++static struct tu_bo *
++tu_cs_bo_pool_alloc(struct tu_cs *cs, uint64_t min_bytes)
++{
++   struct tu_device *dev = cs->device;
++   if (!cs->recycle_bos || cs->writeable || !tu_cs_bo_pool_enabled() ||
++       min_bytes > TU_CS_BO_POOL_MAX_BO_SIZE ||
++       TU_DEBUG(BOS) || dev->vk.memory_trace_data.is_enabled)
++      return NULL;
++
++   const uint32_t bucket = cs->ib1 ? 1u : 0u;
++   const uint64_t max_bytes = MAX2(min_bytes * 2u, 65536u);
++
++   mtx_lock(&dev->cs_bo_pool.mtx);
++   int best = -1;
++   for (uint32_t i = 0; i < dev->cs_bo_pool.count[bucket]; i++) {
++      struct tu_bo *bo = dev->cs_bo_pool.bos[bucket][i];
++      if (bo->size >= min_bytes && bo->size <= max_bytes) {
++         if (best < 0 || bo->size < dev->cs_bo_pool.bos[bucket][best]->size)
++            best = (int) i;
++      }
++   }
++   if (best < 0) {
++      mtx_unlock(&dev->cs_bo_pool.mtx);
++      return NULL;
++   }
++
++   struct tu_bo *bo = dev->cs_bo_pool.bos[bucket][best];
++   dev->cs_bo_pool.bos[bucket][best] =
++      dev->cs_bo_pool.bos[bucket][--dev->cs_bo_pool.count[bucket]];
++   dev->cs_bo_pool.total_bytes -= bo->size;
++   mtx_unlock(&dev->cs_bo_pool.mtx);
++   return bo;
++}
++
++static bool
++tu_cs_bo_pool_recycle(struct tu_cs *cs, struct tu_bo *bo)
++{
++   struct tu_device *dev = cs->device;
++   if (!cs->recycle_bos || !tu_cs_bo_pool_enabled() ||
++       !bo->map || bo->never_unmap ||
++#ifdef TU_HAS_KGSL
++       bo->shared_fd != -1 ||
++#endif
++       bo->size > TU_CS_BO_POOL_MAX_BO_SIZE ||
++       TU_DEBUG(BOS) || dev->vk.memory_trace_data.is_enabled ||
++       p_atomic_read(&bo->refcnt) != 1)
++      return false;
++
++   const uint32_t bucket = cs->ib1 ? 1u : 0u;
++   mtx_lock(&dev->cs_bo_pool.mtx);
++   if (dev->cs_bo_pool.count[bucket] >= TU_CS_BO_POOL_MAX_PER_BUCKET ||
++       dev->cs_bo_pool.total_bytes + bo->size > TU_CS_BO_POOL_MAX_TOTAL_BYTES) {
++      mtx_unlock(&dev->cs_bo_pool.mtx);
++      return false;
++   }
++
++   dev->cs_bo_pool.bos[bucket][dev->cs_bo_pool.count[bucket]++] = bo;
++   dev->cs_bo_pool.total_bytes += bo->size;
++   mtx_unlock(&dev->cs_bo_pool.mtx);
++   return true;
++}
++
+ /* There is a limit to IB size supported by HW,
+  * which appears to be 0x0fffff.
+  */
+@@ -95,7 +188,8 @@ tu_cs_finish(struct tu_cs *cs)
+ {
+    for (uint32_t i = 0; i < cs->read_only.bo_count; ++i) {
+       TU_RMV(resource_destroy, cs->device, cs->read_only.bos[i]);
+-      tu_bo_finish(cs->device, cs->read_only.bos[i]);
++      if (!tu_cs_bo_pool_recycle(cs, cs->read_only.bos[i]))
++         tu_bo_finish(cs->device, cs->read_only.bos[i]);
+    }
+ 
+    for (uint32_t i = 0; i < cs->read_write.bo_count; ++i) {
+@@ -180,31 +274,34 @@ tu_cs_add_bo(struct tu_cs *cs, uint32_t size)
+       bos->bos = new_bos;
+    }
+ 
+-   struct tu_bo *new_bo;
++   uint64_t min_bytes = align64(static_cast<uint64_t>(size) * sizeof(uint32_t), os_page_size);
++   struct tu_bo *new_bo = tu_cs_bo_pool_alloc(cs, min_bytes);
++
++   if (!new_bo) {
++      VkResult result =
++         tu_bo_init_new(cs->device, NULL, &new_bo, size * sizeof(uint32_t),
++                        static_cast<enum tu_bo_alloc_flags>(COND(!cs->writeable,
++                                                      TU_BO_ALLOC_GPU_READ_ONLY) |
++                                                 TU_BO_ALLOC_ALLOW_DUMP |
++                                                 COND(cs->ib1, tu_bo_ib1_flags(cs->device))),
++                        cs->name);
++      if (result != VK_SUCCESS) {
++         return result;
++      }
+ 
+-   VkResult result =
+-      tu_bo_init_new(cs->device, NULL, &new_bo, size * sizeof(uint32_t),
+-                     static_cast<enum tu_bo_alloc_flags>(COND(!cs->writeable,
+-                                                   TU_BO_ALLOC_GPU_READ_ONLY) |
+-                                              TU_BO_ALLOC_ALLOW_DUMP |
+-                                              COND(cs->ib1, tu_bo_ib1_flags(cs->device))),
+-                     cs->name);
+-   if (result != VK_SUCCESS) {
+-      return result;
+-   }
++      result = tu_bo_map(cs->device, new_bo, NULL);
++      if (result != VK_SUCCESS) {
++         tu_bo_finish(cs->device, new_bo);
++         return result;
++      }
+ 
+-   result = tu_bo_map(cs->device, new_bo, NULL);
+-   if (result != VK_SUCCESS) {
+-      tu_bo_finish(cs->device, new_bo);
+-      return result;
++      TU_RMV(cmd_buffer_bo_create, cs->device, new_bo);
+    }
+ 
+-   TU_RMV(cmd_buffer_bo_create, cs->device, new_bo);
+-
+    bos->bos[bos->bo_count++] = new_bo;
+ 
+    cs->start = cs->cur = cs->reserved_end = static_cast<uint32_t *>(new_bo->map);
+-   cs->end = cs->start + size;
++   cs->end = cs->start + tu_sanitize_ib_size(new_bo->size / sizeof(uint32_t));
+ 
+    return VK_SUCCESS;
+ }
+@@ -559,7 +656,8 @@ tu_cs_reset(struct tu_cs *cs)
+ 
+    for (uint32_t i = 0; i + 1 < cs->read_only.bo_count; ++i) {
+       TU_RMV(resource_destroy, cs->device, cs->read_only.bos[i]);
+-      tu_bo_finish(cs->device, cs->read_only.bos[i]);
++      if (!tu_cs_bo_pool_recycle(cs, cs->read_only.bos[i]))
++         tu_bo_finish(cs->device, cs->read_only.bos[i]);
+    }
+ 
+    for (uint32_t i = 0; i + 1 < cs->read_write.bo_count; ++i) {
+diff --git a/src/freedreno/vulkan/tu_cs.h b/src/freedreno/vulkan/tu_cs.h
+index 4c1bef2..a713df7 100644
+--- a/src/freedreno/vulkan/tu_cs.h
++++ b/src/freedreno/vulkan/tu_cs.h
+@@ -117,6 +117,8 @@ struct tu_cs
+    bool writeable;
+    /* Whether entries of this CS may be submitted to the kernel as IB1s. */
+    bool ib1;
++   /* Whether read-only BOs of this CS may be recycled into device->cs_bo_pool. */
++   bool recycle_bos;
+    uint32_t next_bo_size;
+    VkResult status;
+ 
+@@ -258,6 +260,12 @@ void
+ tu_cs_init_suballoc(struct tu_cs *cs, struct tu_device *device,
+                     struct tu_suballoc_bo *bo);
+ 
++void
++tu_cs_bo_pool_init(struct tu_device *dev);
++
++void
++tu_cs_bo_pool_finish(struct tu_device *dev);
++
+ void
+ tu_cs_finish(struct tu_cs *cs);
+ 
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index cc6401b..1687b15 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -2863,6 +2863,7 @@ tu_device_destroy_mutexes(struct tu_device *device)
+    mtx_destroy(&device->wave_pvtmem_bo.mtx);
+    mtx_destroy(&device->vis_stream_mtx);
+    mtx_destroy(&device->vis_stream_suballocator_mtx);
++   mtx_destroy(&device->cs_bo_pool.mtx);
+    mtx_destroy(&device->mutex);
+    mtx_destroy(&device->copy_timestamp_cs_pool_mutex);
+    mtx_destroy(&device->softfloat_mutex);
+@@ -2985,6 +2986,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+    mtx_init(&device->wave_pvtmem_bo.mtx, mtx_plain);
+    mtx_init(&device->vis_stream_mtx, mtx_plain);
+    mtx_init(&device->vis_stream_suballocator_mtx, mtx_plain);
++   tu_cs_bo_pool_init(device);
+    mtx_init(&device->mutex, mtx_plain);
+    mtx_init(&device->copy_timestamp_cs_pool_mutex, mtx_plain);
+    mtx_init(&device->softfloat_mutex, mtx_plain);
+@@ -3458,6 +3460,7 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+    tu_bo_suballocator_finish(&device->kgsl_profiling_suballoc);
+    tu_bo_suballocator_finish(&device->event_suballoc);
+    tu_bo_suballocator_finish(&device->vis_stream_suballocator);
++   tu_cs_bo_pool_finish(device);
+ 
+    tu_bo_finish(device, device->global_bo);
+ 
+diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+index 0ef3a06..0da890b 100644
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -431,6 +431,18 @@ struct tu_device
+     */
+    struct u_vector zombie_vmas;
+ 
++#define TU_CS_BO_POOL_BUCKETS 2
++#define TU_CS_BO_POOL_MAX_PER_BUCKET 16
++#define TU_CS_BO_POOL_MAX_BO_SIZE (512u * 1024u)
++#define TU_CS_BO_POOL_MAX_TOTAL_BYTES (8u * 1024u * 1024u)
++
++   struct {
++      mtx_t mtx;
++      struct tu_bo *bos[TU_CS_BO_POOL_BUCKETS][TU_CS_BO_POOL_MAX_PER_BUCKET];
++      uint32_t count[TU_CS_BO_POOL_BUCKETS];
++      uint64_t total_bytes;
++   } cs_bo_pool;
++
+    struct tu_cs sub_cs;
+ 
+    /* Command streams to set pass index to a scratch reg */

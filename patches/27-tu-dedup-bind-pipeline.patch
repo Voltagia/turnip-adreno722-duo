@@ -1,0 +1,222 @@
+From: Turnip Duo
+Subject: tu: deduplicate redundant graphics and compute vkCmdBindPipeline calls
+
+Games, emulators, and translation layers (DXVK, vkd3d-proton, Switch/Wii/PSP
+emulators, Zink) frequently re-bind the currently bound pipeline before each
+draw or dispatch. Upstream Turnip unconditionally emits 60-90 dwords of
+CP_SET_DRAW_STATE and dirties DESC_SETS, SHADER_CONSTS, VS_PARAMS, and
+PROGRAM on every graphics bind (and unconditionally emits the compute state IB
+on every compute bind).
+
+Track the currently bound graphics and compute pipelines (and render pass +
+subpass for graphics) in tu_cmd_state. Skip redundant compute binds outright,
+and skip redundant graphics binds when draw states are live, render pass and
+subpass match, and no precompiled static state was overwritten by vkCmdSet*
+(while still syncing any non-precompiled static state in dynamic_state if set).
+Invalidate on command buffer begin/reset, render pass/dynamic rendering/subpass
+transitions, tu_CmdExecuteCommands, tu_disable_draw_states, sysmem clear, and
+AS build compute state save/restore.
+---
+diff --git a/src/freedreno/vulkan/tu_acceleration_structure.cc b/src/freedreno/vulkan/tu_acceleration_structure.cc
+index b139384..945c460 100644
+--- a/src/freedreno/vulkan/tu_acceleration_structure.cc
++++ b/src/freedreno/vulkan/tu_acceleration_structure.cc
+@@ -325,6 +325,7 @@ const struct vk_acceleration_structure_build_ops tu_as_build_ops = {
+ struct tu_saved_compute_state {
+    uint32_t push_constants[MAX_PUSH_CONSTANTS_SIZE / 4];
+    struct tu_shader *compute_shader;
++   const struct tu_pipeline *compute_pipeline;
+ };
+ 
+ static void
+@@ -333,6 +334,7 @@ tu_save_compute_state(struct tu_cmd_buffer *cmd,
+ {
+    memcpy(state->push_constants, cmd->push_constants, sizeof(cmd->push_constants));
+    state->compute_shader = cmd->state.shaders[MESA_SHADER_COMPUTE];
++   state->compute_pipeline = cmd->state.bound_compute_pipeline;
+ }
+ 
+ static void
+@@ -340,6 +342,7 @@ tu_restore_compute_state(struct tu_cmd_buffer *cmd,
+                          struct tu_saved_compute_state *state)
+ {
+    cmd->state.shaders[MESA_SHADER_COMPUTE] = state->compute_shader;
++   cmd->state.bound_compute_pipeline = state->compute_pipeline;
+    if (state->compute_shader) {
+       tu_cs_emit_state_ib(&cmd->cs, state->compute_shader->state);
+    }
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+index 129ef9b..c91f19c 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -4740,6 +4740,7 @@ tu_clear_sysmem_attachments(struct tu_cmd_buffer *cmd,
+       tu_cs_emit_qw(cs, 0);
+    }
+    cmd->state.dirty |= TU_CMD_DIRTY_DRAW_STATE;
++   cmd->state.bound_gfx_pipeline = NULL;
+ 
+    tu_cs_emit_pkt4(cs, REG_A6XX_SP_PS_OUTPUT_CNTL, 2);
+    tu_cs_emit(cs, A6XX_SP_PS_OUTPUT_CNTL_DEPTH_REGID(0xfc) |
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 1b9d489..e0c9386 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -2246,6 +2246,7 @@ tu_disable_draw_states(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+    tu_cs_emit(cs, CP_SET_DRAW_STATE__2_ADDR_HI(0));
+ 
+    cmd->state.dirty |= TU_CMD_DIRTY_DRAW_STATE;
++   cmd->state.bound_gfx_pipeline = NULL;
+ }
+ 
+ template <chip CHIP>
+@@ -4300,6 +4301,7 @@ static void tu_reset_render_pass(struct tu_cmd_buffer *cmd_buffer)
+ 
+    cmd_buffer->state.pass = NULL;
+    cmd_buffer->state.subpass = NULL;
++   cmd_buffer->state.bound_gfx_pipeline = NULL;
+    cmd_buffer->state.framebuffer = NULL;
+    cmd_buffer->state.attachments = NULL;
+    cmd_buffer->state.clear_values = NULL;
+@@ -4522,6 +4524,10 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
+    cmd_buffer->state.max_vbs_bound = 0;
+    cmd_buffer->state.vb_bound_mask = 0;
+    cmd_buffer->state.vertex_buffers = {};
++   cmd_buffer->state.bound_gfx_pipeline = NULL;
++   cmd_buffer->state.bound_compute_pipeline = NULL;
++   cmd_buffer->state.bound_gfx_pass = NULL;
++   cmd_buffer->state.bound_gfx_subpass = NULL;
+ 
+    cmd_buffer->vsc_initialized = false;
+    cmd_buffer->prev_fsr_is_null = false;
+@@ -5823,6 +5829,15 @@ tu_pipeline_update_rp_state(struct tu_cmd_state *cmd_state)
+    }
+ }
+ 
++static inline bool
++tu_bitset_disjoint(const BITSET_WORD *a, const BITSET_WORD *b, unsigned words)
++{
++   BITSET_WORD acc = 0;
++   for (unsigned i = 0; i < words; i++)
++      acc |= a[i] & b[i];
++   return acc == 0;
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
+                    VkPipelineBindPoint pipelineBindPoint,
+@@ -5832,6 +5847,9 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(tu_pipeline, pipeline, _pipeline);
+ 
+    if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
++      if (cmd->state.bound_compute_pipeline == pipeline)
++         return;
++      cmd->state.bound_compute_pipeline = pipeline;
+       cmd->state.shaders[MESA_SHADER_COMPUTE] =
+          pipeline->shaders[MESA_SHADER_COMPUTE];
+       tu_cs_emit_state_ib(&cmd->cs,
+@@ -5843,6 +5861,28 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
+    assert(pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS);
+ 
+    struct tu_graphics_pipeline *gfx_pipeline = tu_pipeline_to_graphics(pipeline);
++
++   /* Skip redundant re-binds of the exact same graphics pipeline within the
++    * same render pass and subpass when draw states are live and no precompiled
++    * static state was overwritten by a vkCmdSet* call. Any non-precompiled
++    * static state in gfx_pipeline->dynamic_state is still synced (no-op unless
++    * a vkCmdSet* disturbed it), avoiding CP_SET_DRAW_STATE emission and
++    * unnecessary DESC_SETS/SHADER_CONSTS/VS_PARAMS/PROGRAM dirtying.
++    */
++   if (cmd->state.bound_gfx_pipeline == pipeline &&
++       !(cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE) &&
++       cmd->state.pass != NULL &&
++       cmd->state.pass == cmd->state.bound_gfx_pass &&
++       cmd->state.subpass == cmd->state.bound_gfx_subpass &&
++       tu_bitset_disjoint(cmd->vk.dynamic_graphics_state.set,
++                          pipeline->static_state_mask,
++                          ARRAY_SIZE(pipeline->static_state_mask))) {
++      if (!BITSET_IS_EMPTY(gfx_pipeline->dynamic_state.set))
++         vk_cmd_set_dynamic_graphics_state(&cmd->vk,
++                                           &gfx_pipeline->dynamic_state);
++      return;
++   }
++
+    cmd->state.dirty |= TU_CMD_DIRTY_DESC_SETS | TU_CMD_DIRTY_SHADER_CONSTS |
+                        TU_CMD_DIRTY_VS_PARAMS | TU_CMD_DIRTY_PROGRAM;
+ 
+@@ -5986,6 +6026,10 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
+       cmd->state.dirty |= TU_CMD_DIRTY_RAST_ORDER;
+       cmd->state.raster_order_attachment_access_valid = true;
+    }
++
++   cmd->state.bound_gfx_pipeline = pipeline;
++   cmd->state.bound_gfx_pass = cmd->state.pass;
++   cmd->state.bound_gfx_subpass = cmd->state.subpass;
+ }
+ 
+ template <chip CHIP>
+@@ -6573,6 +6617,7 @@ tu_restore_suspended_pass(struct tu_cmd_buffer *cmd,
+ {
+    cmd->state.pass = suspended->state.suspended_pass.pass;
+    cmd->state.subpass = suspended->state.suspended_pass.subpass;
++   cmd->state.bound_gfx_pipeline = NULL;
+    cmd->state.framebuffer = suspended->state.suspended_pass.framebuffer;
+    cmd->state.attachments = suspended->state.suspended_pass.attachments;
+    cmd->state.clear_values = suspended->state.suspended_pass.clear_values;
+@@ -6929,6 +6974,10 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+       cmd->state.index_size = secondary->state.index_size; /* for restart index update */
+    }
+    cmd->state.dirty = ~0u; /* TODO: set dirty only what needs to be */
++   cmd->state.bound_gfx_pipeline = NULL;
++   cmd->state.bound_compute_pipeline = NULL;
++   cmd->state.bound_gfx_pass = NULL;
++   cmd->state.bound_gfx_subpass = NULL;
+    cmd->state.vb_bound_mask = 0;
+    cmd->state.push_constants_valid_mask = 0;
+    for (unsigned i = 0; i < MAX_BIND_POINTS; i++) {
+@@ -7409,6 +7458,7 @@ tu_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
+ 
+    cmd->state.pass = pass;
+    cmd->state.subpass = pass->subpasses;
++   cmd->state.bound_gfx_pipeline = NULL;
+    cmd->state.framebuffer = fb;
+    tu_set_render_area(cmd, &pRenderPassBegin->renderArea,
+                       pRenderPassBegin->pNext);
+@@ -7542,6 +7592,7 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
+ 
+    cmd->state.pass = &cmd->dynamic_pass;
+    cmd->state.subpass = &cmd->dynamic_subpasses[0];
++   cmd->state.bound_gfx_pipeline = NULL;
+    cmd->state.framebuffer = &cmd->dynamic_framebuffer;
+    tu_set_render_area(cmd, &pRenderingInfo->renderArea,
+                       pRenderingInfo->pNext);
+@@ -7925,6 +7976,7 @@ tu_CmdNextSubpass2(VkCommandBuffer commandBuffer,
+ 
+    const struct tu_subpass *subpass = cmd->state.subpass++;
+    const struct tu_subpass *new_subpass = cmd->state.subpass;
++   cmd->state.bound_gfx_pipeline = NULL;
+ 
+    tu_next_subpass_lrz<CHIP>(cmd, subpass, new_subpass);
+ 
+@@ -7955,6 +8007,7 @@ tu_CmdBeginCustomResolveEXT(VkCommandBuffer commandBuffer,
+ 
+    const struct tu_subpass *new_subpass = &cmd->dynamic_subpasses[1];
+    cmd->state.subpass = new_subpass;
++   cmd->state.bound_gfx_pipeline = NULL;
+ 
+    tu_next_subpass_lrz<CHIP>(cmd, subpass, new_subpass);
+    tu_emit_subpass_stores<CHIP>(cmd, subpass);
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+index dead8cd..2fba1e7 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -499,6 +499,10 @@ struct tu_cmd_state
+    struct tu_shader *shaders[MESA_SHADER_STAGES];
+ 
+    const struct tu_program_state *program;
++   const struct tu_pipeline *bound_gfx_pipeline;
++   const struct tu_pipeline *bound_compute_pipeline;
++   const struct tu_render_pass *bound_gfx_pass;
++   const struct tu_subpass *bound_gfx_subpass;
+ 
+    struct tu_render_pass_state rp;
+ 

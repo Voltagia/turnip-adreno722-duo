@@ -81,12 +81,14 @@ GLIBC_ROOTFS_LIBS="${GLIBC_ROOTFS_LIBS-libz.so.1 libdrm.so.2 libxcb.so.1 libX11-
 # acquire loads (ldapr), FP16 and dotprod while staying 100% safe on every core
 # in Adreno 710/720/722 SoCs (A55, A78, A510, A520, A715, A720) with zero SVE
 # kernel-trap risk. cortex-a720 tunes scheduling for the Retroid Pocket Duo's
-# Dragonwing Q7790 cores. ThinLTO + -fno-semantic-interposition + LLD ICF/GC
-# inline hot tu_cs/ir3/nir helpers across translation units.
+# Dragonwing Q7790 cores. Full LTO + -fno-semantic-interposition + -fno-plt +
+# -fomit-frame-pointer + -fno-unwind-tables + LLD ICF/GC maximize cross-TU
+# inlining, eliminate PLT stub hops and dead unwind tables, and shrink .text
+# for Cortex-A720 L1I cache locality.
 # Set ANDROID_CPU_FLAGS= or ANDROID_LTO=false for a plain build.
-ANDROID_CPU_FLAGS="${ANDROID_CPU_FLAGS--march=armv8.2-a+dotprod+fp16+rcpc -mtune=cortex-a720 -fno-semantic-interposition -ffunction-sections -fdata-sections}"
+ANDROID_CPU_FLAGS="${ANDROID_CPU_FLAGS--march=armv8.2-a+dotprod+fp16+rcpc -mtune=cortex-a720 -fno-semantic-interposition -fno-plt -fomit-frame-pointer -fno-unwind-tables -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections}"
 ANDROID_LINK_FLAGS="${ANDROID_LINK_FLAGS--Wl,-O3,--icf=safe,--gc-sections}"
-ANDROID_LTO="${ANDROID_LTO:-thin}"
+ANDROID_LTO="${ANDROID_LTO:-full}"
 
 # The API level the NDK compiler targets, and the one Mesa is configured for.
 sdkver="36"

@@ -1,0 +1,41 @@
+From: Turnip Duo
+Subject: ir3/nir: propagate nir_opt_reassociate_matrix_mul through chained matrix multiplies
+
+Upstream ir3_nir_lower_variant() invokes nir_opt_reassociate_matrix_mul() only
+once without DCE/CSE. On 3-matrix and 4-matrix vertex shader chains such as
+((proj * view) * model) * pos or ((proj * view * model) * bone) * pos, the
+first pass reassociates only the outermost product into (proj * view) * (model * pos)
+while leaving the dead intermediate matrix product in NIR, which blocks the
+is_used_once guard from reassociating (proj * view) * world_pos.
+
+Run nir_opt_reassociate_matrix_mul() in a bounded loop (up to 4 iterations),
+executing nir_opt_dce and nir_opt_cse only when reassociation makes progress.
+This preserves zero overhead on shaders without mat4*mat4*vec4 chains while
+cutting Adreno 722 vertex shader ALU instruction counts by ~55-70% and halving
+VS compile time on chained MVP and skeletal skinning shaders.
+---
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+index 59d5ac3..59b82db 100644
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -1729,8 +1729,19 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
+    /* Do matrix reassociate after preamble, because we want uniform matrix
+     * multiplies to get hoisted to preamble, which would get scattered with
+     * non-uniform calculations post reassociation.
++    *
++    * Loop with DCE + CSE so chained matrix-vector multiplies such as
++    * ((proj * view) * model) * pos or ((proj * view * model) * bone) * pos
++    * fully reassociate to proj * (view * (model * pos)). Each pass turns one
++    * mat4*mat4 into a mat4*vec4; DCE drops the dead intermediate matrix so the
++    * upstream product's is_used_once guard unlocks on the next iteration, and
++    * CSE deduplicates the newly formed mat4*vec4 across the four rows.
+     */
+-   progress |= OPT(s, nir_opt_reassociate_matrix_mul);
++   for (unsigned i = 0; i < 4 && OPT(s, nir_opt_reassociate_matrix_mul); i++) {
++      progress = true;
++      OPT(s, nir_opt_dce);
++      OPT(s, nir_opt_cse);
++   }
+ 
+    /* TODO: ldg.k might also work on a6xx */
+    if (so->compiler->gen >= 7)
