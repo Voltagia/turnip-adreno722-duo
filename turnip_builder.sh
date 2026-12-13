@@ -12,12 +12,12 @@
 #            Zink dlopen()s libvulkan.so, so the launcher picks the Turnip.
 #
 # Usage:
-#   BUILD_VERSION=3.9 bash turnip_builder.sh
-#   BUILD_VERSION=3.9 BUILD_TARGET=glibc bash turnip_builder.sh
-#   BUILD_VERSION=3.9 BUILD_TARGET=zink bash turnip_builder.sh
+#   BUILD_VERSION=14.5 bash turnip_builder.sh
+#   BUILD_VERSION=14.5 BUILD_TARGET=glibc bash turnip_builder.sh
+#   BUILD_VERSION=14.5 BUILD_TARGET=zink bash turnip_builder.sh
 #
 # Settings (environment variables, all optional except BUILD_VERSION):
-#   BUILD_VERSION     Release version, e.g. 3.9 (used in zip name and meta.json)
+#   BUILD_VERSION     Release version, e.g. 14.5 (used in zip name and meta.json)
 #   BUILD_TARGET      android (default), glibc or zink
 #   MESA_REPO         Mesa git repository   (default: upstream GitLab)
 #   MESA_REF          Branch, tag or commit (default: main)
@@ -27,6 +27,12 @@
 #   OUT_DIR           Output folder         (default: ./out)
 #   ANDROID_NDK_HOME  Use an existing NDK instead of downloading NDK_VERSION
 #   NDK_VERSION       NDK to download       (default: android-ndk-r29)
+#   ANDROID_CPU_FLAGS Target ARM64 flags    (default: armv8.6-a+dotprod+fp16, Cortex-A720)
+#   ANDROID_LINK_FLAGS LLD link flags       (default: -Wl,-O3,--lto-O3,--icf=safe,--gc-sections)
+#   ANDROID_LTO       full (default), thin, or false
+#   ANDROID_ZSTD      1 (default, static hidden libzstd 1.5.7) or 0
+#   ANDROID_PGO       off (default), gen, or path to merged .profdata
+#   ANDROID_PGO_DIR   On-device profraw output dir when ANDROID_PGO=gen
 #   PATCH_ONLY=1      Clone and apply patches, then stop (no NDK, no compile).
 #                     Handy for checking whether patches still apply to main.
 #   GLIBC_ICD_LIBRARY_PATH  library_path written to the glibc ICD json

@@ -10,8 +10,8 @@ Optional inputs (environment variables):
                 upstream freedreno commits that landed since then
   MESA_SRC      Mesa checkout used for the build (default: turnip_workdir/mesa)
   OUT_DIR       default: out
-Also reads release_notes/v<version>.md if it exists and adds it under
-"Changes in v<version>".
+Also reads release_notes/<version>.md or release_notes/v<version>.md if it
+exists and adds it under "Changes in v<version>".
 
 Usage: python3 release_notes.py > RELEASE_NOTES.md
 """
@@ -243,7 +243,9 @@ def main():
     changes = [c.strip() for c in os.environ.get("CHANGES", "").split(";") if c.strip()]
     for c in changes:
         add(f"- {c}")
-    notes_file = ROOT / "release_notes" / f"v{version}.md"
+    notes_file = ROOT / "release_notes" / f"{version}.md"
+    if not notes_file.exists():
+        notes_file = ROOT / "release_notes" / f"v{version}.md"
     if notes_file.exists():
         add(notes_file.read_text().strip())
     if not changes and not notes_file.exists():
@@ -261,6 +263,8 @@ def main():
     cpu_flags = android.get("ANDROID_CPU_FLAGS", "")
     if cpu_flags and cpu_flags != "none":
         add(f"| CPU flags | `{cpu_flags}` |")
+    if android.get("ANDROID_LTO"):
+        add(f"| LTO / ZSTD / PGO | LTO `{android.get('ANDROID_LTO')}`, static zstd `{android.get('ANDROID_ZSTD', '1')}`, PGO `{android.get('ANDROID_PGO', 'off')}` |")
     if glibc:
         add(f"| glibc build host | {glibc.get('GLIBC_BUILD_HOST', '')} |")
         add(f"| glibc build requires | glibc {glibc.get('GLIBC_REQUIRED', '?')} or newer in the rootfs |")
