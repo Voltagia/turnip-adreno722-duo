@@ -57,7 +57,7 @@ index f44c8ea..3cdce01 100644
        }
     }
 @@ -1770,7 +1782,8 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
-          if (is_last && profiling_buffer && (ret == 0 || error == EPROTO))
+          if (is_first && profiling_buffer && (ret == 0 || error == EPROTO))
              profiling_submitted = true;
           if (ret) {
 -            kgsl_syncobj_destroy(&wait_sync);

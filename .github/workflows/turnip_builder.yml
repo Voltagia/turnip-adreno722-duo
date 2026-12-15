@@ -16,7 +16,7 @@ on:
         type: string
         default: ''
       mesa_ref:
-        description: 'Mesa branch, tag or commit. Default = pinned Mesa 27.0.0-devel commit for Turnip Duo v14.6.'
+        description: 'Mesa branch, tag or commit. Default = pinned Mesa 27.0.0-devel commit for Turnip Duo v14.7.'
         required: false
         type: string
         default: 'dbfb907dbf0dcc32f49434c7d4d1ba81876ad280'
@@ -58,11 +58,8 @@ concurrency:
 
 env:
   MESA_REPO: https://gitlab.freedesktop.org/mesa/mesa
-  # Adrenotools package metadata and zip name for this fork.
-  DRIVER_NAME: Turnip Duo
-  DRIVER_DESCRIPTION: 'Turnip for the Retroid Pocket Duo (Adreno 722)'
-  DRIVER_AUTHOR: 'vauzi, Duo tuning by sherft2607 & chendo24'
-  ZIP_PREFIX: Turnip-Duo
+  # Package metadata (DRIVER_NAME, DRIVER_DESCRIPTION, DRIVER_AUTHOR, ZIP_PREFIX)
+  # and PGO profile pin live in release-defaults.env as the single source of truth.
 
 jobs:
   prepare:
@@ -186,11 +183,14 @@ jobs:
 
     - name: Prepare environment
       run: |
+        source ./release-defaults.env
         sudo apt-get update -qq
         sudo apt-get install -y --no-install-recommends \
           build-essential flex bison glslang-tools ninja-build ccache zip unzip pkg-config python3-pip
         # Mesa main needs a newer meson than Ubuntu 24.04 ships.
-        sudo python3 -m pip install --quiet --break-system-packages meson mako packaging pyyaml
+        sudo python3 -m pip install --quiet --break-system-packages \
+          "meson==${PYTHON_MESON_VERSION}" "mako==${PYTHON_MAKO_VERSION}" \
+          "packaging==${PYTHON_PACKAGING_VERSION}" "pyyaml==${PYTHON_PYYAML_VERSION}"
         meson --version
 
     - name: Cache Android NDK
@@ -243,10 +243,13 @@ jobs:
 
     - name: Prepare environment
       run: |
+        source ./release-defaults.env
         sudo apt-get update -qq
         sudo apt-get install -y --no-install-recommends \
           build-essential flex bison glslang-tools ninja-build ccache zip unzip pkg-config patchelf python3-pip
-        sudo python3 -m pip install --quiet --break-system-packages meson mako packaging pyyaml
+        sudo python3 -m pip install --quiet --break-system-packages \
+          "meson==${PYTHON_MESON_VERSION}" "mako==${PYTHON_MAKO_VERSION}" \
+          "packaging==${PYTHON_PACKAGING_VERSION}" "pyyaml==${PYTHON_PYYAML_VERSION}"
         meson --version
 
     - name: Cache Android NDK
@@ -314,7 +317,10 @@ jobs:
           libx11-dev libx11-xcb-dev libxext-dev libxfixes-dev libxrandr-dev libxxf86vm-dev libxshmfence-dev \
           libxcb1-dev libxcb-dri3-dev libxcb-present-dev libxcb-sync-dev libxcb-xfixes0-dev \
           libxcb-randr0-dev libxcb-shm0-dev
-        sudo python3 -m pip install --quiet --break-system-packages meson mako packaging pyyaml
+        source ./release-defaults.env
+        sudo python3 -m pip install --quiet --break-system-packages \
+          "meson==${PYTHON_MESON_VERSION}" "mako==${PYTHON_MAKO_VERSION}" \
+          "packaging==${PYTHON_PACKAGING_VERSION}" "pyyaml==${PYTHON_PYYAML_VERSION}"
         meson --version
 
     - name: Cache ccache
@@ -361,6 +367,66 @@ jobs:
       with:
         pattern: turnip-*
         merge-multiple: true
+
+    - name: Verify PGO, source binding, and gated .so identity (R5 / V3-6 / V4-5)
+      run: |
+        set -euo pipefail
+        source ./release-defaults.env
+        test -f out/android-info.env || { echo "::error::out/android-info.env missing"; exit 1; }
+        built_pgo="$(awk -F= '$1=="ANDROID_PGO"{print $2}' out/android-info.env)"
+        built_pgo_sha="$(awk -F= '$1=="ANDROID_PGO_SHA256"{print $2}' out/android-info.env)"
+        built_pgo_cnt="$(awk -F= '$1=="ANDROID_PGO_PROFRAW_COUNT"{print $2}' out/android-info.env)"
+        built_so_sha="$(awk -F= '$1=="ANDROID_SO_SHA256"{print $2}' out/android-info.env)"
+        built_patches_sha="$(awk -F= '$1=="ANDROID_PATCHES_SHA256"{print $2}' out/android-info.env)"
+        built_pgo_mesa="$(awk -F= '$1=="ANDROID_PGO_MESA_REF"{print $2}' out/android-info.env)"
+        built_pgo_patches="$(awk -F= '$1=="ANDROID_PGO_PATCHES_SHA256"{print $2}' out/android-info.env)"
+        if [ "$built_pgo" = "off" ] || [ "$built_pgo" = "gen" ] || [ -z "$built_pgo" ]; then
+          echo "::error::Refusing to publish non-PGO Android release (ANDROID_PGO=$built_pgo)"
+          exit 1
+        fi
+        if [ -n "${ANDROID_PGO_SHA256:-}" ] && [ "$built_pgo_sha" != "$ANDROID_PGO_SHA256" ]; then
+          echo "::error::PGO profile SHA-256 mismatch ($built_pgo_sha != $ANDROID_PGO_SHA256)"
+          exit 1
+        fi
+        if [ -n "${ANDROID_PGO_MESA_REF:-}" ] && [ "$built_pgo_mesa" != "$ANDROID_PGO_MESA_REF" ]; then
+          echo "::error::PGO Mesa ref mismatch ($built_pgo_mesa != $ANDROID_PGO_MESA_REF)"
+          exit 1
+        fi
+        if [ -n "${ANDROID_PGO_PATCHES_SHA256:-}" ] && { [ "$built_patches_sha" != "$ANDROID_PGO_PATCHES_SHA256" ] || [ "$built_pgo_patches" != "$ANDROID_PGO_PATCHES_SHA256" ]; }; then
+          echo "::error::PGO patches SHA-256 mismatch (built=$built_patches_sha pgo=$built_pgo_patches pin=$ANDROID_PGO_PATCHES_SHA256)"
+          exit 1
+        fi
+        if ! [[ "$built_pgo_cnt" =~ ^[0-9]+$ ]] || [ "$built_pgo_cnt" -lt 1 ]; then
+          echo "::error::Invalid ANDROID_PGO_PROFRAW_COUNT=$built_pgo_cnt"
+          exit 1
+        fi
+        zip_path="out/${ZIP_PREFIX}-v${BUILD_VERSION}.zip"
+        test -f "$zip_path" || { echo "::error::Missing $zip_path"; exit 1; }
+        actual_so_sha="$(python3 -c 'import hashlib,sys,zipfile; print(hashlib.sha256(zipfile.ZipFile(sys.argv[1]).read("libvulkan_freedreno.so")).hexdigest())' "$zip_path")"
+        if [ "$actual_so_sha" != "$built_so_sha" ]; then
+          echo "::error::Inner .so SHA-256 mismatch ($actual_so_sha != $built_so_sha)"
+          exit 1
+        fi
+        if [ -z "${ANDROID_GATED_SO_SHA256:-}" ]; then
+          echo "::error::ANDROID_GATED_SO_SHA256 is unset in release-defaults.env; refusing to publish ungated binary"
+          exit 1
+        fi
+        if [ "$actual_so_sha" != "$ANDROID_GATED_SO_SHA256" ]; then
+          echo "::error::Built .so ($actual_so_sha) does NOT match locally gated ANDROID_GATED_SO_SHA256 ($ANDROID_GATED_SO_SHA256); publish the locally gated zip instead"
+          exit 1
+        fi
+        if [ -z "${ANDROID_PARITY_LOG:-}" ] || [ ! -f "$ANDROID_PARITY_LOG" ]; then
+          echo "::error::Missing V3-5 dual-build parity guard log (${ANDROID_PARITY_LOG:-unset})"
+          exit 1
+        fi
+        if [ -z "${ANDROID_PARITY_NOSTRICT_SO_SHA256:-}" ] || [ "$ANDROID_PARITY_NOSTRICT_SO_SHA256" = "$ANDROID_GATED_SO_SHA256" ]; then
+          echo "::error::Invalid ANDROID_PARITY_NOSTRICT_SO_SHA256 (${ANDROID_PARITY_NOSTRICT_SO_SHA256:-unset})"
+          exit 1
+        fi
+        grep -q "V3-5 DUAL-BUILD G1 PARITY GUARD: PASS" "$ANDROID_PARITY_LOG" || { echo "::error::Parity guard log does not report PASS"; exit 1; }
+        grep -q "Strict    SO SHA: ${ANDROID_GATED_SO_SHA256}" "$ANDROID_PARITY_LOG" || { echo "::error::Parity guard log missing strict SO SHA ${ANDROID_GATED_SO_SHA256}"; exit 1; }
+        grep -q "No-Strict SO SHA: ${ANDROID_PARITY_NOSTRICT_SO_SHA256}" "$ANDROID_PARITY_LOG" || { echo "::error::Parity guard log missing no-strict SO SHA ${ANDROID_PARITY_NOSTRICT_SO_SHA256}"; exit 1; }
+        echo "Verified PGO + parity + gated release artifact: PGO=$built_pgo_sha ($built_pgo_cnt profraw) PATCHES=$built_patches_sha SO=$actual_so_sha NOSTRICT=$ANDROID_PARITY_NOSTRICT_SO_SHA256"
 
     - name: Generate release notes
       env:

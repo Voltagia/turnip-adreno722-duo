@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """
 Request UBWC-compressed swapchain buffers on Adreno.
 
@@ -86,7 +87,7 @@ SCOPING - do NOT move this into vk_image_info_to_ahb_usage()
     that matches the behaviour device-confirmed in August, and the probe is not
     asked to validate a Qualcomm vendor bit it may not understand.
 
-Idempotent. Three states per MAINTENANCE.md.
+Idempotent.
 """
 import os
 import sys
@@ -113,11 +114,41 @@ NEW_AHB = """   ahb_usage_props =
        * CPU-mappable compressed buffer. That guard also covers an explicit
        * VK_IMAGE_COMPRESSION_DISABLED_EXT, which vk_image_info_to_ahb_usage()
        * expresses by adding CPU_WRITE_RARELY.
+       *
+       * Also skipped when AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER is set
+       * (VK_IMAGE_USAGE_STORAGE_BIT, e.g. LSFG / compute swapchains), matching
+       * Qualcomm's OEM Adreno 722 driver which drops UBWC for storage images.
+       *
+       * Also skipped when VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT is set without a
+       * VkImageFormatListCreateInfo whose view formats are all UNORM/SRGB
+       * compatible with info->format (audit C9): Android's loader may omit the
+       * format list during the usage query, and forcing QCOM_COMPRESSED would
+       * override Turnip's mutable-format UBWC disable in tu_image.cc.
        */
       uint64_t wn_ahb_usage = ahb_usage;
+      bool mutable_ubwc_ok = true;
 
-      if (!(wn_ahb_usage & (AHARDWAREBUFFER_USAGE_CPU_READ_MASK |
-                            AHARDWAREBUFFER_USAGE_CPU_WRITE_MASK)))
+      if (info->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) {
+         const VkImageFormatListCreateInfo *format_list =
+            vk_find_struct_const(info->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
+         if (!format_list || format_list->viewFormatCount == 0) {
+            mutable_ubwc_ok = false;
+         } else {
+            const VkFormat base_linear = vk_format_srgb_to_linear(info->format);
+            for (uint32_t i = 0; i < format_list->viewFormatCount; i++) {
+               if (vk_format_srgb_to_linear(format_list->pViewFormats[i]) !=
+                   base_linear) {
+                  mutable_ubwc_ok = false;
+                  break;
+               }
+            }
+         }
+      }
+
+      if (mutable_ubwc_ok &&
+          !(wn_ahb_usage & (AHARDWAREBUFFER_USAGE_CPU_READ_MASK |
+                            AHARDWAREBUFFER_USAGE_CPU_WRITE_MASK |
+                            AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER)))
          wn_ahb_usage |= pdevice->ahb_vendor_usage_compressed;
 
       ahb_usage_props->androidHardwareBufferUsage = wn_ahb_usage;
@@ -148,8 +179,7 @@ NEW_TU = """   device->vk.supported_sync_types = device->sync_types;
 
 # Our own marker, so "the field exists" can be told apart from "the field exists
 # because we put it there". If upstream ever grows its own vendor-usage concept
-# this script is absorbed and must step aside rather than fail the build
-# (MAINTENANCE.md rule 3).
+# this script is absorbed and must step aside rather than fail the build.
 OUR_MARKER = "/** Vendor AHardwareBuffer usage bit requesting a compressed allocation"
 FIELD_NAME = "ahb_vendor_usage_compressed"
 

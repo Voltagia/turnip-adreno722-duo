@@ -1,33 +1,25 @@
 From: Turnip Duo
-Subject: tu: use A722-calibrated bandwidth autotuner for Peanuts Native (engine nxnative)
+Subject: tu: use bandwidth autotuner for Peanuts Native (engine nxnative)
 
-Real 19-minute Mario Kart 8 Deluxe telemetry on Peanuts Native 0.2.1 (Retroid
-Pocket Duo / Adreno 722) proved that forcing prefer_sysmem pushes heavy 3D
-scene/overdraw/bloom/post-processing passes out of on-chip 1 MiB GMEM into
-off-chip LPDDR5X DRAM (+17-20% GPU busy time and +3 C heat), whereas Patch 36's
-silicon-calibrated physics bandwidth autotuner automatically keeps tiny
-LOAD_OP_LOAD split passes (1-4 draws, zero autotune overhead) and occlusion/
-barrier-heavy passes on SYSMEM while running heavy 3D passes on-chip in GMEM.
-
-Users can still override via TU_AUTOTUNE_ALGO=prefer_sysmem.
+Use the bandwidth autotuner (Patch 36) for Peanuts Native (pEngineName
+"nxnative") instead of forcing prefer_sysmem so heavy 3D scene/overdraw passes
+can use on-chip 1 MiB GMEM while tiny UCHE-resident and LOAD_OP_LOAD split
+passes stay on SYSMEM. Users can override via TU_AUTOTUNE_ALGO=prefer_sysmem.
 ---
 diff --git a/src/freedreno/vulkan/00-turnip-defaults.conf b/src/freedreno/vulkan/00-turnip-defaults.conf
 index a5cd57d..6f4b44d 100644
 --- a/src/freedreno/vulkan/00-turnip-defaults.conf
 +++ b/src/freedreno/vulkan/00-turnip-defaults.conf
-@@ -93,6 +93,18 @@
+@@ -93,6 +93,15 @@
               -->
              <option name="tu_allow_oob_indirect_ubo_loads" value="true" />
          </engine>
 +        <engine engine_name_match="^nxnative$">
 +            <!-- Peanuts Native. Both its game instance and its readiness probe pass
-+                 pEngineName "nxnative". Use the A722 silicon-calibrated physics
-+                 bandwidth autotuner (Patch 36): tiny LOAD_OP_LOAD split passes
-+                 (1-4 draws) and occlusion/barrier-heavy passes automatically stay on
-+                 SYSMEM, while heavy 3D scene/overdraw/post-processing passes stay in
-+                 on-chip 1 MiB GMEM (-15-20% GPU busy time and lower LPDDR5X heat vs
-+                 prefer_sysmem). Users can still override via
-+                 TU_AUTOTUNE_ALGO=prefer_sysmem.
++                 pEngineName "nxnative". Use the bandwidth autotuner (Patch 36) so
++                 tiny UCHE-resident and LOAD_OP_LOAD split passes stay on SYSMEM while
++                 heavy 3D scene/overdraw passes use on-chip 1 MiB GMEM. Users can
++                 override via TU_AUTOTUNE_ALGO=prefer_sysmem.
 +            -->
 +            <option name="tu_autotune_algorithm" value="bandwidth" />
 +        </engine>

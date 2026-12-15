@@ -1,5 +1,5 @@
 From: Turnip Duo
-Subject: vulkan/android: wait briefly for a held-back release signal before exporting the fence
+Subject: vulkan/android: bounded monotonic condvar wait with soft fallback for deferred release signal (C7/V3-2/V4-7)
 
 Turnip on KGSL has only emulated timelines, so Mesa's queue runs in
 VK_QUEUE_SUBMIT_MODE_DEFERRED. A submit queued behind a wait-before-signal
@@ -8,36 +8,80 @@ then exports the anb semaphore before its signal reached the kernel and
 hands Android -1 or the previous frame's fence, so the image can be shown
 before it is rendered. THREADED mode would wait here.
 
-This waits at most 50 ms for the signal to reach the driver
-(MESA_VK_ANB_DEFERRED_WAIT_MS, 0 turns the wait off) and otherwise behaves as
-before. Computes the deadline lazily (zero clock syscalls on normal frames
-without a held-back signal) and broadcasts submit.pop when vk_queue_flush()
-fails so waiters wake immediately on device loss.
+Returning VK_TIMEOUT from QueueSignalReleaseImageANDROID causes Android's
+libvulkan PresentOneSwapchain() to skip queueBuffer() and call OrphanSwapchain(),
+killing the swapchain on any frame-gen/compile hitch (audit V3-2).
+Waiting unboundedly can hang an app that legally signals a wait-before-signal
+timeline only after vkQueuePresentKHR returns (audit V4-7).
+
+Instead:
+1. Use a CLOCK_MONOTONIC condition variable (u_cnd_monotonic on
+   queue->submit.pop, audit m2), and map non-timeout wait failures in
+   vk_device_wait_deferred_signal() to VK_ERROR_UNKNOWN (never VK_TIMEOUT).
+2. Bound the total wait in QueueSignalReleaseImageANDROID to
+   MESA_VK_ANB_DEFERRED_WAIT_MS (default 2000 ms; 0 disables the wait),
+   polling in <= 50 ms monotonic chunks, logging once when slow, and on
+   bound expiry logging once loudly (mesa_loge), setting *pNativeFenceFd = -1,
+   and returning VK_SUCCESS (soft fallback matching upstream). Never return
+   VK_TIMEOUT.
 ---
 diff --git a/src/vulkan/runtime/vk_queue.c b/src/vulkan/runtime/vk_queue.c
+index c2b8fc1..c7386ec 100644
 --- a/src/vulkan/runtime/vk_queue.c
 +++ b/src/vulkan/runtime/vk_queue.c
-@@ -26,6 +26,7 @@
+@@ -26,6 +26,9 @@
  #include "util/perf/cpu_trace.h"
  #include "util/u_debug.h"
  #include "util/u_thread.h"
++#include "util/cnd_monotonic.h"
++#include "util/os_time.h"
 +#include "util/timespec.h"
  #include <inttypes.h>
  
  #include "vk_alloc.h"
-@@ -750,7 +751,7 @@ vk_queue_flush(struct vk_queue *queue, uint32_t *submit_count_out)
+@@ -88,7 +91,7 @@ vk_queue_init(struct vk_queue *queue, struct vk_device *device,
+       goto fail_push;
+    }
+ 
+-   ret = cnd_init(&queue->submit.pop);
++   ret = u_cnd_monotonic_init(&queue->submit.pop);
+    if (ret == thrd_error) {
+       result = vk_errorf(queue, VK_ERROR_UNKNOWN, "cnd_init failed");
+       goto fail_pop;
+@@ -106,7 +109,7 @@ vk_queue_init(struct vk_queue *queue, struct vk_device *device,
+    return VK_SUCCESS;
+ 
+ fail_thread:
+-   cnd_destroy(&queue->submit.pop);
++   u_cnd_monotonic_destroy(&queue->submit.pop);
+ fail_pop:
+    cnd_destroy(&queue->submit.push);
+ fail_push:
+@@ -597,7 +600,7 @@ vk_queue_drain(struct vk_queue *queue)
+          break;
+       }
+ 
+-      int ret = cnd_wait(&queue->submit.pop, &queue->submit.mutex);
++      int ret = u_cnd_monotonic_wait(&queue->submit.pop, &queue->submit.mutex);
+       if (ret == thrd_error) {
+          result = vk_queue_set_lost(queue, "cnd_wait failed");
+          break;
+@@ -750,8 +753,8 @@ vk_queue_flush(struct vk_queue *queue, uint32_t *submit_count_out)
     }
  
  done:
 -   if (submit_count)
+-      cnd_broadcast(&queue->submit.pop);
 +   if (submit_count || result != VK_SUCCESS)
-       cnd_broadcast(&queue->submit.pop);
++      u_cnd_monotonic_broadcast(&queue->submit.pop);
  
     mtx_unlock(&queue->submit.mutex);
-@@ -761,6 +762,71 @@ done:
+ 
+@@ -761,6 +764,70 @@ done:
     return result;
  }
  
++
 +static bool
 +vk_queue_has_deferred_signal_locked(struct vk_queue *queue,
 +                                    const struct vk_sync *sync)
@@ -75,26 +119,24 @@ diff --git a/src/vulkan/runtime/vk_queue.c b/src/vulkan/runtime/vk_queue.c
 +         }
 +
 +         if (!have_deadline) {
-+            /* cnd_timedwait() takes a TIME_UTC deadline */
-+            struct timespec now = { 0 };
-+            if (timespec_get(&now, TIME_UTC) != TIME_UTC) {
-+               mtx_unlock(&queue->submit.mutex);
-+               return VK_TIMEOUT;
-+            }
-+            timespec_add_nsec(&deadline, &now, timeout_ns);
++            /* Monotonic clock deadline immune to wall-clock jumps (audit m2). */
++            int64_t now_ns = os_time_get_nano();
++            uint64_t abs_ns = (uint64_t)now_ns + timeout_ns;
++            timespec_from_nsec(&deadline, abs_ns);
 +            have_deadline = true;
 +         }
 +
-+         int ret = cnd_timedwait(&queue->submit.pop, &queue->submit.mutex,
-+                                 &deadline);
++         int ret = u_cnd_monotonic_timedwait(&queue->submit.pop,
++                                             &queue->submit.mutex,
++                                             &deadline);
 +         if (ret == thrd_timedout) {
 +            mtx_unlock(&queue->submit.mutex);
 +            return vk_device_is_lost(device) ? VK_ERROR_DEVICE_LOST
 +                                             : VK_TIMEOUT;
 +         } else if (ret != thrd_success) {
-+            /* Best effort: let the caller go on as if the time was up. */
 +            mtx_unlock(&queue->submit.mutex);
-+            return VK_TIMEOUT;
++            return vk_device_is_lost(device) ? VK_ERROR_DEVICE_LOST
++                                             : VK_ERROR_UNKNOWN;
 +         }
 +      }
 +      mtx_unlock(&queue->submit.mutex);
@@ -106,10 +148,46 @@ diff --git a/src/vulkan/runtime/vk_queue.c b/src/vulkan/runtime/vk_queue.c
  static int
  vk_queue_submit_thread_func(void *_data)
  {
+@@ -818,7 +885,7 @@ vk_queue_submit_thread_func(void *_data)
+       list_del(&submit->link);
+       vk_queue_submit_free(queue, submit);
+ 
+-      cnd_broadcast(&queue->submit.pop);
++      u_cnd_monotonic_broadcast(&queue->submit.pop);
+    }
+ 
+    mtx_unlock(&queue->submit.mutex);
+@@ -1283,7 +1350,7 @@ vk_queue_finish(struct vk_queue *queue)
+    }
+ #endif
+ 
+-   cnd_destroy(&queue->submit.pop);
++   u_cnd_monotonic_destroy(&queue->submit.pop);
+    cnd_destroy(&queue->submit.push);
+    mtx_destroy(&queue->submit.mutex);
+ 
 diff --git a/src/vulkan/runtime/vk_queue.h b/src/vulkan/runtime/vk_queue.h
+index ff880aa..2c398ea 100644
 --- a/src/vulkan/runtime/vk_queue.h
 +++ b/src/vulkan/runtime/vk_queue.h
-@@ -250,6 +250,21 @@ VkResult vk_queue_enable_submit_thread(struct vk_queue *queue);
+@@ -28,6 +28,7 @@
+ 
+ #include "c11/threads.h"
+ 
++#include "util/cnd_monotonic.h"
+ #include "util/list.h"
+ #include "util/u_dynarray.h"
+ 
+@@ -90,7 +91,7 @@ struct vk_queue {
+ 
+       mtx_t mutex;
+       cnd_t push;
+-      cnd_t pop;
++      struct u_cnd_monotonic pop;
+ 
+       struct list_head submits;
+ 
+@@ -250,6 +251,21 @@ VkResult vk_queue_enable_submit_thread(struct vk_queue *queue);
  
  VkResult vk_queue_flush(struct vk_queue *queue, uint32_t *submit_count_out);
  
@@ -118,11 +196,11 @@ diff --git a/src/vulkan/runtime/vk_queue.h b/src/vulkan/runtime/vk_queue.h
 + *
 + * In deferred mode a submit the client has already made can stay in its
 + * queue's list behind a wait-before-signal on an emulated timeline.  This
-+ * waits, at most timeout_ns, until every such submit that signals sync has
-+ * gone through vk_queue::driver_submit.  Returns VK_SUCCESS at once in any
-+ * other submit mode, VK_TIMEOUT if a signal of sync is still held back when
-+ * the time is up (or the wait itself fails), and VK_ERROR_DEVICE_LOST if the
-+ * device is lost while such a signal is held back.
++ * waits, at most timeout_ns on CLOCK_MONOTONIC, until every such submit that
++ * signals sync has gone through vk_queue::driver_submit.  Returns VK_SUCCESS
++ * at once in any other submit mode, VK_TIMEOUT if a signal of sync is still
++ * held back when the time is up, and VK_ERROR_DEVICE_LOST if the device is
++ * lost while such a signal is held back.
 + */
 +VkResult vk_device_wait_deferred_signal(struct vk_device *device,
 +                                        const struct vk_sync *sync,
@@ -146,50 +224,74 @@ diff --git a/src/vulkan/runtime/vk_android.c b/src/vulkan/runtime/vk_android.c
  #include "util/libsync.h"
  #include "util/log.h"
  #include "util/os_file.h"
-+#include "util/u_atomic.h"
++#include "util/os_time.h"
 +#include "util/u_debug.h"
  #include "util/u_gralloc/u_gralloc.h"
  
  #include <hardware/gralloc.h>
-@@ -564,6 +567,12 @@ vk_anb_semaphore_init_once(struct vk_queue *queue, struct vk_device *device)
+@@ -564,6 +567,12 @@
                                                   &queue->anb_semaphore);
  }
  
-+/* How long, in ms, QueueSignalReleaseImageANDROID waits for a release signal
-+ * that a deferred queue still holds back, before it exports the fence anyway.
-+ * MESA_VK_ANB_DEFERRED_WAIT_MS=0 turns the wait off.
++/* Maximum total time, in ms, QueueSignalReleaseImageANDROID waits for a
++ * deferred release signal held back by a wait-before-signal before falling
++ * back softly to fence_fd = -1 / VK_SUCCESS (audit V4-7). 0 disables waiting.
 + */
-+DEBUG_GET_ONCE_NUM_OPTION(anb_deferred_wait_ms, "MESA_VK_ANB_DEFERRED_WAIT_MS", 50)
++DEBUG_GET_ONCE_NUM_OPTION(anb_deferred_wait_ms, "MESA_VK_ANB_DEFERRED_WAIT_MS", 2000)
 +
  VKAPI_ATTR VkResult VKAPI_CALL
  vk_common_QueueSignalReleaseImageANDROID(VkQueue _queue,
                                           uint32_t waitSemaphoreCount,
-@@ -617,6 +626,32 @@ vk_common_QueueSignalReleaseImageANDROID(VkQueue _queue,
+@@ -617,6 +626,56 @@
     if (result != VK_SUCCESS)
        return result;
  
 +   /* With emulated timelines (Turnip on KGSL) the queue runs in deferred
 +    * mode and the submit above can still be held back behind a
-+    * wait-before-signal.  Exporting now would hand Android -1 or the fence of
-+    * the previous frame.  Wait briefly until the signal reaches the driver.
++    * wait-before-signal.  Exporting immediately would hand Android -1 or the
++    * previous frame's fence, while returning VK_TIMEOUT causes Android's loader
++    * PresentOneSwapchain() to skip queueBuffer() and OrphanSwapchain()
++    * (audit V3-2). Waiting unboundedly can hang an app that signals the
++    * timeline only after vkQueuePresentKHR returns (audit V4-7).
++    *
++    * Wait in <= 50 ms CLOCK_MONOTONIC chunks up to MESA_VK_ANB_DEFERRED_WAIT_MS
++    * (default 2000 ms). If the signal still has not reached driver_submit when
++    * the bound expires, log once loudly, set *pNativeFenceFd = -1, and return
++    * VK_SUCCESS (upstream soft fallback; never return VK_TIMEOUT).
 +    */
 +   const int64_t wait_ms = debug_get_option_anb_deferred_wait_ms();
 +   if (device->submit_mode == VK_QUEUE_SUBMIT_MODE_DEFERRED && wait_ms > 0) {
 +      struct vk_semaphore *anb_semaphore =
 +         vk_semaphore_from_handle(queue->anb_semaphore);
-+      result = vk_device_wait_deferred_signal(
-+         device, vk_semaphore_get_active_sync(anb_semaphore),
-+         (uint64_t)wait_ms * 1000000ull);
-+      if (result == VK_TIMEOUT) {
-+         static int warned;
-+         if (!p_atomic_xchg(&warned, 1)) {
-+            vk_logw(VK_LOG_OBJS(queue),
-+                    "QueueSignalReleaseImageANDROID: the release signal is "
-+                    "still held back by a wait-before-signal after %lld ms; "
-+                    "exporting the current payload",
-+                    (long long)wait_ms);
++      const struct vk_sync *sync = vk_semaphore_get_active_sync(anb_semaphore);
++      const int64_t start_ns = os_time_get_nano();
++      const uint64_t budget_ns = (uint64_t)wait_ms * 1000000ull;
++      bool logged_slow = false;
++      for (;;) {
++         int64_t now_ns = os_time_get_nano();
++         uint64_t elapsed_ns = now_ns > start_ns ? (uint64_t)(now_ns - start_ns) : 0ull;
++         if (elapsed_ns >= budget_ns) {
++            mesa_loge("QueueSignalReleaseImageANDROID: deferred release signal "
++                      "still held back after %lld ms bound; falling back to "
++                      "fence_fd=-1 (VK_SUCCESS)", (long long)wait_ms);
++            *pNativeFenceFd = -1;
++            return VK_SUCCESS;
 +         }
-+      } else if (result != VK_SUCCESS) {
++         uint64_t rem_ns = budget_ns - elapsed_ns;
++         uint64_t chunk_ns = MIN2(rem_ns, 50ull * 1000000ull);
++         result = vk_device_wait_deferred_signal(device, sync, chunk_ns);
++         if (result == VK_SUCCESS)
++            break;
++         if (result == VK_TIMEOUT) {
++            if (!logged_slow) {
++               mesa_logw("QueueSignalReleaseImageANDROID: release signal held "
++                         "back by a wait-before-signal; waiting up to %lld ms",
++                         (long long)wait_ms);
++               logged_slow = true;
++            }
++            continue;
++         }
++         *pNativeFenceFd = -1;
 +         return result;
 +      }
 +   }

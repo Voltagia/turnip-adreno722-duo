@@ -229,11 +229,10 @@ Subject: [PATCH] tu: fast GPL LTO cache probes (cached NIR hash + lazy clone) an
     cmd_buffer->state.dirty |= TU_CMD_DIRTY_LRZ;
  
     /* Patchpoints have been executed */
--   util_dynarray_clear(&cmd_buffer->fdm_bin_patchpoints);
+    util_dynarray_clear(&cmd_buffer->fdm_bin_patchpoints);
 -   ralloc_free(cmd_buffer->patchpoints_ctx);
 -   cmd_buffer->patchpoints_ctx = NULL;
 +   if (unlikely(cmd_buffer->patchpoints_ctx)) {
-+      util_dynarray_clear(&cmd_buffer->fdm_bin_patchpoints);
 +      ralloc_free(cmd_buffer->patchpoints_ctx);
 +      cmd_buffer->patchpoints_ctx = NULL;
 +   }

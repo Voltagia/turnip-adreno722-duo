@@ -7,12 +7,16 @@ Surgical edit of the FD722 add_gpus block in src/freedreno/common/freedreno_devi
   3. in that block only, [a7xx_base, a7xx_gen1] becomes
      [a7xx_base, a7xx_gen1, GPUProps(enable_tp_ubwc_flag_hint = False, QCTDD11168486 = True)].
 
-a722_raw_magic_regs matches upstream a710/a720 magic register trends (notably
-TPL1_DBG_ECO_CNTL1 = 0x00000700 without bit 18 TP_UBWC_FLAG_HINT, matching
-enable_tp_ubwc_flag_hint = False). QCTDD11168486 inserts a (sy)nop at the end of
-early preambles that write high draw constants (c256+) via ldc.k; A722 inherits
-has_early_preamble = True from a7xx_base so enabling this quirk prevents const
-corruption at virtually zero cost.
+Provenance (audit C10 / P0-3):
+  The 37 register entries in a722_raw_magic_regs and enable_tp_ubwc_flag_hint = False
+  were inherited from the upstream fork base (sherft2607/turnip-adreno722-duo); no
+  Qualcomm proprietary blob register dump is archived in this repository. Notable
+  differences vs upstream a720/a730 tables: TPL1_DBG_ECO_CNTL1 = 0x00000700 (bit 18
+  TP_UBWC_FLAG_HINT clear, consistent with enable_tp_ubwc_flag_hint = False),
+  SP_CHICKEN_BITS = 0x00000400, SP_CHICKEN_BITS_2 = 0x00000010, and
+  RB_CCU_DBG_ECO_CNTL = 0x00080000. QCTDD11168486 inserts a (sy)nop at the end of
+  early preambles that write high draw constants (c256+) via ldc.k; A722 inherits
+  has_early_preamble = True from a7xx_base.
 
 Nothing else in the block is touched: num_ccu, tile_align_*, cs_shared_mem_size,
 and gmem_size stay as upstream has them and are verified by 57-fd722-duo.py.

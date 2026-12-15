@@ -1,5 +1,5 @@
 From: Turnip Duo
-Subject: tu/kgsl: chunk large command submissions at 256 IBs per ioctl
+Subject: tu/kgsl: chunk large command submissions at primary tu_init_hw() command-buffer boundaries (<= 256 IBs per ioctl)
 
 KGSL can reject or fail IOCTL_KGSL_GPU_COMMAND with VK_ERROR_DEVICE_LOST when
 a single submission packs thousands of IB1 entries (for example emulators or
@@ -7,17 +7,130 @@ games submitting >1000 command buffers in one vkQueueSubmit). Split large
 IB-list submissions into sequential chunks of at most 256 IBs on the same KGSL
 draw context.
 
+Audit V4-4 / p1:
+Because tu_BeginCommandBuffer() emits tu_init_hw() at the start of every
+application primary command buffer, splitting blindly at fixed multiples of 256
+IBs could split inside a multi-IB command buffer or in front of a driver-inserted
+suspended dynamic-rendering command buffer (which skips tu_init_hw()), leaving
+chunk 1+ without static-register reset if another RB2 context runs between
+chunks. Track cmd_buffer->state.emitted_init_hw in tu_BeginCommandBuffer() and
+record split boundaries in submit->cmd_boundaries via tu_submit_mark_boundary()
+exclusively before primary command buffers that emitted tu_init_hw(). Fall back
+to offset + 256 only if a single unsplit span exceeds 256 IB1s.
+
 The common <= 256 IB case executes a single ioctl identically to upstream. For
-multi-chunk submissions, chunk 0 carries the input syncpoint, KGSL executes
-chunks in FIFO order on the same draw context, the last chunk carries any
-profiling buffer and supplies the final timestamp for queue->fence and output
-signal syncobjs, and mid-batch failure cleans up wait_sync and marks the device
-lost cleanly.
+multi-chunk submissions, chunk 0 carries the input syncpoint and any profiling
+buffer (so GPU trace start timestamps reflect chunk 0 rather than the final
+chunk, audit C20), KGSL executes chunks in FIFO order on the same draw context,
+the last chunk supplies the final timestamp for queue->fence and output signal
+syncobjs, and mid-batch failure cleans up wait_sync and marks the device lost
+cleanly.
 ---
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index bae6029..9748b64 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -4619,6 +4619,7 @@ tu_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+       switch (cmd_buffer->queue_family_index) {
+       case TU_QUEUE_GENERAL:
+          TU_CALLX(cmd_buffer->device, tu_init_hw)(cmd_buffer, &cmd_buffer->cs);
++         cmd_buffer->state.emitted_init_hw = true;
+          result = tu_cs_get_status(&cmd_buffer->cs);
+          if (result != VK_SUCCESS)
+             return vk_command_buffer_set_error(&cmd_buffer->vk, result);
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+index 521ef52..6742e00 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -688,6 +688,7 @@ struct tu_cmd_state
+ 
+    unsigned tile_render_pass_count;
+    bool renderpass_cb_disabled;
++   bool emitted_init_hw;
+ };
+ 
+ struct tu_vis_stream_patchpoint {
+diff --git a/src/freedreno/vulkan/tu_knl.cc b/src/freedreno/vulkan/tu_knl.cc
+index e2b0a14..2e40e7d 100644
+--- a/src/freedreno/vulkan/tu_knl.cc
++++ b/src/freedreno/vulkan/tu_knl.cc
+@@ -333,6 +333,13 @@ tu_submit_add_entries(struct tu_device *dev, void *submit,
+                                                  num_entries);
+ }
+ 
++void
++tu_submit_mark_boundary(struct tu_device *dev, void *submit)
++{
++   if (dev->instance->knl->submit_mark_boundary)
++      dev->instance->knl->submit_mark_boundary(dev, submit);
++}
++
+ void
+ tu_submit_add_bind(struct tu_device *dev,
+                    void *_submit,
+diff --git a/src/freedreno/vulkan/tu_knl.h b/src/freedreno/vulkan/tu_knl.h
+index 99049cb..e54ba00 100644
+--- a/src/freedreno/vulkan/tu_knl.h
++++ b/src/freedreno/vulkan/tu_knl.h
+@@ -167,6 +167,7 @@ struct tu_knl {
+    void (*submit_add_entries)(struct tu_device *device, void *_submit,
+                               struct tu_cs_entry *entries,
+                               unsigned num_entries);
++   void (*submit_mark_boundary)(struct tu_device *device, void *_submit);
+    void (*submit_add_bind)(struct tu_device *device,
+                            void *_submit,
+                            struct tu_sparse_vma *vma, uint64_t vma_offset,
+@@ -350,6 +351,9 @@ tu_submit_add_entries(struct tu_device *dev, void *submit,
+                       struct tu_cs_entry *entries,
+                       unsigned num_entries);
+ 
++void
++tu_submit_mark_boundary(struct tu_device *dev, void *submit);
++
+ void
+ tu_submit_add_bind(struct tu_device *device,
+                    void *_submit,
 diff --git a/src/freedreno/vulkan/tu_knl_kgsl.cc b/src/freedreno/vulkan/tu_knl_kgsl.cc
+index dcd675a..7120b73 100644
 --- a/src/freedreno/vulkan/tu_knl_kgsl.cc
 +++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
-@@ -1726,37 +1726,57 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
+@@ -1432,6 +1432,7 @@ const struct vk_sync_type vk_kgsl_sync_type = {
+ 
+ struct tu_kgsl_queue_submit {
+    struct util_dynarray commands;
++   struct util_dynarray cmd_boundaries;
+    struct util_dynarray ranges;
+    struct util_dynarray bind_cmds;
+    struct tu_sparse_vma *cur_vma;
+@@ -1453,6 +1454,7 @@ kgsl_submit_finish(struct tu_device *device,
+       static_cast<struct tu_kgsl_queue_submit *>(_submit);
+ 
+    util_dynarray_fini(&submit->commands);
++   util_dynarray_fini(&submit->cmd_boundaries);
+    util_dynarray_fini(&submit->ranges);
+    util_dynarray_fini(&submit->bind_cmds);
+    vk_free(&device->vk.alloc, submit);
+@@ -1477,6 +1479,19 @@ kgsl_submit_add_entries(struct tu_device *device, void *_submit,
+          .id = entries[i].bo->gem_handle,
+       };
+    }
++
++}
++
++static void
++kgsl_submit_mark_boundary(struct tu_device *device, void *_submit)
++{
++   struct tu_kgsl_queue_submit *submit =
++      static_cast<struct tu_kgsl_queue_submit *>(_submit);
++
++   uint32_t cur_idx = util_dynarray_num_elements(&submit->commands,
++                                                 struct kgsl_command_object);
++   if (cur_idx > 0)
++      util_dynarray_append(&submit->cmd_boundaries, cur_idx);
+ }
+ 
+ static void
+@@ -1726,37 +1741,76 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
     }
  
     if (submit->bind_cmds.size == 0) {
@@ -32,29 +145,12 @@ diff --git a/src/freedreno/vulkan/tu_knl_kgsl.cc b/src/freedreno/vulkan/tu_knl_k
 -         .numsyncs = has_sync != 0 ? 1 : 0,
 -         .context_id = queue->msm_queue_id,
 -      };
--
--      if (profiling_buffer) {
--         req.flags |= KGSL_CMDBATCH_PROFILING;
--         req.objlist = reinterpret_cast<uintptr_t>(&profile_obj);
--         req.objsize = sizeof(profile_obj);
--         req.numobjs = 1;
--      }
--
--      ret = safe_ioctl(queue->device->physical_device->local_fd,
--                       IOCTL_KGSL_GPU_COMMAND, &req);
--
--      const int error = errno;
--      /* EPROTO - Device faulted since the last check. */
--      profiling_submitted = profiling_buffer && (ret == 0 || error == EPROTO);
--      if (ret) {
--         kgsl_syncobj_destroy(&wait_sync);
--         result = vk_device_set_lost(&queue->device->vk, "submit failed: %s\n", strerror(error));
--         goto fail_submit;
--      }
--      timestamp = req.timestamp;
 +      /* KGSL can reject IOCTL_KGSL_GPU_COMMAND when a single submit carries
 +       * too many IB entries. Split large submits into sequential chunks on the
 +       * same draw context; the common <= 256 case runs a single ioctl.
++       * Prefer splitting at recorded primary command-buffer boundaries so each
++       * subsequent chunk starts with tu_init_hw() across RB2 context switches
++       * (audit V4-4).
 +       */
 +      static const uint32_t max_cmds_per_submit = 256;
 +      const struct kgsl_command_object *all_cmds =
@@ -62,13 +158,28 @@ diff --git a/src/freedreno/vulkan/tu_knl_kgsl.cc b/src/freedreno/vulkan/tu_knl_k
 +      const uint32_t total_cmds =
 +         util_dynarray_num_elements(&submit->commands,
 +                                    struct kgsl_command_object);
++      const uint32_t *bounds =
++         static_cast<const uint32_t *>(submit->cmd_boundaries.data);
++      const uint32_t num_bounds =
++         util_dynarray_num_elements(&submit->cmd_boundaries, uint32_t);
++      uint32_t bound_idx = 0;
 +
-+      for (uint32_t offset = 0; offset < total_cmds;
-+           offset += max_cmds_per_submit) {
-+         const uint32_t chunk_cmds =
-+            MIN2(total_cmds - offset, max_cmds_per_submit);
++      for (uint32_t offset = 0; offset < total_cmds; ) {
++         uint32_t next_end = MIN2(total_cmds, offset + max_cmds_per_submit);
++         if (next_end < total_cmds && num_bounds > 0) {
++            while (bound_idx < num_bounds && bounds[bound_idx] <= offset)
++               bound_idx++;
++            uint32_t best_bound = 0;
++            while (bound_idx < num_bounds &&
++                   bounds[bound_idx] <= offset + max_cmds_per_submit) {
++               best_bound = bounds[bound_idx];
++               bound_idx++;
++            }
++            if (best_bound > offset)
++               next_end = best_bound;
++         }
++         const uint32_t chunk_cmds = next_end - offset;
 +         const bool is_first = (offset == 0);
-+         const bool is_last = (offset + chunk_cmds == total_cmds);
 +
 +         struct kgsl_gpu_command req = {
 +            .flags = KGSL_CMDBATCH_SUBMIT_IB_LIST,
@@ -80,20 +191,35 @@ diff --git a/src/freedreno/vulkan/tu_knl_kgsl.cc b/src/freedreno/vulkan/tu_knl_k
 +            .numsyncs = (is_first && has_sync) ? 1u : 0u,
 +            .context_id = queue->msm_queue_id,
 +         };
-+
-+         if (is_last && profiling_buffer) {
+ 
+-      if (profiling_buffer) {
+-         req.flags |= KGSL_CMDBATCH_PROFILING;
+-         req.objlist = reinterpret_cast<uintptr_t>(&profile_obj);
+-         req.objsize = sizeof(profile_obj);
+-         req.numobjs = 1;
+-      }
++         if (is_first && profiling_buffer) {
 +            req.flags |= KGSL_CMDBATCH_PROFILING;
 +            req.objlist = reinterpret_cast<uintptr_t>(&profile_obj);
 +            req.objsize = sizeof(profile_obj);
 +            req.numobjs = 1;
 +         }
-+
+ 
+-      ret = safe_ioctl(queue->device->physical_device->local_fd,
+-                       IOCTL_KGSL_GPU_COMMAND, &req);
 +         ret = safe_ioctl(queue->device->physical_device->local_fd,
 +                          IOCTL_KGSL_GPU_COMMAND, &req);
-+
+ 
+-      const int error = errno;
+-      /* EPROTO - Device faulted since the last check. */
+-      profiling_submitted = profiling_buffer && (ret == 0 || error == EPROTO);
+-      if (ret) {
+-         kgsl_syncobj_destroy(&wait_sync);
+-         result = vk_device_set_lost(&queue->device->vk, "submit failed: %s\n", strerror(error));
+-         goto fail_submit;
 +         const int error = errno;
 +         /* EPROTO - Device faulted since the last check. */
-+         if (is_last && profiling_buffer && (ret == 0 || error == EPROTO))
++         if (is_first && profiling_buffer && (ret == 0 || error == EPROTO))
 +            profiling_submitted = true;
 +         if (ret) {
 +            kgsl_syncobj_destroy(&wait_sync);
@@ -102,7 +228,36 @@ diff --git a/src/freedreno/vulkan/tu_knl_kgsl.cc b/src/freedreno/vulkan/tu_knl_k
 +            goto fail_submit;
 +         }
 +         timestamp = req.timestamp;
-+      }
++         offset = next_end;
+       }
+-      timestamp = req.timestamp;
     } else {
        /* kgsl doesn't support multiple bind commands at once */
        uint32_t i = 0;
+@@ -2082,6 +2136,7 @@ static const struct tu_knl kgsl_knl_funcs = {
+       .submit_create = kgsl_submit_create,
+       .submit_finish = kgsl_submit_finish,
+       .submit_add_entries = kgsl_submit_add_entries,
++      .submit_mark_boundary = kgsl_submit_mark_boundary,
+       .submit_add_bind = kgsl_submit_add_bind,
+       .queue_submit = kgsl_queue_submit,
+       .queue_wait_fence = kgsl_queue_wait_fence,
+diff --git a/src/freedreno/vulkan/tu_queue.cc b/src/freedreno/vulkan/tu_queue.cc
+index 87f9195..b0b0e83 100644
+--- a/src/freedreno/vulkan/tu_queue.cc
++++ b/src/freedreno/vulkan/tu_queue.cc
+@@ -488,6 +488,14 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
+          submit_add_entries(device, submit, &dump_cmds, perf_cs_entry, 1);
+       }
+ 
++      /* Only mark a KGSL chunk-split boundary before a primary command buffer
++       * that actually emitted tu_init_hw(). Driver-inserted suspended dynamic
++       * rendering buffers skip tu_init_hw() and must not start a new chunk
++       * (audit p1).
++       */
++      if (cmd_buffer->state.emitted_init_hw && cs->entry_count > 0)
++         tu_submit_mark_boundary(device, submit);
++
+       submit_add_entries(device, submit, &dump_cmds, cs->entries,
+                          cs->entry_count);
+ 

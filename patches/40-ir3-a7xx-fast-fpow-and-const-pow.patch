@@ -1,10 +1,11 @@
 From: Turnip Duo
-Subject: nir/algebraic: strength-reduce constant pow(16/32/64) while preserving fmulz pow(0,0) safety
+Subject: nir/algebraic: strength-reduce constant pow(16/32/64) for non-negative bases while preserving fmulz pow(0,0) and negative-base NaN safety
 
 Extend nir_opt_algebraic constant-power repeated squaring (alongside existing
 2.0..8.0 rules) to 16.0, 32.0, and 64.0 (Blinn-Phong specular), matching both
-fmul and fmulz lowerings so constant pow(x, 16/32/64) compiles to 4/5/6 pure
-fmul instructions with zero SFU stalls.
+fmul and fmulz lowerings when the base is provably non-negative
+(a(is_not_negative), e.g. saturate/max(x, 0.0)). Requiring is_not_negative
+preserves NaN for pow(negative, 16/32/64) in D3D and Switch shaders (audit C13).
 
 Dynamic 32-bit pow(x, y) intentionally retains upstream fmulz lowering so
 pow(0.0, 0.0) evaluates cleanly to 1.0 (never NaN) in Switch/Maxwell and D3D
@@ -18,12 +19,12 @@ index 255ad8b..a754fef 100644
     (('fexp2(contract)', ('fmul', ('flog2', a), 5.0)), ('fmul', ('fmul', ('fmul', a, a), ('fmul', a, a)), a)),
     (('fexp2(contract)', ('fmul', ('flog2', a), 6.0)), ('fmul', ('fmul', ('fmul', a, a), ('fmul', a, a)), ('fmul', a, a))),
     (('fexp2(contract)', ('fmul', ('flog2', a), 8.0)), ('fmul', ('fmul', ('fmul', a, a), ('fmul', a, a)), ('fmul', ('fmul', a, a), ('fmul', a, a)))),
-+   (('fexp2(contract)', ('fmul', ('flog2', a), 16.0)), ('fexp2', ('fmul', ('flog2', ('fmul', a, a)), 8.0))),
-+   (('fexp2(contract)', ('fmul', ('flog2', a), 32.0)), ('fexp2', ('fmul', ('flog2', ('fmul', a, a)), 16.0))),
-+   (('fexp2(contract)', ('fmul', ('flog2', a), 64.0)), ('fexp2', ('fmul', ('flog2', ('fmul', a, a)), 32.0))),
-+   (('fexp2(contract)', ('fmulz', ('flog2', a), 16.0)), ('fexp2', ('fmul', ('flog2', ('fmul', a, a)), 8.0))),
-+   (('fexp2(contract)', ('fmulz', ('flog2', a), 32.0)), ('fexp2', ('fmul', ('flog2', ('fmul', a, a)), 16.0))),
-+   (('fexp2(contract)', ('fmulz', ('flog2', a), 64.0)), ('fexp2', ('fmul', ('flog2', ('fmul', a, a)), 32.0))),
++   (('fexp2(contract)', ('fmul', ('flog2', 'a(is_not_negative)'), 16.0)), ('fexp2', ('fmul', ('flog2', ('fmul', a, a)), 8.0))),
++   (('fexp2(contract)', ('fmul', ('flog2', 'a(is_not_negative)'), 32.0)), ('fexp2', ('fmul', ('flog2', ('fmul', a, a)), 16.0))),
++   (('fexp2(contract)', ('fmul', ('flog2', 'a(is_not_negative)'), 64.0)), ('fexp2', ('fmul', ('flog2', ('fmul', a, a)), 32.0))),
++   (('fexp2(contract)', ('fmulz', ('flog2', 'a(is_not_negative)'), 16.0)), ('fexp2', ('fmul', ('flog2', ('fmul', a, a)), 8.0))),
++   (('fexp2(contract)', ('fmulz', ('flog2', 'a(is_not_negative)'), 32.0)), ('fexp2', ('fmul', ('flog2', ('fmul', a, a)), 16.0))),
++   (('fexp2(contract)', ('fmulz', ('flog2', 'a(is_not_negative)'), 64.0)), ('fexp2', ('fmul', ('flog2', ('fmul', a, a)), 32.0))),
     (('fpow(contract)', a, 1.0), ('fcanonicalize', a)),
     (('fpow(contract)', a, 2.0), ('fmul', a, a)),
     (('~fpow', a, 3.0), ('fmul', ('fmul', a, a), a)),

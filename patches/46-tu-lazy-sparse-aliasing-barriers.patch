@@ -1,58 +1,51 @@
 From: Turnip Duo
-Subject: tu: track active sparse-aliased bindings lazily to avoid UCHE L2 cache wipes on global barriers
+Subject: tu: track live SPARSE_ALIASED resources at creation to avoid UCHE L2 cache wipes on global barriers
 
 When VkPhysicalDeviceFeatures::sparseResidencyAliased is enabled at
 vkCreateDevice() (as done unconditionally by Switch emulators such as Peanuts
 Native, Eden, and Citron), tu_barrier() and tu_subpass_barrier() previously
 passed sparse_aliasing = true to vk2tu_access() for every VkMemoryBarrier2 and
-subpass barrier even when the application has 0 MiB of sparse-aliased memory
-bound.
+subpass barrier even when the application has created zero SPARSE_ALIASED
+resources.
 
-Because sparse_aliasing downgrades all UCHE reads/writes to
-TU_ACCESS_UCHE_INCOHERENT_READ/WRITE, every global memory barrier forced an
-unconditional CP_EVENT_WRITE::CACHE_INVALIDATE (and CACHE_CLEAN on shader
-writes), wiping Adreno 722's entire UCHE L2 cache hundreds of times per frame
-(and once per tile inside GMEM render passes, e.g. 328-396 barriers/frame in
-Zelda: Breath of the Wild with 0 MiB sparse tile blocks).
-
-Track an atomic count of live SPARSE_ALIASED buffers/images that have actually
-received a non-NULL physical memory binding in queue_submit_sparse() (decremented
-on destroy). While zero, global barriers preserve normal UCHE coherency and
-avoid full L2 cache wipes; the moment any sparse-aliased resource is bound,
-incoherent UCHE flushes activate automatically. Also fix the upstream
-VK_BUFFER_CREATE_SPARSE_ALIASED_BIT flag typo on image barriers.
+Track an atomic count of live SPARSE_ALIASED buffers and images at resource
+creation (tu_CreateBuffer / tu_CreateImage) and decrement on destruction
+(tu_DestroyBuffer / tu_DestroyImage). Counting at creation rather than at
+queue_submit_sparse() guarantees that command buffers recorded before
+vkQueueBindSparse() (record -> bind -> submit) or concurrent with deferred
+sparse binds always emit incoherent UCHE cache maintenance (audit C4), while
+still avoiding full UCHE L2 cache wipes when no SPARSE_ALIASED resources exist.
+Also fix the upstream VK_BUFFER_CREATE_SPARSE_ALIASED_BIT flag typo on image
+barriers.
 ---
 diff --git a/src/freedreno/vulkan/tu_buffer.cc b/src/freedreno/vulkan/tu_buffer.cc
-index 1ff45db..07d8c0c 100644
 --- a/src/freedreno/vulkan/tu_buffer.cc
 +++ b/src/freedreno/vulkan/tu_buffer.cc
-@@ -101,6 +101,11 @@ tu_DestroyBuffer(VkDevice _device,
+@@ -78,6 +78,11 @@ tu_CreateBuffer(VkDevice _device,
+    tu_perfetto_log_create_buffer(device, buffer);
+ #endif
+ 
++   if (unlikely(buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_ALIASED_BIT)) {
++      __atomic_add_fetch(&device->sparse_aliased_count, 1u,
++                         __ATOMIC_RELEASE);
++   }
++
+    *pBuffer = tu_buffer_to_handle(buffer);
+ 
+    return VK_SUCCESS;
+@@ -98,6 +103,11 @@ tu_DestroyBuffer(VkDevice _device,
     tu_perfetto_log_destroy_buffer(device, buffer);
  #endif
  
-+   if (unlikely(buffer->sparse_aliased_bound)) {
-+      __atomic_sub_fetch(&device->sparse_aliased_bound_count, 1u,
++   if (unlikely(buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_ALIASED_BIT)) {
++      __atomic_sub_fetch(&device->sparse_aliased_count, 1u,
 +                         __ATOMIC_RELEASE);
 +   }
 +
     if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
        vk_address_binding_report(&instance->vk, &buffer->vk.base,
                                  buffer->vk.device_address, buffer->vk.size,
-diff --git a/src/freedreno/vulkan/tu_buffer.h b/src/freedreno/vulkan/tu_buffer.h
-index 84efaed..21e5237 100644
---- a/src/freedreno/vulkan/tu_buffer.h
-+++ b/src/freedreno/vulkan/tu_buffer.h
-@@ -29,6 +29,8 @@ struct tu_buffer
-       };
-       struct tu_sparse_vma vma;
-    };
-+
-+   bool sparse_aliased_bound;
- };
- 
- VK_DEFINE_NONDISP_HANDLE_CASTS(tu_buffer, vk.base, VkBuffer,
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
-index 9b6364a..f02970d 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
 @@ -7236,14 +7236,14 @@ tu_subpass_barrier(struct tu_cmd_buffer *cmd_buffer,
@@ -124,14 +117,13 @@ index 9b6364a..f02970d 100644
        else
           dst_flags |= TU_ACCESS_UCHE_READ;
 diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
-index 4449b0e..3392219 100644
 --- a/src/freedreno/vulkan/tu_device.h
 +++ b/src/freedreno/vulkan/tu_device.h
 @@ -495,6 +495,7 @@ struct tu_device
  #endif
  
     uint32_t submit_count;
-+   uint32_t sparse_aliased_bound_count;
++   uint32_t sparse_aliased_count;
  
     /* Address space and global fault count for this local_fd with DRM backend */
     uint64_t fault_count;
@@ -143,101 +135,36 @@ index 4449b0e..3392219 100644
 +tu_device_has_sparse_aliasing(const struct tu_device *device)
 +{
 +   return device->vk.enabled_features.sparseResidencyAliased &&
-+          __atomic_load_n(&device->sparse_aliased_bound_count, __ATOMIC_RELAXED) > 0;
++          __atomic_load_n(&device->sparse_aliased_count, __ATOMIC_ACQUIRE) > 0;
 +}
 +
  template <chip_range_support>
  struct TU_TESS;
  
 diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
-index c1109ca..4434ed5 100644
 --- a/src/freedreno/vulkan/tu_image.cc
 +++ b/src/freedreno/vulkan/tu_image.cc
-@@ -1122,6 +1122,11 @@ tu_DestroyImage(VkDevice _device,
+@@ -1096,6 +1096,11 @@ tu_CreateImage(VkDevice _device,
+    tu_perfetto_log_create_image(device, image);
+ #endif
+ 
++   if (unlikely(image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)) {
++      __atomic_add_fetch(&device->sparse_aliased_count, 1u,
++                         __ATOMIC_RELEASE);
++   }
++
+    *pImage = tu_image_to_handle(image);
+ 
+    return VK_SUCCESS;
+@@ -1122,6 +1127,11 @@ tu_DestroyImage(VkDevice _device,
     tu_perfetto_log_destroy_image(device, image);
  #endif
  
-+   if (unlikely(image->sparse_aliased_bound)) {
-+      __atomic_sub_fetch(&device->sparse_aliased_bound_count, 1u,
++   if (unlikely(image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)) {
++      __atomic_sub_fetch(&device->sparse_aliased_count, 1u,
 +                         __ATOMIC_RELEASE);
 +   }
 +
     if (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) {
        tu_sparse_vma_finish(device, &image->vma);
     }
-diff --git a/src/freedreno/vulkan/tu_image.h b/src/freedreno/vulkan/tu_image.h
-index 942cdfc..3a73377 100644
---- a/src/freedreno/vulkan/tu_image.h
-+++ b/src/freedreno/vulkan/tu_image.h
-@@ -49,6 +49,8 @@ struct tu_image
-     * appear on an image that reaches a render pass.
-     */
-    uint64_t id;
-+
-+   bool sparse_aliased_bound;
- };
- VK_DEFINE_NONDISP_HANDLE_CASTS(tu_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
- 
-diff --git a/src/freedreno/vulkan/tu_queue.cc b/src/freedreno/vulkan/tu_queue.cc
-index 87f9195..bc9d049 100644
---- a/src/freedreno/vulkan/tu_queue.cc
-+++ b/src/freedreno/vulkan/tu_queue.cc
-@@ -354,11 +354,19 @@ queue_submit_sparse(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
-    for (uint32_t i = 0; i < vk_submit->buffer_bind_count; i++) {
-       const VkSparseBufferMemoryBindInfo *bind = &vk_submit->buffer_binds[i];
-       VK_FROM_HANDLE(tu_buffer, buffer, bind->buffer);
-+      const bool aliased =
-+         (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_ALIASED_BIT) != 0;
- 
-       for (uint32_t j = 0; j < bind->bindCount; j++) {
-          const VkSparseMemoryBind *range = &bind->pBinds[j];
-          VK_FROM_HANDLE(tu_device_memory, mem, range->memory);
- 
-+         if (aliased && mem && !buffer->sparse_aliased_bound) {
-+            buffer->sparse_aliased_bound = true;
-+            __atomic_add_fetch(&device->sparse_aliased_bound_count, 1u,
-+                               __ATOMIC_RELEASE);
-+         }
-+
-          tu_submit_add_bind(queue->device, submit,
-                             &buffer->vma, range->resourceOffset,
-                             mem ? mem->bo : NULL,
-@@ -370,20 +378,37 @@ queue_submit_sparse(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
-    for (uint32_t i = 0; i < vk_submit->image_bind_count; i++) {
-       const VkSparseImageMemoryBindInfo *bind = &vk_submit->image_binds[i];
-       VK_FROM_HANDLE(tu_image, image, bind->image);
-+      const bool aliased =
-+         (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_ALIASED_BIT) != 0;
- 
--      for (uint32_t j = 0; j < bind->bindCount; j++)
-+      for (uint32_t j = 0; j < bind->bindCount; j++) {
-+         if (aliased && bind->pBinds[j].memory != VK_NULL_HANDLE &&
-+             !image->sparse_aliased_bound) {
-+            image->sparse_aliased_bound = true;
-+            __atomic_add_fetch(&device->sparse_aliased_bound_count, 1u,
-+                               __ATOMIC_RELEASE);
-+         }
-          tu_bind_sparse_image(device, submit, image, &bind->pBinds[j]);
-+      }
-    }
- 
-    for (uint32_t i = 0; i < vk_submit->image_opaque_bind_count; i++) {
-       const VkSparseImageOpaqueMemoryBindInfo *bind =
-          &vk_submit->image_opaque_binds[i];
-       VK_FROM_HANDLE(tu_image, image, bind->image);
-+      const bool aliased =
-+         (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_ALIASED_BIT) != 0;
- 
-       for (uint32_t j = 0; j < bind->bindCount; j++) {
-          const VkSparseMemoryBind *range = &bind->pBinds[j];
-          VK_FROM_HANDLE(tu_device_memory, mem, range->memory);
- 
-+         if (aliased && mem && !image->sparse_aliased_bound) {
-+            image->sparse_aliased_bound = true;
-+            __atomic_add_fetch(&device->sparse_aliased_bound_count, 1u,
-+                               __ATOMIC_RELEASE);
-+         }
-+
-          tu_submit_add_bind(queue->device, submit,
-                             &image->vma, range->resourceOffset,
-                             mem ? mem->bo : NULL,

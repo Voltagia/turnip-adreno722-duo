@@ -23,6 +23,7 @@ import re
 import subprocess
 import sys
 import urllib.request
+import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -264,7 +265,18 @@ def main():
     if cpu_flags and cpu_flags != "none":
         add(f"| CPU flags | `{cpu_flags}` |")
     if android.get("ANDROID_LTO"):
-        add(f"| LTO / ZSTD / PGO | LTO `{android.get('ANDROID_LTO')}`, static zstd `{android.get('ANDROID_ZSTD', '1')}`, PGO `{android.get('ANDROID_PGO', 'off')}` |")
+        pgo_mode = android.get("ANDROID_PGO", "off")
+        pgo_base = android.get("ANDROID_PGO_BASENAME", "")
+        pgo_sha = android.get("ANDROID_PGO_SHA256", "")
+        pgo_cnt = android.get("ANDROID_PGO_PROFRAW_COUNT", "")
+        if pgo_mode in ("off", "gen", ""):
+            pgo_desc = f"`{pgo_mode or 'off'}`"
+        else:
+            name = pgo_base if pgo_base and pgo_base != "none" else Path(pgo_mode).name
+            sha_short = f", sha256 `{pgo_sha[:16]}...`" if pgo_sha and pgo_sha != "none" else ""
+            cnt_note = f", {pgo_cnt} `.profraw`" if pgo_cnt and pgo_cnt not in ("0", "unknown") else ""
+            pgo_desc = f"`{name}`{sha_short}{cnt_note}"
+        add(f"| LTO / ZSTD / PGO | LTO `{android.get('ANDROID_LTO')}`, static zstd `{android.get('ANDROID_ZSTD', '1')}`, PGO {pgo_desc} |")
     if glibc:
         add(f"| glibc build host | {glibc.get('GLIBC_BUILD_HOST', '')} |")
         add(f"| glibc build requires | glibc {glibc.get('GLIBC_REQUIRED', '?')} or newer in the rootfs |")
@@ -362,6 +374,14 @@ def main():
     add("```")
     for f in files:
         add(f"{sha256(f)}  {f.name}")
+        if f.suffix == ".zip":
+            try:
+                with zipfile.ZipFile(f) as zf:
+                    if "libvulkan_freedreno.so" in zf.namelist():
+                        so_sha = hashlib.sha256(zf.read("libvulkan_freedreno.so")).hexdigest()
+                        add(f"{so_sha}  {f.name} -> libvulkan_freedreno.so")
+            except (OSError, zipfile.BadZipFile) as e:
+                log(f"could not hash inner .so from {f.name}: {e}")
     add("```")
     add("")
     add("</details>")

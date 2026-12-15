@@ -14,9 +14,10 @@ slice enabled):
 3. Add a bounded, thread-safe per-device LRU BO recycling cache (24 entries,
    48 MiB cap, 64 KiB..16 MiB unmapped non-HOST_CACHED GPU VkDeviceMemory BOs,
    exact kgsl_flags, exact size, and alignment match, strictly excluding
-   VK_EXT_map_memory_placed / HOST_CACHED / ever-mapped BOs, auto-drained on OOM
-   and device destroy), eliminating 2+ ms/image KGSL kernel page-zero + SMMU
-   mapping spikes during mid-race texture/render-target reallocation.
+   VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT (C1) / VK_EXT_map_memory_placed /
+   HOST_CACHED / ever-mapped BOs, auto-drained on OOM and device destroy),
+   cutting recycled non-zero-init VkAllocateMemory latency (measured 0.3 us
+   vs 78-1221 us cold KGSL alloc; zero-init allocations bypass the cache).
 
 Opt-outs: TU_NO_SUPERPAGES=1, TU_NO_LLC_COHERENT=1, TU_NO_BO_CACHE=1.
 ---
@@ -24,11 +25,53 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
 index 1687b15..c1dada7 100644
 --- a/src/freedreno/vulkan/tu_device.cc
 +++ b/src/freedreno/vulkan/tu_device.cc
-@@ -3860,6 +3860,14 @@ tu_AllocateMemory(VkDevice _device,
+@@ -3613,8 +3613,15 @@ static VkResult
+ tu_add_to_heap(struct tu_device *dev, struct tu_bo *bo)
+ {
+    struct tu_memory_heap *mem_heap = &dev->physical_device->heap;
+    if (!vk_memory_budget_try_add(dev->physical_device->memory_budget, 0,
+                                  bo->size, mem_heap->size)) {
++#ifdef TU_HAS_KGSL
++      /* Reclaim any cached KGSL BOs before failing with OOM (audit C16). */
++      tu_kgsl_bo_cache_drain(dev);
++      if (vk_memory_budget_try_add(dev->physical_device->memory_budget, 0,
++                                   bo->size, mem_heap->size))
++         return VK_SUCCESS;
++#endif
+       tu_bo_finish(dev, bo);
+       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                        "Out of heap memory");
+@@ -3780,7 +3790,14 @@ tu_AllocateMemory(VkDevice _device,
+    struct tu_memory_heap *mem_heap = &device->physical_device->heap;
+    uint64_t mem_heap_used =
+       vk_memory_budget_used(device->physical_device->memory_budget, 0);
+-   if (mem_heap_used > mem_heap->size)
+-      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++   if (mem_heap_used > mem_heap->size) {
++#ifdef TU_HAS_KGSL
++      tu_kgsl_bo_cache_drain(device);
++      mem_heap_used =
++         vk_memory_budget_used(device->physical_device->memory_budget, 0);
++#endif
++      if (mem_heap_used > mem_heap->size)
++         return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++   }
+ 
+    mem = static_cast<struct tu_device_memory *>(vk_device_memory_create(
+@@ -3860,6 +3877,23 @@ tu_AllocateMemory(VkDevice _device,
        VkMemoryPropertyFlags mem_property =
           device->physical_device->memory.types[pAllocateInfo->memoryTypeIndex];
  
-+      if (!(mem_property & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) &&
++      /* Never satisfy VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT from the
++       * BO recycling cache, because recycled KGSL BOs retain previous GPU
++       * contents (VK_EXT_zero_initialize_device_memory).
++       */
++      const bool zero_init =
++         flags_info &&
++         (flags_info->flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT);
++
++      if (!zero_init &&
++          !(mem_property & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) &&
 +          client_address == 0 &&
 +          !(alloc_flags & (TU_BO_ALLOC_SHAREABLE | TU_BO_ALLOC_IMPLICIT_SYNC |
 +                           TU_BO_ALLOC_REPLAYABLE | TU_BO_ALLOC_ALLOW_DUMP |
@@ -85,6 +128,15 @@ index 99049cb..013570c 100644
  #endif
  
     bool implicit_sync : 1;
+@@ -420,4 +425,8 @@ VkResult
+ tu_queue_wait_fence(struct tu_queue *queue, uint32_t fence,
+                     uint64_t timeout_ns);
+ 
++#ifdef TU_HAS_KGSL
++void tu_kgsl_bo_cache_drain(struct tu_device *dev);
++#endif
++
+ #endif /* TU_DRM_H */
 diff --git a/src/freedreno/vulkan/tu_knl_kgsl.cc b/src/freedreno/vulkan/tu_knl_kgsl.cc
 index 3cdce01..8d4328a 100644
 --- a/src/freedreno/vulkan/tu_knl_kgsl.cc
@@ -97,7 +149,7 @@ index 3cdce01..8d4328a 100644
  #include <sys/ioctl.h>
  #include <sys/mman.h>
  
-@@ -267,21 +268,48 @@ static uint32_t
+@@ -267,21 +268,54 @@ static uint32_t
  kgsl_align_flag(uint64_t align)
  {
     if (align > os_page_size) {
@@ -124,23 +176,29 @@ index 3cdce01..8d4328a 100644
     return 0;
  }
  
-+static void
-+kgsl_bo_cache_drain(struct tu_device *dev)
++void
++tu_kgsl_bo_cache_drain(struct tu_device *dev)
 +{
 +   if (!dev->kgsl_bo_cache.initialized)
 +      return;
 +
 +   struct tu_bo *to_free[TU_KGSL_BO_CACHE_MAX_BOS];
 +   uint32_t n = 0;
++   uint64_t freed_bytes = 0;
 +
 +   mtx_lock(&dev->kgsl_bo_cache.mtx);
 +   n = dev->kgsl_bo_cache.count;
 +   if (n > 0) {
 +      memcpy(to_free, dev->kgsl_bo_cache.bos, n * sizeof(struct tu_bo *));
++      freed_bytes = dev->kgsl_bo_cache.total_bytes;
 +      dev->kgsl_bo_cache.count = 0;
 +      dev->kgsl_bo_cache.total_bytes = 0;
 +   }
 +   mtx_unlock(&dev->kgsl_bo_cache.mtx);
++
++   if (freed_bytes > 0) {
++      vk_memory_budget_sub(dev->physical_device->memory_budget, 0, freed_bytes);
++   }
 +
 +   for (uint32_t i = 0; i < n; i++) {
 +      struct kgsl_gpumem_free_id req = {
@@ -223,15 +281,15 @@ index 3cdce01..8d4328a 100644
  
     /* Forcing everything in the first 4GB is overkill, but we don't have many
      * other options here since we don't control iova addresses and kgsl
-@@ -341,6 +418,80 @@ kgsl_bo_init(struct tu_device *dev,
+@@ -341,6 +418,85 @@ kgsl_bo_init(struct tu_device *dev,
     if (flags & TU_BO_ALLOC_NO_32B_ROLLOVER)
        kgsl_flags |= KGSL_MEMFLAGS_FORCE_32BIT;
  
 +   /* Bounded per-device BO recycling cache for unmapped GPU-only VkDeviceMemory
 +    * allocations (64 KiB..16 MiB, non-HOST_CACHED by caller, exact size match).
-+    * Strictly excludes HOST_CACHED / VK_EXT_map_memory_placed guest pools and
-+    * any BO that was ever CPU-mapped, while eliminating 2+ ms/image KGSL kernel
-+    * page-zero + SMMU mapping spikes during texture/render-target reallocation.
++    * Strictly excludes VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT (audit C1:
++    * TU_BO_ALLOC_CACHEABLE is withheld in tu_AllocateMemory), HOST_CACHED /
++    * VK_EXT_map_memory_placed guest pools, and any BO that was ever CPU-mapped.
 +    */
 +   const bool can_cache =
 +      !no_bo_cache &&
@@ -280,6 +338,11 @@ index 3cdce01..8d4328a 100644
 +         const uint64_t cmmapsize = cached_bo->size;
 +         const uint64_t cgpuaddr = cached_bo->iova;
 +
++         /* Remove cached bytes from budget before returning to caller, which
++          * immediately re-adds them via tu_add_to_heap() (audit C16).
++          */
++         vk_memory_budget_sub(dev->physical_device->memory_budget, 0, cmmapsize);
++
 +         *cached_bo = (struct tu_bo) {
 +            .gem_handle = cid,
 +            .size = cmmapsize,
@@ -309,7 +372,7 @@ index 3cdce01..8d4328a 100644
  
        ret = safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_GPUOBJ_ALLOC, &req);
 +      if (ret && dev->kgsl_bo_cache.initialized && dev->kgsl_bo_cache.count > 0) {
-+         kgsl_bo_cache_drain(dev);
++         tu_kgsl_bo_cache_drain(dev);
 +         ret = safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_GPUOBJ_ALLOC, &req);
 +      }
        if (ret) {
@@ -320,7 +383,7 @@ index 3cdce01..8d4328a 100644
  
        ret = safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_GPUMEM_ALLOC_ID, &req);
 +      if (ret && dev->kgsl_bo_cache.initialized && dev->kgsl_bo_cache.count > 0) {
-+         kgsl_bo_cache_drain(dev);
++         tu_kgsl_bo_cache_drain(dev);
 +         ret = safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_GPUMEM_ALLOC_ID, &req);
 +      }
        if (ret) {
@@ -357,15 +420,26 @@ index 3cdce01..8d4328a 100644
     }
  
     if (bo->shared_fd != -1)
-@@ -557,6 +726,48 @@ kgsl_bo_finish(struct tu_device *dev, struct tu_bo *bo)
+@@ -557,6 +726,65 @@ kgsl_bo_finish(struct tu_device *dev, struct tu_bo *bo)
  
     TU_RMV(bo_destroy, dev, bo);
  
++   /* Under heap pressure (>75% of device heap), skip caching and release
++    * immediately to KGSL so we never hold cached pages under memory pressure.
++    * While cached, keep the bytes accounted in VK_EXT_memory_budget (audit C16).
++    */
++   const uint64_t heap_used =
++      vk_memory_budget_used(dev->physical_device->memory_budget, 0);
++   const uint64_t heap_trim_thresh =
++      (dev->physical_device->heap.size / 4u) * 3u;
++
 +   if (bo->kgsl_cacheable && !bo->kgsl_was_mapped && dev->kgsl_bo_cache.initialized &&
 +       bo->shared_fd == -1 && !bo->never_unmap && !bo->lazy && !bo->dump &&
-+       bo->size >= (64u * 1024u) && bo->size <= (16u * 1024u * 1024u)) {
++       bo->size >= (64u * 1024u) && bo->size <= (16u * 1024u * 1024u) &&
++       heap_used + bo->size <= heap_trim_thresh) {
 +      struct tu_bo *evicted[TU_KGSL_BO_CACHE_MAX_BOS];
 +      uint32_t num_evicted = 0;
++      uint64_t evicted_bytes = 0;
 +      bool cached = false;
 +
 +      mtx_lock(&dev->kgsl_bo_cache.mtx);
@@ -374,6 +448,7 @@ index 3cdce01..8d4328a 100644
 +              dev->kgsl_bo_cache.total_bytes + bo->size > TU_KGSL_BO_CACHE_MAX_BYTES)) {
 +         struct tu_bo *old = dev->kgsl_bo_cache.bos[0];
 +         dev->kgsl_bo_cache.total_bytes -= old->size;
++         evicted_bytes += old->size;
 +         dev->kgsl_bo_cache.count--;
 +         if (dev->kgsl_bo_cache.count > 0) {
 +            memmove(&dev->kgsl_bo_cache.bos[0], &dev->kgsl_bo_cache.bos[1],
@@ -391,6 +466,9 @@ index 3cdce01..8d4328a 100644
 +      }
 +      mtx_unlock(&dev->kgsl_bo_cache.mtx);
 +
++      if (evicted_bytes > 0) {
++         vk_memory_budget_sub(dev->physical_device->memory_budget, 0, evicted_bytes);
++      }
 +      for (uint32_t i = 0; i < num_evicted; i++) {
 +         struct kgsl_gpumem_free_id free_req = {
 +            .id = evicted[i]->gem_handle,
@@ -399,8 +477,10 @@ index 3cdce01..8d4328a 100644
 +         safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_GPUMEM_FREE_ID, &free_req);
 +      }
 +
-+      if (cached)
++      if (cached) {
++         vk_memory_budget_add(dev->physical_device->memory_budget, 0, bo->size);
 +         return;
++      }
 +   }
 +
     struct kgsl_gpumem_free_id req = {
@@ -422,7 +502,7 @@ index 3cdce01..8d4328a 100644
  {
 -   /* No-op */
 +   if (dev->kgsl_bo_cache.initialized) {
-+      kgsl_bo_cache_drain(dev);
++      tu_kgsl_bo_cache_drain(dev);
 +      mtx_destroy(&dev->kgsl_bo_cache.mtx);
 +      dev->kgsl_bo_cache.initialized = false;
 +   }

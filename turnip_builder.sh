@@ -64,14 +64,21 @@ rootdir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 workdir="$rootdir/turnip_workdir"
 srcdir="$workdir/mesa"
 
+if [ -f "$rootdir/release-defaults.env" ]; then
+	# shellcheck source=release-defaults.env
+	source "$rootdir/release-defaults.env"
+fi
+
 BUILD_VERSION="${BUILD_VERSION:-}"
 MESA_REPO="${MESA_REPO:-https://gitlab.freedesktop.org/mesa/mesa}"
-MESA_REF="${MESA_REF:-main}"
+MESA_REF="${MESA_REF:-dbfb907dbf0dcc32f49434c7d4d1ba81876ad280}"
 BUILD_VARIANTS="${BUILD_VARIANTS:-all}"
 PATCH_DIR="${PATCH_DIR:-$rootdir/patches}"
 OUT_DIR="${OUT_DIR:-$rootdir/out}"
 NDK_VERSION="${NDK_VERSION:-android-ndk-r29}"
+NDK_LINUX_SHA1="${NDK_LINUX_SHA1:-87e2bb7e9be5d6a1c6cdf5ec40dd4e0c6d07c30b}"
 PATCH_ONLY="${PATCH_ONLY:-0}"
+ALLOW_FUZZ="${ALLOW_FUZZ:-0}"
 BUILD_TARGET="${BUILD_TARGET:-android}"
 GLIBC_ICD_LIBRARY_PATH="${GLIBC_ICD_LIBRARY_PATH:-/data/data/com.winlator/files/rootfs/lib/libvulkan_freedreno.so}"
 GLIBC_EXTRA_LIBS="${GLIBC_EXTRA_LIBS-libxcb-xfixes.so.0}"
@@ -103,19 +110,23 @@ ZSTD_VERSION="${ZSTD_VERSION:-1.5.7}"
 ZSTD_SHA256="eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3"
 
 # The API level the NDK compiler targets, and the one Mesa is configured for.
-sdkver="36"
-cver="36"
-platform_sdkver="36"
+# NDK r29 ships compilers up to android35; minApi reflects the actual runtime
+# symbol version floor (LIBC_R = API 30).
+ANDROID_API_TARGET="${ANDROID_API_TARGET:-35}"
+ANDROID_MIN_API="${ANDROID_MIN_API:-30}"
+sdkver="$ANDROID_API_TARGET"
+cver="$ANDROID_API_TARGET"
+platform_sdkver="$ANDROID_API_TARGET"
 
 # Libraries MojoLauncher's own Mesa build needs from the phone. The zink build
 # warns when Zink needs anything else that is not packed into the zip.
 ZINK_SYSTEM_LIBS="${ZINK_SYSTEM_LIBS-libc.so libm.so libdl.so liblog.so libz.so libsync.so libnativewindow.so libhardware.so}"
 
-# meta.json fields
-DRIVER_NAME="${DRIVER_NAME:-710 720 & 722}"
-DRIVER_DESCRIPTION="${DRIVER_DESCRIPTION:-Turnip driver for Adreno 710/720/722}"
-DRIVER_AUTHOR="${DRIVER_AUTHOR:-vauzi}"
-ZIP_PREFIX="${ZIP_PREFIX:-Turnip-710-720-722}"
+# meta.json fields (defaults come from release-defaults.env)
+DRIVER_NAME="${DRIVER_NAME:-Turnip Duo}"
+DRIVER_DESCRIPTION="${DRIVER_DESCRIPTION:-Turnip for the Retroid Pocket Duo (Adreno 722)}"
+DRIVER_AUTHOR="${DRIVER_AUTHOR:-vauzi, Duo tuning by sherft2607 & chendo24}"
+ZIP_PREFIX="${ZIP_PREFIX:-Turnip-Duo}"
 
 info(){ echo -e "${green}$*${nocolor}"; }
 warn(){
@@ -126,6 +137,17 @@ die(){
 	echo -e "${red}ERROR: $*${nocolor}" >&2
 	if [ -n "${GITHUB_ACTIONS:-}" ]; then echo "::error::$*"; fi
 	exit 1
+}
+
+compute_patches_sha256(){
+	if [ ! -d "$PATCH_DIR" ]; then
+		echo "none"
+		return
+	fi
+	(
+		cd "$PATCH_DIR"
+		find . -type f ! -name 'README.md' ! -name '*.off' | LC_ALL=C sort | xargs -r sha256sum | sha256sum | awk '{print $1}'
+	)
 }
 
 run_all(){
@@ -188,8 +210,8 @@ check_deps(){
 	[ "$missing" = "0" ] || die "please install the missing dependencies"
 
 	if [ "$PATCH_ONLY" != "1" ] && ! python3 -c "import mako" >/dev/null 2>&1; then
-		echo "Installing python Mako ..."
-		pip install mako >/dev/null || die "could not install python mako"
+		echo "Installing pinned python Mako (${PYTHON_MAKO_VERSION:-1.3.2}) ..."
+		pip install "mako==${PYTHON_MAKO_VERSION:-1.3.2}" >/dev/null || die "could not install python mako"
 	fi
 }
 
@@ -202,24 +224,121 @@ prepare_ndk(){
 			echo "Downloading $NDK_VERSION ..."
 			curl -fL --retry 3 -o "$workdir/$NDK_VERSION-linux.zip" \
 				"https://dl.google.com/android/repository/$NDK_VERSION-linux.zip"
+			if [ "$NDK_VERSION" = "android-ndk-r29" ] && [ -n "${NDK_LINUX_SHA1:-}" ]; then
+				local got_sha1
+				got_sha1="$(sha1sum "$workdir/$NDK_VERSION-linux.zip" | awk '{print $1}')"
+				[ "$got_sha1" = "$NDK_LINUX_SHA1" ] || die "$NDK_VERSION-linux.zip SHA-1 mismatch: $got_sha1 != $NDK_LINUX_SHA1"
+			fi
 			echo "Extracting $NDK_VERSION ..."
 			unzip -q "$workdir/$NDK_VERSION-linux.zip" -d "$workdir"
 			rm -f "$workdir/$NDK_VERSION-linux.zip"
 		fi
 	fi
 	ndk="$ndkroot/toolchains/llvm/prebuilt/linux-x86_64/bin"
-	cver="36"
-	[ -f "$ndk/aarch64-linux-android${cver}-clang" ] || cver="35"
-	[ -f "$ndk/aarch64-linux-android${cver}-clang" ] || cver="34"
-	[ -x "$ndk/aarch64-linux-android${cver}-clang" ] || die "NDK compiler not found in $ndk"
+	if [ "${ALLOW_UNVERIFIED_NDK:-0}" != "1" ]; then
+		local ndk_rev="unknown" clang_sha="missing" lld_sha="missing"
+		if [ -f "$ndkroot/source.properties" ]; then
+			ndk_rev="$(awk -F= '/^Pkg\.Revision/{gsub(/[[:space:]]/,"",$2); print $2}' "$ndkroot/source.properties")"
+		fi
+		[ -x "$ndk/clang" ] || die "NDK clang binary missing in $ndk"
+		[ -x "$ndk/ld.lld" ] || die "NDK ld.lld binary missing in $ndk"
+		clang_sha="$(sha256sum "$ndk/clang" | awk '{print $1}')"
+		lld_sha="$(sha256sum "$ndk/ld.lld" | awk '{print $1}')"
+		if [ -n "${NDK_EXPECTED_REVISION:-}" ] && [ "$ndk_rev" != "$NDK_EXPECTED_REVISION" ]; then
+			die "NDK revision mismatch in $ndkroot: got '$ndk_rev', expected '$NDK_EXPECTED_REVISION' (set ALLOW_UNVERIFIED_NDK=1 to override)"
+		fi
+		if [ -n "${NDK_CLANG_SHA256:-}" ] && [ "$clang_sha" != "$NDK_CLANG_SHA256" ]; then
+			die "NDK clang SHA-256 mismatch in $ndk: got $clang_sha, expected $NDK_CLANG_SHA256 (set ALLOW_UNVERIFIED_NDK=1 to override)"
+		fi
+		if [ -n "${NDK_LLD_SHA256:-}" ] && [ "$lld_sha" != "$NDK_LLD_SHA256" ]; then
+			die "NDK ld.lld SHA-256 mismatch in $ndk: got $lld_sha, expected $NDK_LLD_SHA256 (set ALLOW_UNVERIFIED_NDK=1 to override)"
+		fi
+		echo "[NDK-VERIFY] root=$ndkroot revision=$ndk_rev clang=${clang_sha:0:12}... lld=${lld_sha:0:12}..."
+	fi
+	cver="$ANDROID_API_TARGET"
+	if [ ! -x "$ndk/aarch64-linux-android${cver}-clang" ]; then
+		local orig_cver="$cver"
+		if [ -x "$ndk/aarch64-linux-android35-clang" ]; then
+			cver="35"
+		elif [ -x "$ndk/aarch64-linux-android34-clang" ]; then
+			cver="34"
+		else
+			die "NDK compiler aarch64-linux-android${orig_cver}-clang not found in $ndk"
+		fi
+		warn "NDK compiler android${orig_cver} not found in $ndk; falling back to android${cver}"
+	fi
 	sdkver="$cver"
+	platform_sdkver="$cver"
+
+	local patches_sha256
+	patches_sha256="$(compute_patches_sha256)"
+	local pgo_mode="${ANDROID_PGO:-off}" pgo_base="none" pgo_sha256="none"
+	local pgo_profraw_cnt="${ANDROID_PGO_PROFRAW_COUNT:-unknown}"
+	local pgo_mesa_ref="${ANDROID_PGO_MESA_REF:-none}"
+	local pgo_patches_sha256="${ANDROID_PGO_PATCHES_SHA256:-none}"
+	if [ "$BUILD_TARGET" = "android" ]; then
+		if [ "$pgo_mode" = "off" ] || [ -z "$pgo_mode" ]; then
+			if [ "${ALLOW_NO_PGO:-0}" != "1" ]; then
+				die "Android release builds require ANDROID_PGO (set ALLOW_NO_PGO=1 to build without PGO)"
+			fi
+			pgo_mode="off"
+			pgo_profraw_cnt="0"
+			pgo_mesa_ref="none"
+			pgo_patches_sha256="none"
+		elif [ "$pgo_mode" = "gen" ]; then
+			pgo_profraw_cnt="0"
+			pgo_mesa_ref="$MESA_REF"
+			pgo_patches_sha256="$patches_sha256"
+		else
+			if [[ "$pgo_mode" != /* ]] && [ -f "$rootdir/$pgo_mode" ]; then
+				pgo_mode="$rootdir/$pgo_mode"
+			fi
+			[ -f "$pgo_mode" ] || die "ANDROID_PGO profile not found: $pgo_mode"
+			pgo_mode="$(realpath "$pgo_mode")"
+			ANDROID_PGO="$pgo_mode"
+			pgo_base="$(basename "$pgo_mode")"
+			pgo_sha256="$(sha256sum "$pgo_mode" | awk '{print $1}')"
+			if [ -n "${ANDROID_PGO_SHA256:-}" ] && [ "$pgo_sha256" != "$ANDROID_PGO_SHA256" ]; then
+				die "ANDROID_PGO profile SHA-256 mismatch: $pgo_sha256 != $ANDROID_PGO_SHA256 ($pgo_mode)"
+			fi
+			if [ "${ALLOW_UNPINNED_PGO:-0}" != "1" ]; then
+				if [ "$pgo_mesa_ref" = "none" ] || [ -z "$pgo_mesa_ref" ]; then
+					die "ANDROID_PGO_MESA_REF must be pinned for PGO builds (set ALLOW_UNPINNED_PGO=1 to override)"
+				fi
+				if [ "$pgo_mesa_ref" != "$MESA_REF" ]; then
+					die "ANDROID_PGO_MESA_REF mismatch: profile=$pgo_mesa_ref build=$MESA_REF (re-collect PGO or set ALLOW_UNPINNED_PGO=1)"
+				fi
+				if [ "$pgo_patches_sha256" = "none" ] || [ -z "$pgo_patches_sha256" ]; then
+					die "ANDROID_PGO_PATCHES_SHA256 must be pinned for PGO builds (set ALLOW_UNPINNED_PGO=1 to override)"
+				fi
+				if [ "$pgo_patches_sha256" != "$patches_sha256" ]; then
+					die "ANDROID_PGO_PATCHES_SHA256 mismatch: profile=$pgo_patches_sha256 patches=$patches_sha256 (re-collect PGO or set ALLOW_UNPINNED_PGO=1)"
+				fi
+			fi
+			cp -f "$pgo_mode" "$OUT_DIR/$pgo_base"
+		fi
+	else
+		pgo_mode="off"
+		pgo_profraw_cnt="0"
+		pgo_mesa_ref="none"
+		pgo_patches_sha256="none"
+	fi
+
 	cat <<EOF >"$OUT_DIR/android-info.env"
 NDK_VERSION=$(basename "$ndkroot"), compiler=android${cver}
+ANDROID_API_TARGET=${cver}
+ANDROID_MIN_API=${ANDROID_MIN_API}
 ANDROID_CPU_FLAGS=${ANDROID_CPU_FLAGS:-none}
 ANDROID_LINK_FLAGS=${ANDROID_LINK_FLAGS:-none}
 ANDROID_LTO=${ANDROID_LTO:-false}
 ANDROID_ZSTD=${ANDROID_ZSTD:-1}
-ANDROID_PGO=${ANDROID_PGO:-off}
+ANDROID_PATCHES_SHA256=${patches_sha256}
+ANDROID_PGO=${pgo_mode}
+ANDROID_PGO_BASENAME=${pgo_base}
+ANDROID_PGO_SHA256=${pgo_sha256}
+ANDROID_PGO_PROFRAW_COUNT=${pgo_profraw_cnt}
+ANDROID_PGO_MESA_REF=${pgo_mesa_ref}
+ANDROID_PGO_PATCHES_SHA256=${pgo_patches_sha256}
 EOF
 }
 
@@ -308,16 +427,18 @@ apply_patch_dir(){
 		name="${f#"$PATCH_DIR"/}"
 		echo "---- Applying $name"
 		before="$(tree_state)"
+		local used_fuzz=0
 		case "$f" in
 		*.patch|*.diff)
 			if git -C "$srcdir" apply --check "$f" 2>/dev/null; then
 				git -C "$srcdir" apply "$f"
-			elif (cd "$srcdir" && patch -p1 -N --dry-run --silent < "$f" >/dev/null 2>&1); then
-				echo "git apply refused $name, applying with patch (fuzz)"
+			elif [ "$ALLOW_FUZZ" = "1" ] && (cd "$srcdir" && patch -p1 -N --dry-run --silent < "$f" >/dev/null 2>&1); then
+				warn "git apply refused $name; applying with patch (fuzz) because ALLOW_FUZZ=1"
 				(cd "$srcdir" && patch -p1 -N < "$f")
+				used_fuzz=1
 			else
 				(cd "$srcdir" && git apply --check -v "$f") || true
-				die "$name does not apply to Mesa $MESA_COMMIT"
+				die "$name does not apply cleanly to Mesa $MESA_COMMIT (set ALLOW_FUZZ=1 to permit fuzz)"
 			fi
 			;;
 		*.py)
@@ -331,19 +452,57 @@ apply_patch_dir(){
 		if [ "$(tree_state)" = "$before" ]; then
 			warn "$name made no changes (already upstream, or its anchor no longer matches)"
 			printf '%s\tno-change\n' "$name" >> "$log"
+		elif [ "$used_fuzz" = "1" ]; then
+			printf '%s\tapplied-fuzz\n' "$name" >> "$log"
 		else
 			printf '%s\tapplied\n' "$name" >> "$log"
 		fi
 	done
 }
 
+apply_checked_sed(){
+	local desc="$1" file="$2" pre_pat="$3" sed_expr="$4" post_pat="$5" mode="${6:-match}"
+	local fixlog="$OUT_DIR/android-ndk-fixes.txt"
+	[ -f "$file" ] || die "NDK fix '$desc': file missing: $file"
+	grep -Fq -- "$pre_pat" "$file" || die "NDK fix '$desc': pre-anchor not found in $file"
+	sed -i "$sed_expr" "$file"
+	if [ "$mode" = "absent" ]; then
+		! grep -Fq -- "$post_pat" "$file" || die "NDK fix '$desc': target line still present in $file"
+	else
+		grep -Fq -- "$post_pat" "$file" || die "NDK fix '$desc': post-anchor not found in $file"
+	fi
+	printf '  [NDK-FIX] %s (%s)\n' "$desc" "${file#"$srcdir"/}"
+	printf '%s\t%s\tapplied\n' "$desc" "${file#"$srcdir"/}" >> "$fixlog"
+}
+
 apply_android_ndk_fixes(){
 	info "Applying Android/NDK fixes..."
-	sed -i 's/typedef const native_handle_t\* buffer_handle_t;/typedef void* buffer_handle_t;/g' "$srcdir/include/android_stub/cutils/native_handle.h" 2>/dev/null || true
-	sed -i 's/, hnd->handle/, (void *)hnd->handle/g' "$srcdir/src/util/u_gralloc/u_gralloc_fallback.c" 2>/dev/null || true
-	sed -i -E 's/([a-z_]+)->handle->/((const native_handle_t *)\1->handle)->/g' "$srcdir/src/vulkan/runtime/vk_android.c" 2>/dev/null || true
-	sed -i 's/anb->handle->/((const native_handle_t *)anb->handle)->/g' "$srcdir/src/vulkan/runtime/vk_android.c" 2>/dev/null || true
-	sed -i "/-Werror=gnu-empty-initializer/d" "$srcdir/meson.build" 2>/dev/null || true
+	: > "$OUT_DIR/android-ndk-fixes.txt"
+	apply_checked_sed \
+		"native_handle buffer_handle_t typedef" \
+		"$srcdir/include/android_stub/cutils/native_handle.h" \
+		"typedef const native_handle_t* buffer_handle_t;" \
+		's|typedef const native_handle_t\* buffer_handle_t;|typedef void* buffer_handle_t;|g' \
+		"typedef void* buffer_handle_t;"
+	apply_checked_sed \
+		"u_gralloc_fallback handle cast" \
+		"$srcdir/src/util/u_gralloc/u_gralloc_fallback.c" \
+		", hnd->handle" \
+		's|, hnd->handle|, (void *)hnd->handle|g' \
+		", (void *)hnd->handle"
+	apply_checked_sed \
+		"vk_android anb->handle cast" \
+		"$srcdir/src/vulkan/runtime/vk_android.c" \
+		"anb->handle->" \
+		's|anb->handle->|((const native_handle_t *)anb->handle)->|g' \
+		"((const native_handle_t *)anb->handle)->"
+	apply_checked_sed \
+		"meson drop -Werror=gnu-empty-initializer" \
+		"$srcdir/meson.build" \
+		"-Werror=gnu-empty-initializer" \
+		'/-Werror=gnu-empty-initializer/d' \
+		"-Werror=gnu-empty-initializer" \
+		"absent"
 }
 
 build_variant(){
@@ -406,7 +565,9 @@ build_android_zstd(){
 	local zver="$ZSTD_VERSION"
 	local ztar="$workdir/zstd-${zver}.tar.gz"
 	local zsrc="$workdir/zstd-${zver}"
-	local stamp="$zinst/.stamp-${zver}-${cver}"
+	local flags_hash
+	flags_hash="$(printf '%s' "$ANDROID_CPU_FLAGS" | sha256sum | cut -c1-12)"
+	local stamp="$zinst/.stamp-${zver}-${cver}-${flags_hash}"
 
 	if [ -f "$zinst/lib/libzstd.a" ] && [ -f "$zinst/lib/pkgconfig/libzstd.pc" ] && [ -f "$stamp" ]; then
 		echo "Using cached static libzstd $zver ($zinst/lib/libzstd.a)"
@@ -442,7 +603,7 @@ build_android_zstd(){
 		'set -euo pipefail; src="$1"; out="$2/$(basename "$src" .c).o"; shift 2; "$@" -c "$src" -o "$out"' \
 		_ {} "$zinst/obj" "$zcc" $zflags
 
-	"$ndk/llvm-ar" rcs "$zinst/lib/libzstd.a" "$zinst"/obj/*.o
+	"$ndk/llvm-ar" rcsD "$zinst/lib/libzstd.a" "$zinst"/obj/*.o
 	cp "$zsrc/lib/zstd.h" "$zsrc/lib/zstd_errors.h" "$zinst/include/"
 	cat <<EOF >"$zinst/lib/pkgconfig/libzstd.pc"
 prefix=$zinst
@@ -514,7 +675,7 @@ EOF
 		extra_lflags="-fprofile-generate=$ANDROID_PGO_DIR/pgo_%p.profraw"
 	elif [ "$BUILD_TARGET" = "android" ] && [ "$ANDROID_PGO" != "off" ] && [ -n "$ANDROID_PGO" ]; then
 		[ -f "$ANDROID_PGO" ] || die "ANDROID_PGO profile not found: $ANDROID_PGO"
-		extra_cflags="-fprofile-use=$ANDROID_PGO -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled"
+		extra_cflags="-fprofile-use=$ANDROID_PGO"
 	fi
 
 	if [ -n "$ANDROID_CPU_FLAGS" ] || [ -n "$ANDROID_LINK_FLAGS" ] || [ -n "$extra_cflags" ] || [ -n "$extra_lflags" ]; then
@@ -599,6 +760,10 @@ compile_mesa(){
 	ninja -C "$builddir" install
 
 	[ -f "$installdir/lib/libvulkan_freedreno.so" ] || die "build failed, libvulkan_freedreno.so not found"
+	local gen_hdr
+	gen_hdr="$(find "$builddir" -name freedreno_devices.h 2>/dev/null | head -n 1 || true)"
+	[ -n "$gen_hdr" ] && [ -f "$gen_hdr" ] || die "generated freedreno_devices.h not found in $builddir"
+	cp -f "$gen_hdr" "$OUT_DIR/freedreno_devices.h"
 }
 
 compile_zink(){
@@ -739,6 +904,28 @@ package_zip(){
 	# meta.json shows "Mesa 26.3.0", not "26.3.0-devel".
 	local mesa_short="${MESA_VERSION%%-*}"
 
+	# Verify required minimum API from actual libc symbol versions in the .so.
+	local req_min_api="$ANDROID_MIN_API"
+	if [ -x "$ndk/llvm-readelf" ]; then
+		local sym_api
+		sym_api="$("$ndk/llvm-readelf" --version-info "$libdir/libvulkan_freedreno.so" 2>/dev/null | awk '
+			/Name: LIBC_V/ { if (35 > m) m = 35 }
+			/Name: LIBC_U/ { if (34 > m) m = 34 }
+			/Name: LIBC_T/ { if (33 > m) m = 33 }
+			/Name: LIBC_S/ { if (31 > m) m = 31 }
+			/Name: LIBC_R/ { if (30 > m) m = 30 }
+			/Name: LIBC_Q/ { if (29 > m) m = 29 }
+			/Name: LIBC_P/ { if (28 > m) m = 28 }
+			/Name: LIBC_O/ { if (26 > m) m = 26 }
+			/Name: LIBC_N/ { if (24 > m) m = 24 }
+			END { print (m > 0 ? m : 21) }
+		')"
+		if [ "$sym_api" -gt "$req_min_api" ]; then
+			warn "Binary requires API $sym_api from libc symbol versions (higher than ANDROID_MIN_API=$req_min_api); raising minApi to $sym_api"
+			req_min_api="$sym_api"
+		fi
+	fi
+
 	cat <<EOF >"$libdir/meta.json"
 {
   "schemaVersion": 1,
@@ -748,14 +935,29 @@ package_zip(){
   "packageVersion": "1",
   "vendor": "Mesa",
   "driverVersion": "Mesa $mesa_short Vulkan $VULKAN_VERSION",
-  "minApi": 28,
+  "minApi": $req_min_api,
   "libraryName": "libvulkan_freedreno.so"
 }
 EOF
 
 	echo "Packing $zipname ..."
-	(cd "$libdir" && zip -q -j "$OUT_DIR/$zipname" libvulkan_freedreno.so meta.json)
+	rm -f "$OUT_DIR/$zipname"
+	chmod 0755 "$libdir/libvulkan_freedreno.so"
+	chmod 0644 "$libdir/meta.json"
+	TZ=UTC touch -d "@${ZIP_MTIME:-1765670400}" "$libdir/libvulkan_freedreno.so" "$libdir/meta.json"
+	(cd "$libdir" && TZ=UTC zip -q -j -X "$OUT_DIR/$zipname" libvulkan_freedreno.so meta.json)
 	[ -f "$OUT_DIR/$zipname" ] || die "failed to pack $zipname"
+	local so_sha256 zip_sha256
+	so_sha256="$(sha256sum "$libdir/libvulkan_freedreno.so" | awk '{print $1}')"
+	zip_sha256="$(sha256sum "$OUT_DIR/$zipname" | awk '{print $1}')"
+	echo "SO_SHA256=$so_sha256  libvulkan_freedreno.so"
+	echo "ZIP_SHA256=$zip_sha256  $zipname"
+	if [ "$variant" = "base" ] && [ -f "$OUT_DIR/android-info.env" ]; then
+		cat <<EOF >>"$OUT_DIR/android-info.env"
+ANDROID_SO_SHA256=${so_sha256}
+ANDROID_ZIP_SHA256=${zip_sha256}
+EOF
+	fi
 	cat "$libdir/meta.json"
 	info "Created $OUT_DIR/$zipname"
 }
@@ -801,6 +1003,10 @@ compile_glibc(){
 	ninja -C "$builddir" install
 
 	[ -f "$installdir/lib/libvulkan_freedreno.so" ] || die "build failed, libvulkan_freedreno.so not found"
+	local gen_hdr
+	gen_hdr="$(find "$builddir" -name freedreno_devices.h 2>/dev/null | head -n 1 || true)"
+	[ -n "$gen_hdr" ] && [ -f "$gen_hdr" ] || die "generated freedreno_devices.h not found in $builddir"
+	cp -f "$gen_hdr" "$OUT_DIR/freedreno_devices.h"
 }
 
 package_tzst(){

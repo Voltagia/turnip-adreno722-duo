@@ -1,6 +1,10 @@
 /*
  * Mesa 3-D graphics library
  * SPDX-License-Identifier: MIT
+ *
+ * The AIMapper struct layout below mirrors AOSP hardware/interfaces/graphics/
+ * mapper/stable-c/include/android/hardware/graphics/mapper/IMapper.h
+ * (Copyright Android Open Source Project, Apache-2.0) solely for C ABI interop.
  */
 
 /*
@@ -22,10 +26,15 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdalign.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 #include "drm-uapi/drm_fourcc.h"
 #include "util/log.h"
@@ -252,6 +261,66 @@ drm_fourcc_logical_planes(uint32_t fourcc)
    }
 }
 
+/* PlaneLayoutComponentType.aidl */
+#define PLCT_Y  1
+#define PLCT_CB 2
+#define PLCT_CR 4
+
+struct plane_comp_summary {
+   bool has_y, has_cb, has_cr;
+   int64_t y_bits, y_inc;
+   int64_t cb_off, cr_off;
+   int64_t h_sub, v_sub;
+};
+
+static uint32_t
+infer_yuv_fourcc_from_planes(int64_t num_planes,
+                             const struct plane_comp_summary *ps)
+{
+   if (num_planes < 2 || !ps[0].has_y)
+      return 0;
+
+   /* 2-plane semi-planar YCbCr, or 4-plane QTI UBWC in either grouped
+    * [Y_data, UV_data, Y_meta, UV_meta] or interleaved [Y_data, Y_meta,
+    * UV_data, UV_meta] order.
+    */
+   int uv = -1;
+   if (num_planes == 2 && ps[1].has_cb && ps[1].has_cr)
+      uv = 1;
+   else if (num_planes == 4 && ps[1].has_cb && ps[1].has_cr)
+      uv = 1;
+   else if (num_planes == 4 && ps[2].has_cb && ps[2].has_cr)
+      uv = 2;
+
+   if (uv > 0) {
+      /* P010 stores 10-bit Y in the top 10 bits of a 16-bit container
+       * (sizeInBits == 10 && sampleIncrementInBits == 16). Requiring BOTH
+       * avoids misidentifying packed 10-bit TP10 as P010 (audit C17).
+       */
+      bool is_10bit = (ps[0].y_bits == 10 && ps[0].y_inc == 16);
+      if (ps[uv].h_sub == 2 && ps[uv].v_sub == 2) {
+         if (is_10bit)
+            return DRM_FORMAT_P010;
+         return (ps[uv].cr_off < ps[uv].cb_off) ? DRM_FORMAT_NV21 : DRM_FORMAT_NV12;
+      }
+      if (ps[uv].h_sub == 2 && ps[uv].v_sub == 1) {
+         if (is_10bit)
+            return DRM_FORMAT_P210;
+         return (ps[uv].cr_off < ps[uv].cb_off) ? DRM_FORMAT_NV61 : DRM_FORMAT_NV16;
+      }
+   }
+
+   /* 3-plane planar 4:2:0 YCbCr */
+   if (num_planes == 3 && ps[1].h_sub == 2 && ps[1].v_sub == 2) {
+      if (ps[1].has_cb && ps[2].has_cr)
+         return DRM_FORMAT_YUV420;
+      if (ps[1].has_cr && ps[2].has_cb)
+         return DRM_FORMAT_YVU420;
+   }
+
+   return 0;
+}
+
 static int
 aimapper_get_buffer_basic_info(struct u_gralloc *gralloc,
                                struct u_gralloc_buffer_handle *hnd,
@@ -271,33 +340,25 @@ aimapper_get_buffer_basic_info(struct u_gralloc *gralloc,
       return -EINVAL;
    }
 
-   /* QTI's mapper returns 0 for some buffers (observed on UBWC swapchain
-    * images) even though the query succeeds. Derive it from the HAL format
-    * instead, which is what the legacy backends always did.
-    */
-   if (fourcc == 0) {
-      int derived = get_fourcc_from_hal_format(hnd->hal_format);
-      if (derived == -1) {
-         mesa_logw("aimapper: no fourcc from mapper and none for hal_format %d",
-                   hnd->hal_format);
-         return -EINVAL;
-      }
-      fourcc = (uint32_t) derived;
-   }
-
-   out->drm_fourcc = fourcc;
-
    uint64_t modifier = 0;
    if (md_scalar(gr, hnd->handle, SMT_PIXEL_FORMAT_MODIFIER, &modifier,
                  sizeof(modifier)))
       out->modifier = modifier;
    else
-      out->modifier = DRM_FORMAT_MOD_INVALID;
+      /* Default to LINEAR rather than INVALID when the modifier query fails
+       * so Turnip does not assume tiled+UBWC on an unknown buffer (audit C17).
+       */
+      out->modifier = DRM_FORMAT_MOD_LINEAR;
+
+   uint64_t alloc_size = 0;
+   if (md_scalar(gr, hnd->handle, SMT_ALLOCATION_SIZE, &alloc_size,
+                 sizeof(alloc_size)))
+      out->alloc_size = alloc_size;
 
    /* Plane layouts: [numPlanes] then per plane [numComponents]
-    * [component: name-string, int64 offsetInBits, int64 sizeInBits] * n
-    * followed by 8 int64 plane fields, of which we want offsetInBytes and
-    * strideInBytes.
+    * [component: name-string, int64 type, int64 offsetInBits, int64 sizeInBits] * n
+    * followed by 8 int64 plane fields, of which we want offsetInBytes,
+    * sampleIncrementInBits, strideInBytes, and chroma subsampling.
     */
    int32_t need = gr->mapper->v5.getStandardMetadata(hnd->handle,
                                                      SMT_PLANE_LAYOUTS, NULL, 0);
@@ -314,6 +375,8 @@ aimapper_get_buffer_basic_info(struct u_gralloc *gralloc,
    int32_t got = 0;
    int64_t num_planes = 0;
    struct md_reader r = {NULL, NULL, false};
+   struct plane_comp_summary ps[4];
+   memset(ps, 0, sizeof(ps));
 
    buf = MALLOC(need);
    if (!buf) {
@@ -348,30 +411,86 @@ aimapper_get_buffer_basic_info(struct u_gralloc *gralloc,
       }
 
       for (int64_t j = 0; j < num_components && r.ok; j++) {
-         md_skip_str(&r);   /* component type name */
-         md_i64(&r);        /* component type value */
-         md_i64(&r);        /* offsetInBits */
-         md_i64(&r);        /* sizeInBits */
+         md_skip_str(&r);                         /* component type name */
+         int64_t ctype = md_i64(&r);              /* component type value */
+         int64_t off_bits = md_i64(&r);           /* offsetInBits */
+         int64_t sz_bits = md_i64(&r);            /* sizeInBits */
+         if (ctype == PLCT_Y && sz_bits > 0) {
+            ps[i].has_y = true;
+            ps[i].y_bits = sz_bits;
+         } else if (ctype == PLCT_CB && sz_bits > 0) {
+            ps[i].has_cb = true;
+            ps[i].cb_off = off_bits;
+         } else if (ctype == PLCT_CR && sz_bits > 0) {
+            ps[i].has_cr = true;
+            ps[i].cr_off = off_bits;
+         }
       }
 
       int64_t offset_bytes = md_i64(&r);
-      md_i64(&r);                            /* sampleIncrementInBits */
+      int64_t inc_bits = md_i64(&r);              /* sampleIncrementInBits */
       int64_t stride_bytes = md_i64(&r);
-      md_i64(&r);                            /* widthInSamples */
-      md_i64(&r);                            /* heightInSamples */
-      md_i64(&r);                            /* totalSizeInBytes */
-      md_i64(&r);                            /* horizontalSubsampling */
-      md_i64(&r);                            /* verticalSubsampling */
+      md_i64(&r);                                 /* widthInSamples */
+      md_i64(&r);                                 /* heightInSamples */
+      int64_t total_size = md_i64(&r);            /* totalSizeInBytes */
+      int64_t h_sub = md_i64(&r);                 /* horizontalSubsampling */
+      int64_t v_sub = md_i64(&r);                 /* verticalSubsampling */
 
       if (!r.ok) {
          mesa_logw("aimapper: FAIL plane %" PRId64 " field decode ran short", i);
          goto out_free;
       }
 
+      /* Validate int64 offset/stride/total_size before narrowing (audit m6 / n6). */
+      if (offset_bytes < 0 || offset_bytes > INT_MAX ||
+          stride_bytes < 0 || stride_bytes > INT_MAX ||
+          total_size < 0 ||
+          (alloc_size > 0 &&
+           ((uint64_t)offset_bytes >= alloc_size ||
+            (uint64_t)stride_bytes > alloc_size ||
+            (uint64_t)total_size > alloc_size ||
+            (uint64_t)offset_bytes > alloc_size - (uint64_t)total_size))) {
+         mesa_logw("aimapper: FAIL plane %" PRId64 " out-of-range offset=%" PRId64
+                   " stride=%" PRId64 " total_size=%" PRId64 " alloc_size=%" PRIu64,
+                   i, offset_bytes, stride_bytes, total_size, alloc_size);
+         goto out_free;
+      }
+
+      ps[i].y_inc = inc_bits;
+      ps[i].h_sub = h_sub;
+      ps[i].v_sub = v_sub;
       out->offsets[i] = (int)offset_bytes;
       out->strides[i] = (int)stride_bytes;
    }
 
+   /* QTI's mapper returns fourcc=0 for both UBWC swapchain buffers and flexible
+    * HAL_PIXEL_FORMAT_YCbCr_420_888 (0x23) buffers, and misreports 10-bit P010
+    * (0x36) as DRM_FORMAT_NV12. Infer the true YCbCr fourcc from PLANE_LAYOUTS
+    * components first, then fall back to get_fourcc_from_hal_format().
+    */
+   uint32_t inferred_yuv = infer_yuv_fourcc_from_planes(num_planes, ps);
+   if (fourcc == 0) {
+      if (inferred_yuv != 0) {
+         fourcc = inferred_yuv;
+      } else {
+         int derived = get_fourcc_from_hal_format(hnd->hal_format);
+         if (derived == -1) {
+            mesa_logw("aimapper: no fourcc from mapper and none for hal_format %d",
+                      hnd->hal_format);
+            goto out_free;
+         }
+         fourcc = (uint32_t) derived;
+      }
+   } else if (inferred_yuv != 0 && inferred_yuv != fourcc) {
+      /* Correct QTI P010-reported-as-NV12 or NV21/NV12 chroma order mismatch */
+      if ((fourcc == DRM_FORMAT_NV12 || fourcc == DRM_FORMAT_NV21) &&
+          (inferred_yuv == DRM_FORMAT_P010 || inferred_yuv == DRM_FORMAT_P210 ||
+           inferred_yuv == DRM_FORMAT_NV12 || inferred_yuv == DRM_FORMAT_NV21)) {
+         fourcc = inferred_yuv;
+      }
+   }
+
+   out->drm_fourcc = fourcc;
    out->num_planes = (int)num_planes;
 
    /* QTI's mapper describes a single-plane UBWC buffer as TWO planes with the
@@ -422,6 +541,22 @@ aimapper_get_buffer_basic_info(struct u_gralloc *gralloc,
       out->offsets[3] > 0 && out->offsets[2] > out->offsets[3] &&
       out->strides[3] < out->strides[2];
 
+   /* QTI AIMapper5 on Adreno 7xx reports NV12 UBWC in grouped order:
+    *   plane[0] = Y data  (offset=4096,  stride=256)
+    *   plane[1] = UV data (offset=73728, stride=256)
+    *   plane[2] = Y meta  (offset=0,     stride=64)
+    *   plane[3] = UV meta (offset=69632, stride=64)
+    * Collapse to the 2-plane QCOM_COMPRESSED layout Turnip expects
+    * (Y base = Y meta @ 0 with Y data stride; UV base = UV meta with UV data stride).
+    */
+   bool two_plane_ubwc_grouped =
+      logical_planes == 2 && num_planes == 4 &&
+      out->offsets[2] == 0 && out->offsets[0] > 0 &&
+      out->strides[2] < out->strides[0] &&
+      out->offsets[3] > out->offsets[0] &&
+      out->offsets[1] > out->offsets[3] &&
+      out->strides[3] < out->strides[1];
+
    if (logical_planes == 1 && (compr_says_compressed || single_plane_ubwc_sig)) {
       static int logged_ubwc;
       if (!p_atomic_xchg(&logged_ubwc, 1)) {
@@ -468,14 +603,48 @@ aimapper_get_buffer_basic_info(struct u_gralloc *gralloc,
       out->num_planes = 2;
       num_planes = 2;
       out->modifier = DRM_FORMAT_MOD_QCOM_COMPRESSED;
+   } else if (two_plane_ubwc_grouped) {
+      static int logged_yuv_ubwc_grouped;
+      if (!p_atomic_xchg(&logged_yuv_ubwc_grouped, 1)) {
+         mesa_logi("aimapper: 2-plane grouped YCbCr UBWC layout detected "
+                   "(Y meta@%d data@%d stride=%d, UV meta@%d data@%d stride=%d) - "
+                   "collapsing to 2 planes",
+                   out->offsets[2], out->offsets[0], out->strides[0],
+                   out->offsets[3], out->offsets[1], out->strides[1]);
+      }
+
+      out->offsets[0] = 0;
+      /* out->strides[0] already holds Y data stride */
+      out->offsets[1] = out->offsets[3];
+      /* out->strides[1] already holds UV data stride */
+      out->offsets[2] = 0;
+      out->strides[2] = 0;
+      out->offsets[3] = 0;
+      out->strides[3] = 0;
+      out->num_planes = 2;
+      num_planes = 2;
+      out->modifier = DRM_FORMAT_MOD_QCOM_COMPRESSED;
    } else if (logical_planes > 1 && compr_says_compressed) {
       /* Multi-plane YCbCr already reported with its logical plane count; keep
        * all planes intact and record the QCOM compressed modifier if the
-       * mapper omitted it.
+       * mapper omitted it or used QTI's downstream QCOM_DX|COMPRESSED bitmask.
        */
       if (out->modifier == DRM_FORMAT_MOD_INVALID ||
-          out->modifier == DRM_FORMAT_MOD_LINEAR)
+          out->modifier == DRM_FORMAT_MOD_LINEAR ||
+          out->modifier == DRM_FORMAT_MOD_QCOM_TILED2 ||
+          out->modifier == DRM_FORMAT_MOD_QCOM_TILED3)
          out->modifier = DRM_FORMAT_MOD_QCOM_COMPRESSED;
+   } else if ((fourcc == DRM_FORMAT_P010 || fourcc == DRM_FORMAT_P210) &&
+              num_planes == 2 && !compr_says_compressed &&
+              out->modifier == DRM_FORMAT_MOD_QCOM_TILED2) {
+      /* QTI's Android gralloc encodes linear 10-bit P010 as FOURCC='NV12' +
+       * downstream DRM_FORMAT_MOD_QCOM_DX (fourcc_mod_code(QCOM, 2), which
+       * aliases upstream DRM_FORMAT_MOD_QCOM_TILED2) with COMPRESSION=0 and
+       * 2 linear planes (verified bit-exact at 16-bit vs OEM for CPU, GPU_ONLY,
+       * and VIDEO_DECODER usages). Normalize uncompressed 2-plane P010 to
+       * LINEAR so Turnip does not treat it as tiled+UBWC.
+       */
+      out->modifier = DRM_FORMAT_MOD_LINEAR;
    }
 
    for (int64_t k = num_planes; k < 4; k++) {
@@ -483,20 +652,28 @@ aimapper_get_buffer_basic_info(struct u_gralloc *gralloc,
       out->strides[k] = 0;
    }
 
-   /* Plane layouts carry no fds. Mirror the other backends: one fd shared by
-    * every plane, or one fd per plane when the handle provides them.
+   /* Plane layouts carry no fds. Mirror upstream u_gralloc_imapper5_api.cpp:
+    * a non-zero offset for plane i>0 means plane i shares the same DMA-BUF fd
+    * as the preceding plane; only offset==0 for plane i>0 indicates a separate
+    * disjoint DMA-BUF fd. Critically, QTI gralloc always puts its private
+    * metadata buffer in handle->data[1] (numFds==2 even for contiguous NV12/
+    * NV21/P010), so blindly indexing data[i] binds the metadata fd as chroma!
     */
    if (hnd->handle->numFds == 0) {
       mesa_logw("aimapper: FAIL handle has no fds");
       goto out_free;
    }
 
-   if (hnd->handle->numFds >= num_planes) {
-      for (int64_t i = 0; i < num_planes; i++)
-         out->fds[i] = hnd->handle->data[i];
-   } else {
-      for (int64_t i = 0; i < num_planes; i++)
-         out->fds[i] = hnd->handle->data[0];
+   int fd_index = 0;
+   for (int64_t i = 0; i < num_planes; i++) {
+      if (out->offsets[i] == 0 && i > 0)
+         fd_index++;
+      if (fd_index >= hnd->handle->numFds) {
+         mesa_logw("aimapper: FAIL fd_index %d >= numFds %d",
+                   fd_index, hnd->handle->numFds);
+         goto out_free;
+      }
+      out->fds[i] = hnd->handle->data[fd_index];
    }
 
    /* vk_gralloc_to_drm_explicit_layout() derives a multi-layer image's
@@ -509,11 +686,6 @@ aimapper_get_buffer_basic_info(struct u_gralloc *gralloc,
    if (md_scalar(gr, hnd->handle, SMT_LAYER_COUNT, &layer_count,
                  sizeof(layer_count)))
       out->layer_count = layer_count;
-
-   uint64_t alloc_size = 0;
-   if (md_scalar(gr, hnd->handle, SMT_ALLOCATION_SIZE, &alloc_size,
-                 sizeof(alloc_size)))
-      out->alloc_size = alloc_size;
 
    ret = 0;
 
@@ -608,12 +780,51 @@ destroy(struct u_gralloc *gralloc)
 typedef void *(*sphal_load_fn)(const char *name, int flag);
 typedef int32_t (*load_imapper_fn)(AIMapper **outImplementation);
 
-/* The platform asks IAllocator for the mapper suffix. Binder is far too heavy a
- * dependency here, so enumerate the vendor HAL directory instead.
+static void *
+try_load_mapper_so(sphal_load_fn sphal, const char *soname,
+                   load_imapper_fn *out_load)
+{
+   void *lib = sphal(soname, RTLD_NOW);
+   if (!lib)
+      return NULL;
+
+   load_imapper_fn fn = (load_imapper_fn)dlsym(lib, "AIMapper_loadIMapper");
+   if (fn) {
+      *out_load = fn;
+      return lib;
+   }
+
+   dlclose(lib);
+   return NULL;
+}
+
+/* Prefer the platform's configured gralloc mapper suffix before falling back
+ * to scanning /vendor/lib{64,}/hw (audit C17).
  */
 static void *
 load_vendor_mapper(sphal_load_fn sphal, load_imapper_fn *out_load)
 {
+#ifdef __ANDROID__
+   char prop[PROP_VALUE_MAX] = { 0 };
+   if (__system_property_get("ro.hardware.gralloc", prop) > 0 && prop[0] != '\0') {
+      char soname[PROP_VALUE_MAX + 16];
+      snprintf(soname, sizeof(soname), "mapper.%s.so", prop);
+      void *lib = try_load_mapper_so(sphal, soname, out_load);
+      if (lib)
+         return lib;
+   }
+#endif
+
+   static const char *const preferred[] = {
+      "mapper.qti.so",
+      "mapper.minigbm_msm.so",
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(preferred); i++) {
+      void *lib = try_load_mapper_so(sphal, preferred[i], out_load);
+      if (lib)
+         return lib;
+   }
+
    static const char *const dirs[] = {"/vendor/lib64/hw", "/vendor/lib/hw"};
 
    for (unsigned d = 0; d < ARRAY_SIZE(dirs); d++) {
@@ -629,15 +840,9 @@ load_vendor_mapper(sphal_load_fn sphal, load_imapper_fn *out_load)
          if (len < 4 || strcmp(ent->d_name + len - 3, ".so") != 0)
             continue;
 
-         void *lib = sphal(ent->d_name, RTLD_NOW);
-         if (!lib)
-            continue;
-
-         load_imapper_fn fn =
-            (load_imapper_fn)dlsym(lib, "AIMapper_loadIMapper");
-         if (fn) {
+         void *lib = try_load_mapper_so(sphal, ent->d_name, out_load);
+         if (lib) {
             closedir(dir);
-            *out_load = fn;
             return lib;
          }
       }
@@ -660,29 +865,44 @@ u_gralloc_aimapper_create(void)
 
    sphal_load_fn sphal =
       (sphal_load_fn)dlsym(vndk, "android_load_sphal_library");
-   if (!sphal)
-      return NULL;
-
-   load_imapper_fn load = NULL;
-   void *lib = load_vendor_mapper(sphal, &load);
-   if (!lib)
-      return NULL;
-
-   AIMapper *mapper = NULL;
-   if (load(&mapper) != 0 || !mapper)
-      return NULL;
-
-   if (mapper->version < AIMAPPER_VERSION_5) {
-      mesa_logw("aimapper: version %u is below 5, declining", mapper->version);
+   if (!sphal) {
+      dlclose(vndk);
       return NULL;
    }
 
-   if (!mapper->v5.getStandardMetadata)
+   load_imapper_fn load = NULL;
+   void *lib = load_vendor_mapper(sphal, &load);
+   if (!lib) {
+      dlclose(vndk);
       return NULL;
+   }
+
+   AIMapper *mapper = NULL;
+   if (load(&mapper) != 0 || !mapper) {
+      dlclose(lib);
+      dlclose(vndk);
+      return NULL;
+   }
+
+   if (mapper->version < AIMAPPER_VERSION_5) {
+      mesa_logw("aimapper: version %u is below 5, declining", mapper->version);
+      dlclose(lib);
+      dlclose(vndk);
+      return NULL;
+   }
+
+   if (!mapper->v5.getStandardMetadata) {
+      dlclose(lib);
+      dlclose(vndk);
+      return NULL;
+   }
 
    struct aimapper_gralloc *gr = CALLOC_STRUCT(aimapper_gralloc);
-   if (!gr)
+   if (!gr) {
+      dlclose(lib);
+      dlclose(vndk);
       return NULL;
+   }
 
    gr->mapper_lib = lib;
    gr->mapper = mapper;

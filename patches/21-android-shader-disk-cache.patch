@@ -117,7 +117,7 @@ index 15b6a81..7aa6c5b 100644
              continue;
           }
  
-@@ -952,6 +1000,70 @@ disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job,
+@@ -952,6 +1000,75 @@ disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job,
     blob_finish(&cache_blob);
  }
  
@@ -170,16 +170,21 @@ index 15b6a81..7aa6c5b 100644
 +
 +   unsigned user_id = (unsigned)(getuid() / 100000u);
 +   struct stat st;
-+   int n = snprintf(out, out_size, "/data/user/%u/%s/cache", user_id, pkg);
-+   if (n > 0 && (size_t)n < out_size &&
-+       stat(out, &st) == 0 && S_ISDIR(st.st_mode) && access(out, W_OK | X_OK) == 0)
-+      return true;
-+
-+   if (user_id == 0) {
-+      n = snprintf(out, out_size, "/data/data/%s/cache", pkg);
++   /* Prefer code_cache/ (Android's dedicated shader/code cache dir, less
++    * aggressively pruned than cache/) and fall back to cache/ (audit C19).
++    */
++   static const char *const subdirs[] = { "code_cache", "cache" };
++   for (unsigned i = 0; i < 2; i++) {
++      int n = snprintf(out, out_size, "/data/user/%u/%s/%s", user_id, pkg, subdirs[i]);
 +      if (n > 0 && (size_t)n < out_size &&
 +          stat(out, &st) == 0 && S_ISDIR(st.st_mode) && access(out, W_OK | X_OK) == 0)
 +         return true;
++      if (user_id == 0) {
++         n = snprintf(out, out_size, "/data/data/%s/%s", pkg, subdirs[i]);
++         if (n > 0 && (size_t)n < out_size &&
++             stat(out, &st) == 0 && S_ISDIR(st.st_mode) && access(out, W_OK | X_OK) == 0)
++            return true;
++      }
 +   }
 +   return false;
 +}
@@ -243,3 +248,52 @@ index 15b6a81..7aa6c5b 100644
     bool disable_by_default = true;
  #else
     bool disable_by_default = false;
+diff --git a/src/util/mesa_cache_db.c b/src/util/mesa_cache_db.c
+--- a/src/util/mesa_cache_db.c
++++ b/src/util/mesa_cache_db.c
+@@ -12,10 +12,12 @@
+ #if DETECT_OS_WINDOWS == 0
+ 
++#include <errno.h>
+ #include <fcntl.h>
+ #include <stddef.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/file.h>
++#include <sys/stat.h>
+ #include <unistd.h>
+ 
+ #include "crc32.h"
+@@ -418,9 +420,32 @@ mesa_db_reload(struct mesa_cache_db *db)
+ static FILE *
+ mesa_db_fopen(const char *path)
+ {
+    /* The fopen("r+b") mode doesn't auto-create new file, hence we need to
+     * explicitly create the file first.
+     */
+    int fd = open(path, O_CREAT | O_CLOEXEC | O_RDWR, 0644);
++   if (fd < 0 && errno == ENOENT) {
++      /* Recreate missing part and cache parent directories if Android cleared
++       * cache/ while the process was running (audit C19).
++       */
++      char *dir = strdup(path);
++      if (dir) {
++         char *slash = strrchr(dir, '/');
++         if (slash && slash > dir) {
++            *slash = '\0';
++            if (mkdir(dir, 0755) < 0 && errno == ENOENT) {
++               char *parent = strrchr(dir, '/');
++               if (parent && parent > dir) {
++                  *parent = '\0';
++                  mkdir(dir, 0755);
++                  *parent = '/';
++               }
++               mkdir(dir, 0755);
++            }
++         }
++         free(dir);
++      }
++      fd = open(path, O_CREAT | O_CLOEXEC | O_RDWR, 0644);
++   }
+    if (fd < 0)
+       return NULL;

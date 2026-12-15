@@ -8,9 +8,28 @@ suballocators. It also evicts its cached BO whenever a single oversized
 allocation arrives.
 
 Expand the cache to a bounded 4-slot best-fit pool (capping cached BOs at
-4x default_size to bound peak memory), and rewind the active BO in place when
-all prior suballocations from it have already been freed (refcnt == 1).
+4x default_size to bound peak memory), rewind the active BO in place when
+all prior suballocations from it have already been freed (refcnt == 1), and
+explicitly zero newly suballocated vis-stream patchpoint fences in
+get_vis_stream_patchpoint_cs() so rewound/recycled BOs never carry a stale 1
+(audit C12).
 ---
+diff --git a/src/freedreno/vulkan/tu_queue.cc b/src/freedreno/vulkan/tu_queue.cc
+--- a/src/freedreno/vulkan/tu_queue.cc
++++ b/src/freedreno/vulkan/tu_queue.cc
+@@ -147,6 +147,12 @@ get_vis_stream_patchpoint_cs(struct tu_cmd_buffer *cmd,
+ 
+    mtx_unlock(&cmd->device->vis_stream_suballocator_mtx);
+ 
++   /* Recycled or rewound suballocator BOs may retain a stale 1 from an earlier
++    * finished patchpoint fence; always initialize the new fence to 0 so
++    * simultaneous-use command buffers never reuse an in-flight CS (audit C12).
++    */
++   *static_cast<uint32_t *>(tu_suballoc_bo_map(&patchpoint_cs.fence_bo)) = 0;
++
+    util_dynarray_append(&cmd->vis_stream_cs_bos, patchpoint_cs);
+ 
+    tu_cs_init_suballoc(cs, cmd->device, &patchpoint_cs.cs_bo);
 diff --git a/src/freedreno/vulkan/tu_suballoc.cc b/src/freedreno/vulkan/tu_suballoc.cc
 index 81eadc8..56d415a 100644
 --- a/src/freedreno/vulkan/tu_suballoc.cc

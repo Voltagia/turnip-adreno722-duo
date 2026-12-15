@@ -13,18 +13,28 @@ proprietary Qualcomm driver's strategy) while keeping fast early-preamble
 UBO ldc.k uploads, descriptor prefetch, and shared push-constant preambles
 intact. Set IR3_VS_PREAMBLE=1 to opt back into VS preamble hoisting.
 ---
+diff --git a/src/freedreno/ir3/ir3_compiler.h b/src/freedreno/ir3/ir3_compiler.h
+index 0000000..1111111 100644
+--- a/src/freedreno/ir3/ir3_compiler.h
++++ b/src/freedreno/ir3/ir3_compiler.h
+@@ -57,6 +57,9 @@ struct ir3_compiler_options {
+ 
+    /* If draw_id should be lowered in nir */
+    bool lower_draw_id;
++
++   /* Opt-in to uniform-math preamble hoisting on vertex shaders (IR3_VS_PREAMBLE) */
++   bool vs_preamble;
+ };
+ 
+ struct ir3_compiler {
 diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
 index 282bd3e..59d5ac3 100644
 --- a/src/freedreno/ir3/ir3_nir.c
 +++ b/src/freedreno/ir3/ir3_nir.c
-@@ -1707,8 +1707,20 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
+@@ -1707,8 +1707,16 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
      * have to lower the preamble after UBO lowering so that UBO lowering can
      * insert instructions in the preamble to push UBOs.
      */
-+   static int vs_preamble = -1;
-+   if (unlikely(vs_preamble < 0))
-+      vs_preamble = debug_get_bool_option("IR3_VS_PREAMBLE", false) ? 1 : 0;
-+
 +   /* Skip general uniform-math preamble hoisting on vertex shaders by default:
 +    * VS draws are often small-wave/high-draw-count (e.g. dynamic UBOs), where
 +    * executing uniform ALU math on a single thread in shps..shpe serializes
@@ -35,7 +45,42 @@ index 282bd3e..59d5ac3 100644
     if (so->compiler->has_preamble &&
 -       !(ir3_shader_debug & IR3_DBG_NOPREAMBLE))
 +       !(ir3_shader_debug & IR3_DBG_NOPREAMBLE) &&
-+       (so->type != MESA_SHADER_VERTEX || vs_preamble))
++       (so->type != MESA_SHADER_VERTEX || so->compiler->options.vs_preamble))
        progress |= OPT(s, ir3_nir_opt_preamble, so);
  
     if (so->compiler->info->props.load_shader_consts_via_preamble)
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index 0000000..1111111 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -106,6 +106,8 @@ tu_physical_device_compiler_options_init(struct tu_physical_device *device,
+     */
+    device->compiler_options.no_multi_pos = TU_DEBUG(NOMULTIPOS);
+    device->compiler_options.compute_round_robin = TU_DEBUG(COMPUTE_ROUND_ROBIN);
++   device->compiler_options.ir3_vs_preamble =
++      debug_get_bool_option("IR3_VS_PREAMBLE", false);
+ }
+ 
+ static int
+@@ -3081,6 +3083,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+          .shared_push_consts = !TU_DEBUG(PUSH_CONSTS_PER_STAGE),
+          .uche_trap_base = physical_device->uche_trap_base,
+          .lower_draw_id = physical_device->info->chip >= A8XX,
++         .vs_preamble = physical_device->compiler_options.ir3_vs_preamble,
+       };
+       device->compiler = ir3_compiler_create(
+          NULL, &physical_device->dev_id, physical_device->info, &ir3_options);
+diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+index 0000000..1111111 100644
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -158,7 +158,8 @@ struct tu_physical_device
+       bool allow_oob_indirect_ubo_loads : 1;
+       bool no_multi_pos : 1;
+       bool compute_round_robin : 1;
+-      uint32_t padding : 27;
++      bool ir3_vs_preamble : 1;
++      uint32_t padding : 26;
+    } compiler_options;
+ 
+    struct {

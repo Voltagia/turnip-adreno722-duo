@@ -1,40 +1,73 @@
 From: Turnip Duo
-Subject: ir3/nir: propagate nir_opt_reassociate_matrix_mul through chained matrix multiplies
+Subject: ir3/nir: propagate nir_opt_reassociate_matrix_mul pre-binning for VS to guarantee draw/binning position parity
 
 Upstream ir3_nir_lower_variant() invokes nir_opt_reassociate_matrix_mul() only
-once without DCE/CSE. On 3-matrix and 4-matrix vertex shader chains such as
-((proj * view) * model) * pos or ((proj * view * model) * bone) * pos, the
-first pass reassociates only the outermost product into (proj * view) * (model * pos)
-while leaving the dead intermediate matrix product in NIR, which blocks the
-is_used_once guard from reassociating (proj * view) * world_pos.
+once without DCE/CSE, after lower_binning() strips non-position outputs. When
+VS uniform-math preamble hoisting is disabled (Patch 26), running a chained
+reassociation loop after lower_binning() lets the binning variant (BVERT)
+reassociate an intermediate matrix shared between gl_Position and another
+varying (e.g. PV = P*V; gl_Position = (PV*M)*pos; vOther = PV*vec4(...)) into
+P*(V*(M*pos)) while the draw variant (VERT) keeps PV*(M*pos), producing
+different floating-point parenthesizations for gl_Position between visibility
+binning and drawing (audit C6).
 
-Run nir_opt_reassociate_matrix_mul() in a bounded loop (up to 4 iterations),
-executing nir_opt_dce and nir_opt_cse only when reassociation makes progress.
-This preserves zero overhead on shaders without mat4*mat4*vec4 chains while
-cutting Adreno 722 vertex shader ALU instruction counts by ~55-70% and halving
-VS compile time on chained MVP and skeletal skinning shaders.
+When !compiler->options.vs_preamble (the default), run the bounded 4-iteration
+nir_opt_reassociate_matrix_mul + DCE + CSE loop on MESA_SHADER_VERTEX inside
+ir3_nir_post_finalize() BEFORE binning strips non-position outputs, and skip
+matrix reassociation in ir3_nir_lower_variant() for that case so both VERT and
+BVERT inherit bit-identical gl_Position math. When IR3_VS_PREAMBLE=1 is set,
+keep upstream's single post-preamble pass on VS; non-VS stages retain the
+bounded 4-iteration loop.
 ---
 diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
-index 59d5ac3..59b82db 100644
 --- a/src/freedreno/ir3/ir3_nir.c
 +++ b/src/freedreno/ir3/ir3_nir.c
-@@ -1729,8 +1729,19 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
+@@ -1191,6 +1191,24 @@ ir3_nir_post_finalize(struct ir3_shader *shader)
+ 
+    struct ir3_optimize_options optimize_options = {};
+    ir3_optimize_loop(compiler, &optimize_options, s);
++
++   /* For vertex shaders with uniform-math preamble hoisting disabled (default),
++    * run chained matrix-multiply reassociation here BEFORE lower_binning()
++    * strips non-position outputs in ir3_nir_lower_variant(). Otherwise a
++    * shared matrix product (e.g. PV = P*V) drops from 2 uses to 1 in BVERT
++    * and reassociates differently from VERT, causing divergent gl_Position
++    * between binning and draw passes (audit C6).
++    */
++   if (s->info.stage == MESA_SHADER_VERTEX && !compiler->options.vs_preamble) {
++      bool reassoc_progress = false;
++      for (unsigned i = 0; i < 4 && OPT(s, nir_opt_reassociate_matrix_mul); i++) {
++         reassoc_progress = true;
++         OPT(s, nir_opt_dce);
++         OPT(s, nir_opt_cse);
++      }
++      if (reassoc_progress)
++         ir3_optimize_loop(compiler, &optimize_options, s);
++   }
+ }
+ 
+ static bool
+@@ -1729,8 +1746,23 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
     /* Do matrix reassociate after preamble, because we want uniform matrix
      * multiplies to get hoisted to preamble, which would get scattered with
      * non-uniform calculations post reassociation.
 +    *
-+    * Loop with DCE + CSE so chained matrix-vector multiplies such as
-+    * ((proj * view) * model) * pos or ((proj * view * model) * bone) * pos
-+    * fully reassociate to proj * (view * (model * pos)). Each pass turns one
-+    * mat4*mat4 into a mat4*vec4; DCE drops the dead intermediate matrix so the
-+    * upstream product's is_used_once guard unlocks on the next iteration, and
-+    * CSE deduplicates the newly formed mat4*vec4 across the four rows.
++    * For VS with !vs_preamble, reassociation already ran pre-binning in
++    * ir3_nir_post_finalize() so VERT and BVERT share identical gl_Position.
++    * For VS with IR3_VS_PREAMBLE=1, keep upstream's single post-preamble pass.
++    * For non-VS stages, loop up to 4 times with DCE + CSE for chained chains.
      */
 -   progress |= OPT(s, nir_opt_reassociate_matrix_mul);
-+   for (unsigned i = 0; i < 4 && OPT(s, nir_opt_reassociate_matrix_mul); i++) {
-+      progress = true;
-+      OPT(s, nir_opt_dce);
-+      OPT(s, nir_opt_cse);
++   if (so->type == MESA_SHADER_VERTEX && !so->compiler->options.vs_preamble) {
++      /* Already reassociated before lower_binning() in ir3_nir_post_finalize(). */
++   } else if (so->type == MESA_SHADER_VERTEX) {
++      progress |= OPT(s, nir_opt_reassociate_matrix_mul);
++   } else {
++      for (unsigned i = 0; i < 4 && OPT(s, nir_opt_reassociate_matrix_mul); i++) {
++         progress = true;
++         OPT(s, nir_opt_dce);
++         OPT(s, nir_opt_cse);
++      }
 +   }
  
     /* TODO: ldg.k might also work on a6xx */

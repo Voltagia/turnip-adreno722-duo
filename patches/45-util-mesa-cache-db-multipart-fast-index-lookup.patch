@@ -91,10 +91,10 @@ index f6097d8..ae89f09 100644
  mesa_cache_db_entry_write(struct mesa_cache_db *db,
                            const uint8_t *cache_key_160bit,
 diff --git a/src/util/mesa_cache_db_multipart.c b/src/util/mesa_cache_db_multipart.c
-index d6cc5ab..4b1b75d 100644
+index d6cc5ab..abc98e2 100644
 --- a/src/util/mesa_cache_db_multipart.c
 +++ b/src/util/mesa_cache_db_multipart.c
-@@ -4,13 +4,24 @@
+@@ -4,13 +4,121 @@
   * SPDX-License-Identifier: MIT
   */
  
@@ -115,12 +115,109 @@ index d6cc5ab..4b1b75d 100644
 +#include <sys/file.h>
 +#include <sys/mman.h>
 +#include <unistd.h>
++
++/* Map (or remap after ENOENT cache-dir wipe recovery, audit m4) the shared
++ * 4 KiB cross-process generation page. Previously mapped pages are retired
++ * onto db->retired_gen_pages and unmapped only in close() so lock-free
++ * readers can never dereference an unmapped page.
++ * Caller must hold db->lock (or be inside open()).
++ */
++static bool
++mesa_cache_db_multipart_map_gen_page_locked(struct mesa_cache_db_multipart *db)
++{
++   bool mapped_ok = false;
++   if (db->num_parts > MESA_CACHE_DB_MAX_GEN_PARTS)
++      return false;
++
++   char *gen_path = NULL;
++   if (asprintf(&gen_path, "%s/mesa_cache_gen", db->cache_path) == -1)
++      return false;
++
++   int fd = open(gen_path, O_CREAT | O_CLOEXEC | O_RDWR, 0644);
++   if (fd >= 0) {
++      struct stat st;
++      int flk;
++      do {
++         flk = flock(fd, LOCK_EX);
++      } while (flk < 0 && errno == EINTR);
++
++      if (flk == 0) {
++         if (fstat(fd, &st) == 0 &&
++             st.st_size < (off_t)sizeof(struct mesa_cache_db_gen_page)) {
++            static const uint8_t zero_page[sizeof(struct mesa_cache_db_gen_page)];
++            ssize_t written = pwrite(fd, zero_page, sizeof(zero_page), 0);
++            (void)written;
++         }
++         do {
++            flk = flock(fd, LOCK_UN);
++         } while (flk < 0 && errno == EINTR);
++      }
++
++      if (fstat(fd, &st) == 0 &&
++          st.st_size >= (off_t)sizeof(struct mesa_cache_db_gen_page)) {
++         if (!db->seen_part_gen)
++            db->seen_part_gen = calloc(db->num_parts, sizeof(uint64_t));
++         if (!db->part_fail_count)
++            db->part_fail_count = calloc(db->num_parts, sizeof(uint8_t));
++
++         if (db->seen_part_gen && db->part_fail_count) {
++            void *mapped = mmap(NULL, sizeof(struct mesa_cache_db_gen_page),
++                                PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++            if (mapped != MAP_FAILED) {
++               struct mesa_cache_db_gen_page *old_page =
++                  __atomic_load_n(&db->gen_page, __ATOMIC_RELAXED);
++               if (old_page) {
++                  struct mesa_cache_db_retired_gen_page *node =
++                     malloc(sizeof(*node));
++                  if (node) {
++                     node->page = old_page;
++                     node->next = db->retired_gen_pages;
++                     db->retired_gen_pages = node;
++                  }
++               }
++
++               memset(db->seen_part_gen, 0, db->num_parts * sizeof(uint64_t));
++               memset(db->part_fail_count, 0, db->num_parts * sizeof(uint8_t));
++               db->gen_dev = st.st_dev;
++               db->gen_ino = st.st_ino;
++               __atomic_store_n(&db->seen_global_gen, 0, __ATOMIC_RELEASE);
++               __atomic_store_n(&db->synced_once, false, __ATOMIC_RELEASE);
++               __atomic_store_n(&db->gen_page,
++                                (struct mesa_cache_db_gen_page *)mapped,
++                                __ATOMIC_RELEASE);
++               mapped_ok = true;
++            }
++         }
++      }
++      close(fd);
++   }
++   free(gen_path);
++   return mapped_ok;
++}
++
++static void
++mesa_cache_db_multipart_retire_parts_locked(struct mesa_cache_db_multipart *db)
++{
++   for (unsigned int i = 0; i < db->num_parts; i++) {
++      struct mesa_cache_db *old_part =
++         __atomic_load_n(&db->parts[i], __ATOMIC_RELAXED);
++      if (!old_part)
++         continue;
++      __atomic_store_n(&db->parts[i], NULL, __ATOMIC_RELEASE);
++      struct mesa_cache_db_retired_part *node = malloc(sizeof(*node));
++      if (node) {
++         node->part = old_part;
++         node->next = db->retired_parts;
++         db->retired_parts = node;
++      }
++   }
++}
 +#endif
 +
  bool
  mesa_cache_db_multipart_open(struct mesa_cache_db_multipart *db,
                               const char *cache_path)
-@@ -18,14 +29,70 @@ mesa_cache_db_multipart_open(struct mesa_cache_db_multipart *db,
+@@ -18,37 +126,71 @@ mesa_cache_db_multipart_open(struct mesa_cache_db_multipart *db,
  #if DETECT_OS_WINDOWS
     return false;
  #else
@@ -134,8 +231,13 @@ index d6cc5ab..4b1b75d 100644
        return false;
  
 +   db->gen_page = NULL;
++   db->retired_gen_pages = NULL;
++   db->retired_parts = NULL;
 +   db->seen_part_gen = NULL;
++   db->part_fail_count = NULL;
 +   db->seen_global_gen = 0;
++   db->gen_dev = 0;
++   db->gen_ino = 0;
 +   db->synced_once = false;
 +   db->wiped_legacy = false;
 +
@@ -145,53 +247,70 @@ index d6cc5ab..4b1b75d 100644
 +    * satisfied purely from each partition's in-memory index_db with zero
 +    * syscalls while staying immediately coherent across instances/processes.
 +    */
-+   if (db->num_parts <= MESA_CACHE_DB_MAX_GEN_PARTS) {
-+      char *gen_path = NULL;
-+      if (asprintf(&gen_path, "%s/mesa_cache_gen", cache_path) != -1) {
-+         int fd = open(gen_path, O_CREAT | O_CLOEXEC | O_RDWR, 0644);
-+         if (fd >= 0) {
-+            struct stat st;
-+            int flk;
-+            do {
-+               flk = flock(fd, LOCK_EX);
-+            } while (flk < 0 && errno == EINTR);
-+
-+            if (flk == 0) {
-+               if (fstat(fd, &st) == 0 &&
-+                   st.st_size < (off_t)sizeof(struct mesa_cache_db_gen_page)) {
-+                  static const uint8_t zero_page[sizeof(struct mesa_cache_db_gen_page)];
-+                  ssize_t written = pwrite(fd, zero_page, sizeof(zero_page), 0);
-+                  (void)written;
-+               }
-+               do {
-+                  flk = flock(fd, LOCK_UN);
-+               } while (flk < 0 && errno == EINTR);
-+            }
-+
-+            if (fstat(fd, &st) == 0 &&
-+                st.st_size >= (off_t)sizeof(struct mesa_cache_db_gen_page)) {
-+               uint64_t *seen = calloc(db->num_parts, sizeof(uint64_t));
-+               if (seen) {
-+                  void *mapped = mmap(NULL, sizeof(struct mesa_cache_db_gen_page),
-+                                      PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-+                  if (mapped != MAP_FAILED) {
-+                     db->gen_page = mapped;
-+                     db->seen_part_gen = seen;
-+                  } else {
-+                     free(seen);
-+                  }
-+               }
-+            }
-+            close(fd);
-+         }
-+         free(gen_path);
-+      }
-+   }
++   mesa_cache_db_multipart_map_gen_page_locked(db);
 +
     return true;
  #endif
  }
-@@ -66,12 +133,13 @@ mesa_cache_db_multipart_init_part_locked(struct mesa_cache_db_multipart *db,
+ 
+-static bool
++static struct mesa_cache_db *
+ mesa_cache_db_multipart_init_part_locked(struct mesa_cache_db_multipart *db,
+                                          unsigned int part)
+ {
+ #if DETECT_OS_WINDOWS
+-   return false;
++   return NULL;
+ #else
+-   struct mesa_cache_db *db_part;
+-   bool db_opened = false;
++   struct mesa_cache_db *db_part =
++      __atomic_load_n(&db->parts[part], __ATOMIC_RELAXED);
+    char *part_path = NULL;
+ 
+-   if (db->parts[part])
+-      return true;
++   if (db_part)
++      return db_part;
+ 
+    if (asprintf(&part_path, "%s/part%u", db->cache_path, part) == -1)
+-      return false;
+-
+-   if (mkdir(part_path, 0755) == -1 && errno != EEXIST)
+-      goto free_path;
++      return NULL;
++
++   if (mkdir(part_path, 0755) == -1 && errno != EEXIST) {
++      /* Recover if Android cleared the parent cache dir while running (C19/m4):
++       * recreate cache_path, remap mesa_cache_gen first, and retire open handles
++       * to deleted pre-wipe parts only after remap succeeds (audit n1).
++       */
++      if (errno == ENOENT) {
++         mkdir(db->cache_path, 0755);
++         if (mkdir(part_path, 0755) == -1 && errno != EEXIST)
++            goto free_path;
++         if (db->num_parts > MESA_CACHE_DB_MAX_GEN_PARTS ||
++             mesa_cache_db_multipart_map_gen_page_locked(db))
++            mesa_cache_db_multipart_retire_parts_locked(db);
++      } else {
++         goto free_path;
++      }
++   }
+ 
+    db_part = calloc(1, sizeof(*db_part));
+    if (!db_part)
+@@ -57,55 +199,289 @@ mesa_cache_db_multipart_init_part_locked(struct mesa_cache_db_multipart *db,
+    /* DB opening may fail only in a case of a severe problem,
+     * like IO error.
+     */
+-   db_opened = mesa_cache_db_open(db_part, part_path);
+-   if (!db_opened) {
++   if (!mesa_cache_db_open(db_part, part_path)) {
+       free(db_part);
++      db_part = NULL;
+       goto free_path;
+    }
+ 
     if (db->max_cache_size)
        mesa_cache_db_set_size_limit(db_part, db->max_cache_size / db->num_parts);
  
@@ -206,34 +325,57 @@ index d6cc5ab..4b1b75d 100644
 +   }
  
 -   db->parts[part] = db_part;
++   /* Reset any prior sync-failure cap once the part opens cleanly (audit n2). */
++   if (db->part_fail_count)
++      db->part_fail_count[part] = 0;
 +   __atomic_store_n(&db->parts[part], db_part, __ATOMIC_RELEASE);
  
  free_path:
     free(part_path);
-@@ -86,7 +154,7 @@ mesa_cache_db_multipart_init_part(struct mesa_cache_db_multipart *db,
- {
-    bool ret;
  
--   if (db->parts[part])
-+   if (__atomic_load_n(&db->parts[part], __ATOMIC_ACQUIRE))
-       return true;
- 
-    simple_mtx_lock(&db->lock);
-@@ -96,6 +164,101 @@ mesa_cache_db_multipart_init_part(struct mesa_cache_db_multipart *db,
-    return ret;
+-   return db_opened;
++   return db_part;
+ #endif
  }
  
+-static bool
++/* Return the opened part pointer directly (loaded once with acquire semantics
++ * or returned from init_part_locked) so callers never re-read db->parts[part]
++ * unlocked after a concurrent retire_parts_locked() stores NULL (audit V4-2).
++ */
++static struct mesa_cache_db *
+ mesa_cache_db_multipart_init_part(struct mesa_cache_db_multipart *db,
+                                   unsigned int part)
+ {
+-   bool ret;
++   struct mesa_cache_db *p =
++      __atomic_load_n(&db->parts[part], __ATOMIC_ACQUIRE);
++   if (p)
++      return p;
++
++   simple_mtx_lock(&db->lock);
++   p = mesa_cache_db_multipart_init_part_locked(db, part);
++   simple_mtx_unlock(&db->lock);
++
++   return p;
++}
++
 +#if DETECT_OS_WINDOWS == 0
 +static void
 +mesa_cache_db_multipart_sync_locked(struct mesa_cache_db_multipart *db)
 +{
-+   struct mesa_cache_db_gen_page *gen = db->gen_page;
-+   uint64_t cur_gg = __atomic_load_n(&gen->global_gen, __ATOMIC_ACQUIRE);
-+
-+   if (db->synced_once && cur_gg == db->seen_global_gen)
++   struct mesa_cache_db_gen_page *gen =
++      __atomic_load_n(&db->gen_page, __ATOMIC_ACQUIRE);
++   if (!gen)
 +      return;
 +
-+   if (!db->synced_once) {
++   uint64_t cur_gg = __atomic_load_n(&gen->global_gen, __ATOMIC_ACQUIRE);
++
++   if (__atomic_load_n(&db->synced_once, __ATOMIC_RELAXED) &&
++       cur_gg == __atomic_load_n(&db->seen_global_gen, __ATOMIC_RELAXED))
++      return;
++
++   if (!__atomic_load_n(&db->synced_once, __ATOMIC_RELAXED)) {
 +      /* Snapshot per-part generations before scanning existing directories so
 +       * any concurrent write during startup is detected on the next lookup.
 +       */
@@ -245,6 +387,7 @@ index d6cc5ab..4b1b75d 100644
 +       */
 +      DIR *dir = opendir(db->cache_path);
 +      if (dir) {
++         bool all_ok = true;
 +         struct dirent *ent;
 +         while ((ent = readdir(dir)) != NULL) {
 +            if (strncmp(ent->d_name, "part", 4) != 0 || ent->d_name[4] == '\0')
@@ -255,41 +398,94 @@ index d6cc5ab..4b1b75d 100644
 +            if (*end != '\0' || part >= db->num_parts)
 +               continue;
 +
-+            if (!db->parts[part])
-+               mesa_cache_db_multipart_init_part_locked(db, (unsigned int)part);
-+            else
-+               mesa_cache_db_sync_index(db->parts[part]);
++            if (db->part_fail_count[part] >= MESA_CACHE_DB_MAX_SYNC_RETRIES)
++               continue;
++
++            struct mesa_cache_db *p =
++               __atomic_load_n(&db->parts[part], __ATOMIC_RELAXED);
++            if (p && !p->alive) {
++               db->part_fail_count[part] = MESA_CACHE_DB_MAX_SYNC_RETRIES;
++               continue;
++            }
++
++            bool ok = !p
++               ? (mesa_cache_db_multipart_init_part_locked(db, (unsigned int)part) != NULL)
++               : mesa_cache_db_sync_index(p);
++            if (ok) {
++               db->part_fail_count[part] = 0;
++            } else {
++               /* Terminal failure (!alive) or retry budget exhausted (audit m3):
++                * stop retrying permanently so a dead part never pins global_gen.
++                */
++               p = __atomic_load_n(&db->parts[part], __ATOMIC_RELAXED);
++               if (p && !p->alive) {
++                  db->part_fail_count[part] = MESA_CACHE_DB_MAX_SYNC_RETRIES;
++               } else if (++db->part_fail_count[part] < MESA_CACHE_DB_MAX_SYNC_RETRIES) {
++                  /* Transient failure: retry on next lookup (audit C18). */
++                  db->seen_part_gen[part] = 0;
++                  all_ok = false;
++               }
++            }
 +         }
 +         closedir(dir);
 +
-+         __atomic_store_n(&db->seen_global_gen, cur_gg, __ATOMIC_RELEASE);
++         if (all_ok)
++            __atomic_store_n(&db->seen_global_gen, cur_gg, __ATOMIC_RELEASE);
 +         __atomic_store_n(&db->synced_once, true, __ATOMIC_RELEASE);
 +      }
 +      return;
 +   }
 +
-+   /* Incremental sync: only reload partitions actually modified externally. */
++   /* Incremental sync: only reload partitions actually modified externally,
++    * advancing seen_part_gen / seen_global_gen on success or after a part is
++    * marked terminally dead / exhausts its bounded retry budget (C18 / m3).
++    */
++   bool all_ok = true;
 +   for (unsigned int i = 0; i < db->num_parts; i++) {
 +      uint64_t pg = __atomic_load_n(&gen->part_gen[i], __ATOMIC_ACQUIRE);
 +      if (pg == db->seen_part_gen[i])
 +         continue;
 +
-+      if (!db->parts[i])
-+         mesa_cache_db_multipart_init_part_locked(db, i);
-+      else
-+         mesa_cache_db_sync_index(db->parts[i]);
++      if (db->part_fail_count[i] >= MESA_CACHE_DB_MAX_SYNC_RETRIES) {
++         db->seen_part_gen[i] = pg;
++         continue;
++      }
 +
-+      db->seen_part_gen[i] = pg;
++      struct mesa_cache_db *p = __atomic_load_n(&db->parts[i], __ATOMIC_RELAXED);
++      if (p && !p->alive) {
++         db->part_fail_count[i] = MESA_CACHE_DB_MAX_SYNC_RETRIES;
++         db->seen_part_gen[i] = pg;
++         continue;
++      }
++
++      bool ok = !p
++         ? (mesa_cache_db_multipart_init_part_locked(db, i) != NULL)
++         : mesa_cache_db_sync_index(p);
++      if (ok) {
++         db->part_fail_count[i] = 0;
++         db->seen_part_gen[i] = pg;
++      } else {
++         p = __atomic_load_n(&db->parts[i], __ATOMIC_RELAXED);
++         if ((p && !p->alive) ||
++             ++db->part_fail_count[i] >= MESA_CACHE_DB_MAX_SYNC_RETRIES) {
++            db->part_fail_count[i] = MESA_CACHE_DB_MAX_SYNC_RETRIES;
++            db->seen_part_gen[i] = pg;
++         } else {
++            all_ok = false;
++         }
++      }
 +   }
 +
-+   __atomic_store_n(&db->seen_global_gen, cur_gg, __ATOMIC_RELEASE);
++   if (all_ok)
++      __atomic_store_n(&db->seen_global_gen, cur_gg, __ATOMIC_RELEASE);
 +}
 +
 +static void
-+mesa_cache_db_multipart_ensure_synced(struct mesa_cache_db_multipart *db)
++mesa_cache_db_multipart_ensure_synced(struct mesa_cache_db_multipart *db,
++                                      struct mesa_cache_db_gen_page *gen)
 +{
 +   if (__atomic_load_n(&db->synced_once, __ATOMIC_ACQUIRE) &&
-+       __atomic_load_n(&db->gen_page->global_gen, __ATOMIC_ACQUIRE) ==
++       __atomic_load_n(&gen->global_gen, __ATOMIC_ACQUIRE) ==
 +       __atomic_load_n(&db->seen_global_gen, __ATOMIC_ACQUIRE))
 +      return;
 +
@@ -302,41 +498,116 @@ index d6cc5ab..4b1b75d 100644
 +mesa_cache_db_multipart_notify_modified(struct mesa_cache_db_multipart *db,
 +                                        unsigned int part)
 +{
-+   if (!db->gen_page || part >= MESA_CACHE_DB_MAX_GEN_PARTS)
++   struct mesa_cache_db_gen_page *gen =
++      __atomic_load_n(&db->gen_page, __ATOMIC_ACQUIRE);
++   if (!gen || part >= MESA_CACHE_DB_MAX_GEN_PARTS)
 +      return;
-+
-+   uint64_t new_pg = __atomic_add_fetch(&db->gen_page->part_gen[part], 1, __ATOMIC_ACQ_REL);
-+   uint64_t new_gg = __atomic_add_fetch(&db->gen_page->global_gen, 1, __ATOMIC_ACQ_REL);
-+
-+   simple_mtx_lock(&db->lock);
-+   if (db->synced_once && db->seen_part_gen[part] + 1 == new_pg) {
+ 
+-   if (db->parts[part])
+-      return true;
++   uint64_t new_pg = __atomic_add_fetch(&gen->part_gen[part], 1, __ATOMIC_ACQ_REL);
++   uint64_t new_gg = __atomic_add_fetch(&gen->global_gen, 1, __ATOMIC_ACQ_REL);
+ 
+    simple_mtx_lock(&db->lock);
+-   ret = mesa_cache_db_multipart_init_part_locked(db, part);
++   /* Re-check gen_page matches in case a concurrent ENOENT remap swapped it. */
++   if (__atomic_load_n(&db->gen_page, __ATOMIC_RELAXED) == gen &&
++       __atomic_load_n(&db->synced_once, __ATOMIC_RELAXED) &&
++       db->seen_part_gen[part] + 1 == new_pg) {
 +      db->seen_part_gen[part] = new_pg;
-+      if (db->seen_global_gen + 1 == new_gg)
++      if (__atomic_load_n(&db->seen_global_gen, __ATOMIC_RELAXED) + 1 == new_gg)
 +         __atomic_store_n(&db->seen_global_gen, new_gg, __ATOMIC_RELEASE);
 +   }
-+   simple_mtx_unlock(&db->lock);
+    simple_mtx_unlock(&db->lock);
 +}
-+#endif
++static void
++mesa_cache_db_multipart_check_wipe_on_write(struct mesa_cache_db_multipart *db)
++{
++   struct mesa_cache_db_gen_page *gen =
++      __atomic_load_n(&db->gen_page, __ATOMIC_ACQUIRE);
++   if (!gen)
++      return;
+ 
+-   return ret;
++   char *gen_path = NULL;
++   if (asprintf(&gen_path, "%s/mesa_cache_gen", db->cache_path) == -1)
++      return;
 +
++   struct stat st;
++   bool need_recover = (stat(gen_path, &st) != 0) ||
++                       (st.st_dev != db->gen_dev) ||
++                       (st.st_ino != db->gen_ino);
++   free(gen_path);
++
++   if (!need_recover)
++      return;
++
++   simple_mtx_lock(&db->lock);
++   /* Re-check under lock so only one thread retires & remaps after a wipe. */
++   if (asprintf(&gen_path, "%s/mesa_cache_gen", db->cache_path) != -1) {
++      need_recover = (stat(gen_path, &st) != 0) ||
++                     (st.st_dev != db->gen_dev) ||
++                     (st.st_ino != db->gen_ino);
++      free(gen_path);
++      if (need_recover) {
++         mkdir(db->cache_path, 0755);
++         /* Remap first; retire existing parts only if remap succeeds so a
++          * persistent remap failure cannot grow retired_parts unboundedly (n1).
++          */
++         if (mesa_cache_db_multipart_map_gen_page_locked(db))
++            mesa_cache_db_multipart_retire_parts_locked(db);
++      }
++   }
++   simple_mtx_unlock(&db->lock);
+ }
++#endif
+ 
  void
  mesa_cache_db_multipart_close(struct mesa_cache_db_multipart *db)
  {
-@@ -106,6 +269,14 @@ mesa_cache_db_multipart_close(struct mesa_cache_db_multipart *db)
+-   while (db->num_parts--) {
+-      if (db->parts[db->num_parts]) {
+-         mesa_cache_db_close(db->parts[db->num_parts]);
+-         free(db->parts[db->num_parts]);
++   for (unsigned int part = 0; part < db->num_parts; part++) {
++      if (db->parts[part]) {
++         mesa_cache_db_close(db->parts[part]);
++         free(db->parts[part]);
        }
     }
  
 +#if DETECT_OS_WINDOWS == 0
++   struct mesa_cache_db_retired_part *rp = db->retired_parts;
++   while (rp) {
++      struct mesa_cache_db_retired_part *next = rp->next;
++      mesa_cache_db_close(rp->part);
++      free(rp->part);
++      free(rp);
++      rp = next;
++   }
++   db->retired_parts = NULL;
++
 +   if (db->gen_page) {
 +      munmap(db->gen_page, sizeof(struct mesa_cache_db_gen_page));
 +      db->gen_page = NULL;
 +   }
++
++   struct mesa_cache_db_retired_gen_page *rg = db->retired_gen_pages;
++   while (rg) {
++      struct mesa_cache_db_retired_gen_page *next = rg->next;
++      munmap(rg->page, sizeof(struct mesa_cache_db_gen_page));
++      free(rg);
++      rg = next;
++   }
++   db->retired_gen_pages = NULL;
 +#endif
 +
 +   free(db->seen_part_gen);
++   free(db->part_fail_count);
     free(db->parts);
     simple_mtx_destroy(&db->lock);
  }
-@@ -114,6 +285,7 @@ void
+@@ -114,6 +490,7 @@ void
  mesa_cache_db_multipart_set_size_limit(struct mesa_cache_db_multipart *db,
                                         uint64_t max_cache_size)
  {
@@ -344,7 +615,7 @@ index d6cc5ab..4b1b75d 100644
     for (unsigned int part = 0; part < db->num_parts; part++) {
        if (db->parts[part])
           mesa_cache_db_set_size_limit(db->parts[part],
-@@ -121,6 +293,7 @@ mesa_cache_db_multipart_set_size_limit(struct mesa_cache_db_multipart *db,
+@@ -121,6 +498,7 @@ mesa_cache_db_multipart_set_size_limit(struct mesa_cache_db_multipart *db,
     }
  
     db->max_cache_size = max_cache_size;
@@ -352,13 +623,15 @@ index d6cc5ab..4b1b75d 100644
  }
  
  void *
-@@ -130,6 +303,29 @@ mesa_cache_db_multipart_read_entry(struct mesa_cache_db_multipart *db,
+@@ -130,13 +508,39 @@ mesa_cache_db_multipart_read_entry(struct mesa_cache_db_multipart *db,
  {
     unsigned last_read_part = db->last_read_part;
  
 +#if DETECT_OS_WINDOWS == 0
-+   if (db->gen_page) {
-+      mesa_cache_db_multipart_ensure_synced(db);
++   struct mesa_cache_db_gen_page *gen =
++      __atomic_load_n(&db->gen_page, __ATOMIC_ACQUIRE);
++   if (gen) {
++      mesa_cache_db_multipart_ensure_synced(db, gen);
 +
 +      for (unsigned int i = 0; i < db->num_parts; i++) {
 +         unsigned int part = (last_read_part + i) % db->num_parts;
@@ -382,16 +655,101 @@ index d6cc5ab..4b1b75d 100644
     for (unsigned int i = 0; i < db->num_parts; i++) {
        unsigned int part = (last_read_part + i) % db->num_parts;
  
-@@ -201,14 +397,34 @@ mesa_cache_db_multipart_entry_write(struct mesa_cache_db_multipart *db,
+-      if (!mesa_cache_db_multipart_init_part(db, part))
+-         break;
++      struct mesa_cache_db *p = mesa_cache_db_multipart_init_part(db, part);
++      if (!p)
++         continue;
+ 
+-      void *cache_item = mesa_cache_db_read_entry(db->parts[part],
++      void *cache_item = mesa_cache_db_read_entry(p,
+                                                   cache_key_160bit, size);
+       if (cache_item) {
+          /* Likely that the next entry lookup will hit the same DB part. */
+@@ -151,14 +555,15 @@ mesa_cache_db_multipart_read_entry(struct mesa_cache_db_multipart *db,
+ static unsigned
+ mesa_cache_db_multipart_select_victim_part(struct mesa_cache_db_multipart *db)
+ {
+-   double best_score = 0, score;
++   double best_score = -1.0, score;
+    unsigned victim = 0;
+ 
+    for (unsigned int i = 0; i < db->num_parts; i++) {
+-      if (!mesa_cache_db_multipart_init_part(db, i))
++      struct mesa_cache_db *p = mesa_cache_db_multipart_init_part(db, i);
++      if (!p || !p->alive)
+          continue;
+ 
+-      score = mesa_cache_db_eviction_score(db->parts[i]);
++      score = mesa_cache_db_eviction_score(p);
+       if (score > best_score) {
+          best_score = score;
+          victim = i;
+@@ -173,18 +578,32 @@ mesa_cache_db_multipart_entry_write(struct mesa_cache_db_multipart *db,
+                                     const uint8_t *cache_key_160bit,
+                                     const void *blob, size_t blob_size)
+ {
++#if DETECT_OS_WINDOWS == 0
++   /* Detect mid-run cache directory wipes even when part0 is already open with
++    * free space (audit C19/m4): zero syscalls on read_entry(), one stat() on
++    * cold shader writes to avoid writing into deleted unlinked fds or keeping
++    * a stale mesa_cache_gen mapping.
++    */
++   mesa_cache_db_multipart_check_wipe_on_write(db);
++#endif
+    unsigned last_written_part = db->last_written_part;
+    int wpart = -1;
++   struct mesa_cache_db *wdb = NULL;
+ 
+    for (unsigned int i = 0; i < db->num_parts; i++) {
+       unsigned int part = (last_written_part + i) % db->num_parts;
+ 
+-      if (!mesa_cache_db_multipart_init_part(db, part))
+-         break;
++      struct mesa_cache_db *p = mesa_cache_db_multipart_init_part(db, part);
++      /* Skip unreadable or terminally dead (!alive) partitions instead of
++       * aborting the write loop on part0 (audit p10).
++       */
++      if (!p || !p->alive)
++         continue;
+ 
+       /* Note that each DB part has own locking. */
+-      if (mesa_cache_db_has_space(db->parts[part], blob_size)) {
++      if (mesa_cache_db_has_space(p, blob_size)) {
+          wpart = part;
++         wdb = p;
+          break;
+       }
+    }
+@@ -193,26 +612,58 @@ mesa_cache_db_multipart_entry_write(struct mesa_cache_db_multipart *db,
+     * eviction of LRU cache entries from the part. Select DB part that
+     * contains majority of LRU cache entries.
+     */
+-   if (wpart < 0)
++   if (wpart < 0) {
+       wpart = mesa_cache_db_multipart_select_victim_part(db);
++      wdb = mesa_cache_db_multipart_init_part(db, wpart);
++   }
+ 
+-   if (!mesa_cache_db_multipart_init_part(db, wpart))
++   if (!wdb)
+       return false;
  
     db->last_written_part = wpart;
  
 -   return mesa_cache_db_entry_write(db->parts[wpart], cache_key_160bit,
 -                                    blob, blob_size);
-+   bool ret = mesa_cache_db_entry_write(db->parts[wpart], cache_key_160bit,
++   /* Note (audit m5): if the writing process receives SIGKILL between
++    * mesa_cache_db_entry_write() returning true and notify_modified() bumping
++    * gen_page, the written entry remains intact on disk for future processes,
++    * while an already-running peer treats it as a single harmless cache miss
++    * until the next write on this partition or a peer restart.
++    */
++   bool ret = mesa_cache_db_entry_write(wdb, cache_key_160bit,
 +                                        blob, blob_size);
 +#if DETECT_OS_WINDOWS == 0
-+   mesa_cache_db_multipart_notify_modified(db, (unsigned int)wpart);
++   if (ret)
++      mesa_cache_db_multipart_notify_modified(db, (unsigned int)wpart);
 +#endif
 +   return ret;
  }
@@ -401,8 +759,10 @@ index d6cc5ab..4b1b75d 100644
                                       const uint8_t *cache_key_160bit)
  {
 +#if DETECT_OS_WINDOWS == 0
-+   if (db->gen_page) {
-+      mesa_cache_db_multipart_ensure_synced(db);
++   struct mesa_cache_db_gen_page *gen =
++      __atomic_load_n(&db->gen_page, __ATOMIC_ACQUIRE);
++   if (gen) {
++      mesa_cache_db_multipart_ensure_synced(db, gen);
 +
 +      for (unsigned int i = 0; i < db->num_parts; i++) {
 +         struct mesa_cache_db *p = __atomic_load_n(&db->parts[i], __ATOMIC_ACQUIRE);
@@ -417,17 +777,27 @@ index d6cc5ab..4b1b75d 100644
 +#endif
 +
     for (unsigned int i = 0; i < db->num_parts; i++) {
-       if (!mesa_cache_db_multipart_init_part(db, i))
+-      if (!mesa_cache_db_multipart_init_part(db, i))
++      struct mesa_cache_db *p = mesa_cache_db_multipart_init_part(db, i);
++      if (!p)
           continue;
+ 
+-      mesa_cache_db_entry_remove(db->parts[i], cache_key_160bit);
++      mesa_cache_db_entry_remove(p, cache_key_160bit);
+    }
+ }
 diff --git a/src/util/mesa_cache_db_multipart.h b/src/util/mesa_cache_db_multipart.h
-index d3cca82..1b305b5 100644
+index d3cca82..6d06f97 100644
 --- a/src/util/mesa_cache_db_multipart.h
 +++ b/src/util/mesa_cache_db_multipart.h
-@@ -10,6 +10,14 @@
+@@ -9,6 +9,26 @@
+ 
  #include "mesa_cache_db.h"
  #include "simple_mtx.h"
- 
++#include <sys/types.h>
++
 +#define MESA_CACHE_DB_MAX_GEN_PARTS 510
++#define MESA_CACHE_DB_MAX_SYNC_RETRIES 3
 +
 +struct mesa_cache_db_gen_page {
 +   uint64_t magic;
@@ -435,16 +805,30 @@ index d3cca82..1b305b5 100644
 +   uint64_t part_gen[MESA_CACHE_DB_MAX_GEN_PARTS];
 +};
 +
++struct mesa_cache_db_retired_gen_page {
++   struct mesa_cache_db_gen_page *page;
++   struct mesa_cache_db_retired_gen_page *next;
++};
++
++struct mesa_cache_db_retired_part {
++   struct mesa_cache_db *part;
++   struct mesa_cache_db_retired_part *next;
++};
+ 
  struct mesa_cache_db_multipart {
     struct mesa_cache_db **parts;
-    unsigned int num_parts;
-@@ -18,6 +26,11 @@ struct mesa_cache_db_multipart {
+@@ -18,6 +38,16 @@ struct mesa_cache_db_multipart {
     const char *cache_path;
     uint64_t max_cache_size;
     simple_mtx_t lock;
 +   struct mesa_cache_db_gen_page *gen_page;
++   struct mesa_cache_db_retired_gen_page *retired_gen_pages;
++   struct mesa_cache_db_retired_part *retired_parts;
 +   uint64_t *seen_part_gen;
++   uint8_t *part_fail_count;
 +   uint64_t seen_global_gen;
++   dev_t gen_dev;
++   ino_t gen_ino;
 +   bool synced_once;
 +   bool wiped_legacy;
  };

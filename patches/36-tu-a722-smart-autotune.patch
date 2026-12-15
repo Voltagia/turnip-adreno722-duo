@@ -1,88 +1,324 @@
 From: Turnip Duo
-Subject: tu/autotune: A722-calibrated small-GMEM autotuner with occlusion/barrier SYSMEM guards, LOAD_OP_LOAD fast-skip, EMA reset, and UCHE tiny-pass skip
+Subject: tu/autotune: preemption-safe per-tile sampling, mode-invariant EMA with hysteresis, sparse geometry/depth model, and small-GMEM heuristics (V3-1/V5-1/D1/A1-A7/A10/V3-12)
 
-Hardware-calibrated small-GMEM (<= 1 MiB) autotuner for Adreno 722:
-1. tu_pass.cc (tu_render_pass_bandwidth_config):
-   - Account for A7xx+ has_generic_clear (~1/16 cpp UBWC flag clear cost).
-   - Account for multi-subpass input attachments (patch_input_gmem).
-2. tu_autotune.cc / tu_cmd_buffer.{h,cc} / tu_query_pool.cc:
-   - Fix upstream PROFILED warmup tie-break (<= instead of <).
-   - Fast-skip UCHE L2-resident tiny passes (<= 128x128, non-MSAA, single-subpass)
-     and tiny LOAD_OP_LOAD split passes (1-4 draws, sysmem_bandwidth_per_pixel == 0,
-     non-MSAA, single-subpass) directly to SYSMEM with zero autotune hash/mutex/
-     ZPASS_DONE BO overhead, while keeping LOAD_OP_CLEAR 1-4 draw passes, heavy
-     LOAD_OP_LOAD passes (>= 5 draws), deferred input attachments, and transient
-     MSAA resolves tuned for GMEM.
-   - Guard 1 MiB GMEM against per-tile ZPASS_DONE + CCU_CLEAN_DEPTH replay
-     explosion on occlusion queries (512 KiB/tile/query) and per-tile
-     CACHE_INVALIDATE + WFI replay explosion on a7xx_gen1 (!has_subpass_fence)
-     in-pass pipeline barriers (448 KiB/tile/barrier), while keeping heavy
-     overdraw, multi-subpass deferred G-Buffer, and transient MSAA passes in GMEM.
-   - Guard 1 MiB GMEM against multi-bin tile explosion (> 64 / > 128 tiles) and
-     scale per-draw binning overhead with tile_count (4096 + tile_count * 2048 B/draw).
-   - Scene- and coverage-aware ZPASS_DONE throttle (opt-out TU_AUTOTUNE_ALWAYS_SAMPLE=1):
-     in steady-state GMEM mode after >= 6 updates, sample per-tile ZPASS_DONE
-     1 out of every 4 frames (eliminating 75% of per-tile ZPASS_DONE syncs).
-     On 2-pass confirmed workload or coverage (>4x / <1/4x samples) shifts,
-     clear the stale sample EMA immediately so GMEM<->SYSMEM transitions converge
-     in 2 passes while remaining immune to alternating intra-frame passes.
-   - Preserve all explicit overrides (TU_AUTOTUNE_ALGO, drirc, TU_DEBUG).
+Small-GMEM (<= 1 MiB, Adreno 722) autotuner improvements:
+1. tu_pass.{h,cc} (tu_render_pass_bandwidth_config):
+   - Keep full att->cpp for color clears and stored depth clears (audit A1).
+   - On has_generic_clear GPUs, skip full att->cpp SYSMEM clear charge for
+     transient (!att->store) depth/stencil attachments and record
+     pass->transient_ds_draw_bps = 2 * att->cpp for the sparse-coverage model.
+   - Count multi-subpass input-attachment SYSMEM cost (patch_input_gmem) ONLY
+     when !is_dynamic (real VkRenderPass), never for dynamic rendering's
+     defensive defaults (audit A2/C8).
+2. tu_autotune.{h,cc} / tu_cmd_buffer.{h,cc} / tu_query_pool.cc:
+   - Preemption-safe per-tile sample counting on !has_event_write_sample_count
+     GPUs (Adreno 722 a7xx_gen1) via 16-byte-aligned
+     tile_gpu_data::{samples_start,samples_end} plus unsigned-underflow
+     rejection (end < start -> drop sample) so L1 preemption resets of
+     RB_SAMPLE_COUNTER never wrap ~4.29e9 samples into the EMA (audit V3-1/V4-3).
+   - Mode-independent bandwidth tracking: separate mean_samples_sysmem and
+     mean_samples_gmem EMAs, same-mode-only 4x step detector (ignoring mode-
+     switch LRZ jumps), Q8 sysmem/gmem ratio normalization [1.0x, 64.0x] on
+     mode transitions (comment fixed per p3), and +-12.5% switching hysteresis
+     once real GPU samples exist (audit V3-1).
+   - Change PROFILED warmup initial bias from GMEM to SYSMEM (<= instead of <,
+     audit A10).
+   - Fast-skip tiny UCHE-resident passes (<= 128x128, non-MSAA, single-subpass)
+     and small-draw transient MSAA / input-attachment passes (< 5 draws -> GMEM)
+     inside early_return_mode so PREEMPT_OPTIMIZE=0 and 1 agree (audit A6).
+   - Sparse-coverage geometry & transient-depth model (audit D1 / V5-1):
+     accumulate direct draw vertex_count on tu_render_pass_state (merged across
+     secondary CBs and suspended dynamic rendering; also tracked in
+     check_workload_shift()). When coverage is sparse (samples <= 1/4 of pass
+     pixels, linearly tapering to 0 at 1/3), credit cleared transient depth
+     UBWC/CCU hits (transient_ds_draw_bps) in SYSMEM and charge 64 B/vertex
+     (1 cache line) BV+VSC+BR binning overhead in GMEM. At dense coverage
+     (>= 1/3), sparse_w == 0 and dense overdraw passes stay unaffected.
+   - Empirical heuristic estimates for <= 1 MiB small-GMEM (audit A7/V3-12):
+       * 19/20 (0.95x) GMEM store weight
+       * draw_binning_overhead = drawcall_count * tile_count * 256 B
+       * occ_query_overhead = occlusion_query_count_in_rp * tile_count * 40960 B
+       * barrier_overhead = in_rp_barrier_count * tile_count * 262144 B (!has_subpass_fence)
+   - Tag every rp_entry with bandwidth.workload_gen and drop stale pre-reset
+     samples arriving after a confirmed workload shift (audit A5).
+   - Steady-state 1-in-4 ZPASS_DONE throttle (opt-out TU_AUTOTUNE_ALWAYS_SAMPLE=1),
+     zero-I/O in-run TU_AUTOTUNE_STATS=1 counters, and TU_AUTOTUNE_TRACE=1
+     tracing including verts= (audit V3-1/V4-3).
 ---
 diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
-index ce8927f..b04f8b1 100644
+index ce8927f..b0923b7 100644
 --- a/src/freedreno/vulkan/tu_autotune.cc
 +++ b/src/freedreno/vulkan/tu_autotune.cc
-@@ -1042,18 +1042,18 @@ struct tu_autotune::rp_history {
+@@ -433,7 +433,14 @@ struct PACKED tu_autotune::rp_gpu_data {
+ 
+ /* Per-tile values for GMEM rendering, this structure is appended to the end of rp_gpu_data for each tile. */
+ struct PACKED tu_autotune::tile_gpu_data {
++   /* Hardware requires RB_SAMPLE_COUNTER_BASE to be 128-bit (16-byte) aligned
++    * (a6xx.xml: align="16"). Place samples_start at offset 0 and samples_end at
++    * offset 16 so GMEM per-tile ZPASS_DONE writes land on distinct 16-byte
++    * slots without growing tile_gpu_data beyond 32 bytes (audit V4-3).
++    */
++   alignas(16) uint64_t samples_start;
+    uint64_t ts_start;
++   alignas(16) uint64_t samples_end;
+    uint64_t ts_end;
+ 
+    /* A helper for the offset of this relative to BO start. */
+@@ -518,6 +525,10 @@ struct tu_autotune::rp_entry {
+    static_assert(offsetof(rp_gpu_data, samples_accum) == 8);
+    static_assert(offsetof(rp_gpu_data, samples_end) == 16);
+    static_assert(sizeof(rp_gpu_data) % alignof(tile_gpu_data) == 0);
++   static_assert(sizeof(rp_gpu_data) % 16 == 0);
++   static_assert(offsetof(tile_gpu_data, samples_start) == 0);
++   static_assert(offsetof(tile_gpu_data, samples_end) == 16);
++   static_assert(sizeof(tile_gpu_data) == 32);
+ 
+  public:
+    rp_history_handle history;
+@@ -525,9 +536,12 @@ struct tu_autotune::rp_entry {
+    bool sysmem;
+    uint32_t tile_count;
+    uint32_t draw_count;
++   uint32_t workload_gen;
+ 
+-   rp_entry(struct tu_device *device, rp_history_handle &&history, config_t config, uint32_t draw_count)
+-       : device(device), map(nullptr), history(std::move(history)), config(config), draw_count(draw_count)
++   rp_entry(struct tu_device *device, rp_history_handle &&history, config_t config,
++            uint32_t draw_count, uint32_t workload_gen)
++       : device(device), map(nullptr), history(std::move(history)), config(config),
++         draw_count(draw_count), workload_gen(workload_gen)
+    {
+    }
+ 
+@@ -582,17 +596,38 @@ struct tu_autotune::rp_entry {
+     * a pair of events around the whole pass can count too few samples or end below its start. Where the events can
+     * accumulate, each tile counts its own samples instead.
+     */
+-   bool samples_per_tile()
++   bool samples_per_tile_hw_accum()
+    {
+       return !sysmem && device->physical_device->info->props.has_event_write_sample_count;
+    }
+ 
+-   uint64_t get_samples_passed()
++   bool samples_per_tile()
++   {
++      return !sysmem;
++   }
++
++   /* Return std::nullopt when RB_SAMPLE_COUNTER wrapped/reset across an L1
++    * preemption (end < start), so unsigned underflow never injects ~4.29e9
++    * samples into the autotuner EMA (audit V3-1).
++    */
++   std::optional<uint64_t> get_samples_passed()
+    {
+       assert(config.test(metric_flag::SAMPLES));
+       rp_gpu_data &gpu = get_gpu_data();
+-      if (samples_per_tile())
++      if (samples_per_tile_hw_accum())
+          return gpu.samples_accum;
++      if (samples_per_tile()) {
++         uint64_t total = 0;
++         for (uint32_t i = 0; i < tile_count; i++) {
++            tile_gpu_data &tile = get_tile_gpu_data(i);
++            if (tile.samples_end < tile.samples_start)
++               return std::nullopt;
++            total += tile.samples_end - tile.samples_start;
++         }
++         return total;
++      }
++      if (gpu.samples_end < gpu.samples_start)
++         return std::nullopt;
+       return gpu.samples_end - gpu.samples_start;
+    }
+ 
+@@ -709,9 +744,9 @@ struct tu_autotune::rp_entry {
+       assert(map && bo.iova);
+       uint64_t bo_iova = bo.iova;
+       if (config.test(metric_flag::SAMPLES)) {
+-         if (samples_per_tile())
++         if (samples_per_tile_hw_accum())
+             emit_metric_samples_reset(cs, bo_iova + offsetof(rp_gpu_data, samples_accum));
+-         else
++         else if (!samples_per_tile())
+             emit_metric_samples_start(cmd, cs, bo_iova + offsetof(rp_gpu_data, samples_start));
+       }
+ 
+@@ -736,8 +771,12 @@ struct tu_autotune::rp_entry {
+       assert(map && bo.iova);
+       assert(!sysmem);
+       assert(tile_index < tile_count);
+-      if (config.test(metric_flag::SAMPLES) && samples_per_tile())
+-         emit_metric_samples_start(cmd, cs, bo.iova + offsetof(rp_gpu_data, samples_start));
++      if (config.test(metric_flag::SAMPLES) && samples_per_tile()) {
++         uint64_t start_iova = samples_per_tile_hw_accum()
++            ? (bo.iova + offsetof(rp_gpu_data, samples_start))
++            : (bo.iova + tile_gpu_data::offset(tile_index) + offsetof(tile_gpu_data, samples_start));
++         emit_metric_samples_start(cmd, cs, start_iova);
++      }
+ 
+       if (config.test(metric_flag::TS_TILE))
+          emit_metric_timestamp(cs, bo.iova + tile_gpu_data::offset(tile_index) + offsetof(tile_gpu_data, ts_start));
+@@ -748,9 +787,15 @@ struct tu_autotune::rp_entry {
+       assert(map && bo.iova);
+       assert(!sysmem);
+       assert(tile_index < tile_count);
+-      if (config.test(metric_flag::SAMPLES) && samples_per_tile())
+-         emit_metric_samples_end(cmd, cs, bo.iova + offsetof(rp_gpu_data, samples_start),
+-                                 bo.iova + offsetof(rp_gpu_data, samples_end));
++      if (config.test(metric_flag::SAMPLES) && samples_per_tile()) {
++         uint64_t start_iova = samples_per_tile_hw_accum()
++            ? (bo.iova + offsetof(rp_gpu_data, samples_start))
++            : (bo.iova + tile_gpu_data::offset(tile_index) + offsetof(tile_gpu_data, samples_start));
++         uint64_t end_iova = samples_per_tile_hw_accum()
++            ? (bo.iova + offsetof(rp_gpu_data, samples_end))
++            : (bo.iova + tile_gpu_data::offset(tile_index) + offsetof(tile_gpu_data, samples_end));
++         emit_metric_samples_end(cmd, cs, start_iova, end_iova);
++      }
+ 
+       if (config.test(metric_flag::TS_TILE))
+          emit_metric_timestamp(cs, bo.iova + tile_gpu_data::offset(tile_index) + offsetof(tile_gpu_data, ts_end));
+@@ -1041,19 +1086,94 @@ struct tu_autotune::rp_history {
+    /** Bandwidth Estimation Algorithm **/
     struct bandwidth_algo {
      private:
-       exponential_average<uint32_t> mean_samples_passed;
+-      exponential_average<uint32_t> mean_samples_passed;
++      exponential_average<uint32_t> mean_samples_sysmem;
++      exponential_average<uint32_t> mean_samples_gmem;
++      std::atomic<uint32_t> sysmem_to_gmem_q8 = 256u; /* Q8 ratio sys/gmem in [1.0x, 64.0x] (p3) */
 +      std::atomic<uint32_t> samples_count = 0;
 +      std::atomic<uint32_t> skip_counter = 0;
 +      std::atomic<uint32_t> settled_drawcalls = 0;
 +      std::atomic<uint32_t> settled_bw_sum = 0;
 +      std::atomic<uint32_t> settled_pixels = 0;
++      std::atomic<uint64_t> settled_vertices = 0;
 +      std::atomic<uint32_t> pending_drawcalls = 0;
 +      std::atomic<uint32_t> pending_pixels = 0;
-+      std::atomic<uint8_t> last_was_gmem = 0;
++      std::atomic<uint64_t> pending_vertices = 0;
++      std::atomic<uint32_t> workload_gen = 0;
++      std::atomic<uint8_t> has_sysmem_samples = 0;
++      std::atomic<uint8_t> has_gmem_samples = 0;
++      std::atomic<uint8_t> last_sample_mode = 2; /* 0=GMEM, 1=SYSMEM, 2=unset */
++      std::atomic<int8_t> last_selected_mode = -1; /* -1=unset, 0=SYSMEM, 1=GMEM */
 +      std::atomic<uint8_t> sample_step_streak = 0;
++      std::atomic<uint32_t> stat_decisions = 0;
++      std::atomic<uint32_t> stat_after40_gmem = 0;
++      std::atomic<uint32_t> stat_after40_sysmem = 0;
++      std::atomic<uint32_t> stat_switches_after40 = 0;
++      std::atomic<uint32_t> stat_last_tiles = 0;
++      std::atomic<uint32_t> stat_samples_ok = 0;
++      std::atomic<uint32_t> stat_samples_drop = 0;
++      std::atomic<int8_t> stat_last_mode = -1;
++
++      void reset_sample_state()
++      {
++         mean_samples_sysmem.clear();
++         mean_samples_gmem.clear();
++         sysmem_to_gmem_q8.store(256u, std::memory_order_relaxed);
++         has_sysmem_samples.store(0u, std::memory_order_relaxed);
++         has_gmem_samples.store(0u, std::memory_order_relaxed);
++         last_sample_mode.store(2u, std::memory_order_relaxed);
++         last_selected_mode.store(-1, std::memory_order_relaxed);
++         sample_step_streak.store(0u, std::memory_order_relaxed);
++      }
  
      public:
 -      void update(uint32_t samples)
--      {
++      static bool trace_enabled()
+       {
 -         mean_samples_passed.add(samples);
--      }
--
++         static int trace_opt = -1;
++         if (unlikely(trace_opt < 0))
++            trace_opt = debug_get_bool_option("TU_AUTOTUNE_TRACE", false) ? 1 : 0;
++         return trace_opt != 0;
+       }
+ 
 -      render_mode get_optimal_mode(rp_history &history,
 -                                   const struct tu_cmd_state *cmd_state,
 -                                   const struct tu_render_pass *pass,
 -                                   const struct tu_framebuffer *framebuffer,
 -                                   const struct tu_render_pass_state *rp_state)
++      /* Zero-I/O in-run switch/mode summary logged once in ~tu_autotune()
++       * (audit V4-3 item 5: count switches inside the timed run itself).
++       */
++      static bool stats_enabled()
++      {
++         static int stats_opt = -1;
++         if (unlikely(stats_opt < 0))
++            stats_opt = debug_get_bool_option("TU_AUTOTUNE_STATS", false) ? 1 : 0;
++         return stats_opt != 0;
++      }
++
++      void note_sample_result(bool valid)
++      {
++         if (unlikely(stats_enabled())) {
++            if (valid)
++               stat_samples_ok.fetch_add(1, std::memory_order_relaxed);
++            else
++               stat_samples_drop.fetch_add(1, std::memory_order_relaxed);
++         }
++      }
++
++      void log_stats(uint64_t rp_hash) const
++      {
++         const uint32_t dec = stat_decisions.load(std::memory_order_relaxed);
++         if (dec == 0u)
++            return;
++         const int8_t lm = stat_last_mode.load(std::memory_order_relaxed);
++         mesa_logi("autotune-stats rp=%016" PRIx64 " decisions=%u after40_gmem=%u after40_sysmem=%u "
++                   "switches_after40=%u tiles=%u samples_ok=%u samples_drop=%u last_mode=%s",
++                   rp_hash, dec,
++                   stat_after40_gmem.load(std::memory_order_relaxed),
++                   stat_after40_sysmem.load(std::memory_order_relaxed),
++                   stat_switches_after40.load(std::memory_order_relaxed),
++                   stat_last_tiles.load(std::memory_order_relaxed),
++                   stat_samples_ok.load(std::memory_order_relaxed),
++                   stat_samples_drop.load(std::memory_order_relaxed),
++                   lm == 0 ? "SYSMEM" : (lm == 1 ? "GMEM" : "NONE"));
++      }
++
 +      static uint32_t calc_pass_pixel_count(const struct tu_cmd_state *cmd_state)
        {
           uint32_t pass_pixel_count = 0;
           if (cmd_state->per_layer_render_area) {
-@@ -1066,6 +1066,98 @@ struct tu_autotune::rp_history {
+@@ -1066,33 +1186,299 @@ struct tu_autotune::rp_history {
              pass_pixel_count =
                 extent.width * extent.height * MAX2(cmd_state->pass->num_views, cmd_state->framebuffer->layers);
           }
 +         return pass_pixel_count;
 +      }
 +
-+      void update(uint32_t samples)
++      uint32_t current_gen() const
 +      {
-+         /* Detect genuine coverage/scissor shifts (>4x or <1/4x change vs EMA)
-+          * when draw count and render area stay identical. On the first big
-+          * divergence, immediately force sampling on the next pass to confirm;
-+          * once two consecutive samples confirm the shift (immune to single-frame
-+          * alternating passes), clear the stale EMA so GMEM<->SYSMEM converges
-+          * in 2 passes instead of 25+ frames.
++         return workload_gen.load(std::memory_order_relaxed);
++      }
++
++      void update(uint32_t samples, bool ran_sysmem, uint32_t entry_gen)
++      {
++         /* Drop stale in-flight samples recorded before a confirmed workload
++          * reset (audit A5) so they cannot pollute the new workload's EMA.
++          */
++         if (entry_gen != workload_gen.load(std::memory_order_relaxed))
++            return;
++
++         const uint8_t cur_mode = ran_sysmem ? 1u : 0u;
++         const uint8_t prev_mode = last_sample_mode.exchange(cur_mode, std::memory_order_relaxed);
++         exponential_average<uint32_t> &ema = ran_sysmem ? mean_samples_sysmem : mean_samples_gmem;
++         const bool had_mode_samples =
++            (ran_sysmem ? has_sysmem_samples : has_gmem_samples).load(std::memory_order_relaxed) != 0u;
++
++         /* Detect genuine coverage/scissor shifts (>4x or <1/4x change vs the
++          * SAME mode's EMA) when draw count and render area stay identical.
++          * Mode-switch jumps (prev_mode != cur_mode, e.g. LRZ culling in GMEM
++          * vs no LRZ in SYSMEM) are excluded from the step detector (V3-1).
 +          */
 +         const uint32_t count = samples_count.load(std::memory_order_relaxed);
-+         const uint32_t cur = mean_samples_passed.get();
-+         if (cur > 0u && (samples * 4u < cur || samples > cur * 4u)) {
++         const uint32_t cur = had_mode_samples ? ema.get() : 0u;
++         if (prev_mode == cur_mode && cur > 0u &&
++             ((uint64_t)samples * 4u < cur || (uint64_t)samples > (uint64_t)cur * 4u)) {
 +            if (sample_step_streak.fetch_add(1, std::memory_order_relaxed) >= 1u) {
-+               mean_samples_passed.clear();
-+               sample_step_streak.store(0u, std::memory_order_relaxed);
++               reset_sample_state();
++               last_sample_mode.store(cur_mode, std::memory_order_relaxed);
 +            } else if (count >= 4u) {
 +               /* Probe immediately on the very next pass instead of waiting 4 frames */
 +               samples_count.store(3u, std::memory_order_relaxed);
@@ -90,58 +326,99 @@ index ce8927f..b04f8b1 100644
 +         } else if (sample_step_streak.load(std::memory_order_relaxed) != 0u) {
 +            sample_step_streak.store(0u, std::memory_order_relaxed);
 +         }
-+         mean_samples_passed.add(samples);
++
++         ema.add(samples);
++         if (ran_sysmem)
++            has_sysmem_samples.store(1u, std::memory_order_relaxed);
++         else
++            has_gmem_samples.store(1u, std::memory_order_relaxed);
++
++         /* Capture the observed SYSMEM / GMEM sample ratio across a clean mode
++          * transition (same workload_gen) so GMEM sample counts normalize back
++          * to SYSMEM-equivalent coverage without mode-induced oscillation while
++          * still tracking gradual coverage changes in GMEM (audit V3-1).
++          */
++         if (prev_mode != 2u && prev_mode != cur_mode &&
++             has_sysmem_samples.load(std::memory_order_relaxed) &&
++             has_gmem_samples.load(std::memory_order_relaxed)) {
++            const uint32_t s_avg = mean_samples_sysmem.get();
++            const uint32_t g_avg = mean_samples_gmem.get();
++            if (g_avg > 0u && s_avg >= g_avg) {
++               uint64_t q8 = (static_cast<uint64_t>(s_avg) << 8) / g_avg;
++               if (q8 < 256u)
++                  q8 = 256u;
++               else if (q8 > 16384u)
++                  q8 = 16384u;
++               sysmem_to_gmem_q8.store(static_cast<uint32_t>(q8), std::memory_order_relaxed);
++            } else {
++               sysmem_to_gmem_q8.store(256u, std::memory_order_relaxed);
++            }
++         }
++
 +         samples_count.fetch_add(1, std::memory_order_relaxed);
 +      }
 +
-+      /* In steady-state GMEM mode, emit per-tile ZPASS_DONE GPU events 1 out of
-+       * every 4 frames once converged (>= 6 updates) to eliminate 75% of
-+       * per-tile ZPASS_DONE sync overhead.
-+       * Never throttle SYSMEM passes (which only emit 1 ZPASS_DONE for the
-+       * whole pass). Whenever draw count, per-draw bandwidth profile, or render
-+       * area shifts away from the settled baseline, immediately resume sampling;
-+       * once two consecutive passes confirm the new workload (filtering out
-+       * intra-frame alternating passes on a shared rp_key), clear the stale
-+       * sample EMA so GMEM<->SYSMEM mode switches happen in 1-2 passes instead
-+       * of dragging stale alpha=0.1 history for 25+ frames.
++      /* Detect confirmed workload-signature shifts (pixel count, draw count, or
++       * per-draw bandwidth profile). Returns true when a shift is detected or
++       * baseline is unsettled (caller must sample, never throttle). On a 2-pass
++       * confirmed shift, clears both mode EMAs and advances workload_gen so any
++       * pre-reset in-flight rp_entry results are discarded on completion (A5).
 +       */
-+      bool should_skip_sampling(const struct tu_cmd_state *cmd_state,
++      bool check_workload_shift(const struct tu_cmd_state *cmd_state,
 +                                const struct tu_render_pass_state *rp_state,
 +                                uint32_t pass_pixel_count)
 +      {
 +         const uint32_t s_px = settled_pixels.load(std::memory_order_relaxed);
 +         if (s_px == 0u)
-+            return false;
++            return true;
 +
 +         const uint32_t dc = rp_state->drawcall_count;
 +         const uint32_t bw = rp_state->drawcall_bandwidth_per_sample_sum;
++         const uint64_t vc = rp_state->vertex_count;
 +         const uint32_t s_dc = settled_drawcalls.load(std::memory_order_relaxed);
 +         const uint32_t s_bw = settled_bw_sum.load(std::memory_order_relaxed);
++         const uint64_t s_vc = settled_vertices.load(std::memory_order_relaxed);
 +         const uint32_t dc_diff = dc > s_dc ? (dc - s_dc) : (s_dc - dc);
 +         const uint32_t bw_diff = bw > s_bw ? (bw - s_bw) : (s_bw - bw);
-+         if (pass_pixel_count != s_px || dc_diff * 4u > s_dc + 4u || bw_diff * 4u > s_bw + 16u) {
++         const uint64_t vc_diff = vc > s_vc ? (vc - s_vc) : (s_vc - vc);
++         if (pass_pixel_count != s_px || dc_diff * 4u > s_dc + 4u ||
++             bw_diff * 4u > s_bw + 16u || vc_diff * 4u > s_vc + 256u) {
 +            const uint32_t p_px = pending_pixels.load(std::memory_order_relaxed);
 +            const uint32_t p_dc = pending_drawcalls.load(std::memory_order_relaxed);
++            const uint64_t p_vc = pending_vertices.load(std::memory_order_relaxed);
 +            const uint32_t p_dc_diff = dc > p_dc ? (dc - p_dc) : (p_dc - dc);
-+            if (p_px == pass_pixel_count && p_dc_diff * 4u <= p_dc + 4u) {
-+               mean_samples_passed.clear();
++            const uint64_t p_vc_diff = vc > p_vc ? (vc - p_vc) : (p_vc - vc);
++            if (p_px == pass_pixel_count && p_dc_diff * 4u <= p_dc + 4u &&
++                p_vc_diff * 4u <= p_vc + 256u) {
++               workload_gen.fetch_add(1, std::memory_order_relaxed);
++               reset_sample_state();
 +               settled_pixels.store(0u, std::memory_order_relaxed);
++               settled_vertices.store(0u, std::memory_order_relaxed);
 +               pending_pixels.store(0u, std::memory_order_relaxed);
++               pending_vertices.store(0u, std::memory_order_relaxed);
 +            } else {
 +               pending_pixels.store(pass_pixel_count, std::memory_order_relaxed);
 +               pending_drawcalls.store(dc, std::memory_order_relaxed);
++               pending_vertices.store(vc, std::memory_order_relaxed);
 +            }
 +            samples_count.store(0u, std::memory_order_relaxed);
-+            return false;
++            return true;
 +         }
 +
 +         if (pending_pixels.load(std::memory_order_relaxed) != 0u)
 +            pending_pixels.store(0u, std::memory_order_relaxed);
++         return false;
++      }
 +
-+         if (!last_was_gmem.load(std::memory_order_relaxed) ||
-+             samples_count.load(std::memory_order_relaxed) < 6u) {
++      /* Throttle steady-state ZPASS_DONE sampling to 1 out of every 4 frames
++       * once converged (>= 6 updates) so settled passes avoid 75% of per-tile /
++       * per-submit sample-counter sync and rp_entry BO overhead. Workload shifts
++       * immediately resume sampling via check_workload_shift().
++       */
++      bool should_skip_sampling_steady()
++      {
++         if (samples_count.load(std::memory_order_relaxed) < 6u)
 +            return false;
-+         }
 +
 +         return (skip_counter.fetch_add(1, std::memory_order_relaxed) & 3u) != 0u;
 +      }
@@ -160,62 +437,178 @@ index ce8927f..b04f8b1 100644
  
           uint64_t sysmem_bandwidth = static_cast<uint64_t>(pass->sysmem_bandwidth_per_pixel) * pass_pixel_count;
           uint64_t gmem_bandwidth = static_cast<uint64_t>(pass->gmem_bandwidth_per_pixel) * pass_pixel_count;
-@@ -1087,12 +1179,52 @@ struct tu_autotune::rp_history {
-          sysmem_bandwidth += total_draw_call_bandwidth;
+ 
+-         uint64_t total_draw_call_bandwidth = 0;
+-         uint64_t mean_samples = mean_samples_passed.get();
+-         if (rp_state->drawcall_count && mean_samples > 0.0) {
+-            /* The total draw call bandwidth is estimated as the average samples (collected via tracking samples passed
+-             * within the CS) multiplied by the drawcall bandwidth per sample, divided by the amount of draw calls.
+-             *
+-             * This is a rough estimate of the bandwidth used by the draw calls in the renderpass for FB writes which
+-             * is used to determine whether to use SYSMEM or GMEM.
+-             */
+-            total_draw_call_bandwidth =
+-               (mean_samples * rp_state->drawcall_bandwidth_per_sample_sum) / rp_state->drawcall_count;
++         const bool has_s = has_sysmem_samples.load(std::memory_order_relaxed) != 0u;
++         const bool has_g = has_gmem_samples.load(std::memory_order_relaxed) != 0u;
++         const int8_t prev_sel = last_selected_mode.load(std::memory_order_relaxed);
++         uint64_t sys_samples = 0;
++         uint64_t gmem_samples = 0;
++         if (prev_sel == 1 && has_g) {
++            gmem_samples = mean_samples_gmem.get();
++            sys_samples = (gmem_samples * sysmem_to_gmem_q8.load(std::memory_order_relaxed)) >> 8;
++         } else if (has_s) {
++            sys_samples = mean_samples_sysmem.get();
++            gmem_samples = has_g ? mean_samples_gmem.get() : sys_samples;
++         } else if (has_g) {
++            gmem_samples = mean_samples_gmem.get();
++            sys_samples = gmem_samples;
++         }
++
++         uint64_t sys_draw_call_bandwidth = 0;
++         uint64_t gmem_draw_call_bandwidth = 0;
++         if (rp_state->drawcall_count) {
++            if (sys_samples > 0) {
++               sys_draw_call_bandwidth =
++                  (sys_samples * rp_state->drawcall_bandwidth_per_sample_sum) / rp_state->drawcall_count;
++            }
++            if (gmem_samples > 0) {
++               gmem_draw_call_bandwidth =
++                  (gmem_samples * rp_state->drawcall_bandwidth_per_sample_sum) / rp_state->drawcall_count;
++            }
+          }
+ 
+          /* Drawcalls access the memory in SYSMEM rendering (ignoring CCU). */
+-         sysmem_bandwidth += total_draw_call_bandwidth;
++         sysmem_bandwidth += sys_draw_call_bandwidth;
  
           /* Drawcalls access GMEM in GMEM rendering, but we do not want to ignore them completely.  The state changes
 -          * between tiles also have an overhead.  The magic numbers of 11 and 10 are randomly chosen.
-+          * between tiles also have an overhead.  On small-GMEM GPUs (<= 1 MiB, e.g. Adreno 722), scale the per-tile
-+          * replay/binning overhead with tile_count and drawcall_count so high-tile geometry passes stay on SYSMEM
-+          * while bandwidth-bound passes (overdraw, HDR, MSAA resolve, deferred subpasses) move to GMEM.
++          * between tiles also have an overhead.  On small-GMEM GPUs (<= 1 MiB, Adreno 722), use empirical heuristic
++          * estimates tuned against on-device GMEM vs SYSMEM sweeps (audit A7/V3-12):
++          *   - 19/20 (0.95x) GMEM store weighting: heuristic estimate for UBWC tile store vs SYSMEM clear+write.
++          *   - draw_binning_overhead = 256 B/(draw*tile): heuristic per-draw/tile binning & replay overhead.
++          *   - occ_query_overhead = 40960 B/(tile*query): heuristic per-tile occlusion-query replay overhead.
++          *   - barrier_overhead = 262144 B/(tile*barrier): heuristic per-tile barrier replay overhead on
++          *     a7xx_gen1 (!has_subpass_fence).
            */
 -         gmem_bandwidth = (gmem_bandwidth * 11 + total_draw_call_bandwidth) / 10;
 +         if (small_gmem) {
-+            const uint64_t gmem_mult = 11u + (tile_count / 8u);
-+            /* On small-GMEM GPUs, each drawcall incurs visibility-stream (VSC)
-+             * binning and per-tile state replay proportional to tile_count, so
-+             * high-batch small-viewport passes (e.g. 250 draws in 64x64 UCHE
-+             * working set) stay in SYSMEM instead of thrashing 20+ GMEM bins.
++            /* Sparse-coverage geometry & transient-depth model (audit D1 / V5-1):
++             * When coverage is sparse (samples <= 1/4 of pass pixels, tapering
++             * linearly to 0 at 1/3 of pass pixels):
++             *  - Cleared transient (!store) depth/stencil hits UBWC fast-clear
++             *    and CCU in SYSMEM instead of incurring full 2*cpp DRAM R+W per
++             *    sample (pass->transient_ds_draw_bps).
++             *  - GMEM incurs BV binning pass + VSC write + BR vertex replay
++             *    overhead (~64 B/vertex = 1 cache line per submitted vertex).
++             * At dense coverage (>= 1/3 of pass pixels), sparse_w == 0.
 +             */
++            uint64_t sparse_w = 0u;
++            if (pass_pixel_count > 0u) {
++               const uint64_t lo_s = static_cast<uint64_t>(pass_pixel_count) / 4u;
++               const uint64_t hi_s = static_cast<uint64_t>(pass_pixel_count) / 3u;
++               if (sys_samples <= lo_s) {
++                  sparse_w = 1024u;
++               } else if (sys_samples < hi_s) {
++                  sparse_w = ((hi_s - sys_samples) * 1024u) / MAX2(hi_s - lo_s, 1u);
++               }
++            }
++            if (sparse_w > 0u && pass->transient_ds_draw_bps > 0u &&
++                sys_samples > 0u && rp_state->drawcall_count > 0u) {
++               const uint64_t avg_bps =
++                  rp_state->drawcall_bandwidth_per_sample_sum / rp_state->drawcall_count;
++               const uint64_t credit_bps =
++                  MIN2(static_cast<uint64_t>(pass->transient_ds_draw_bps), avg_bps);
++               const uint64_t credit = (sys_samples * credit_bps * sparse_w) >> 10;
++               sysmem_bandwidth -= MIN2(credit, sys_draw_call_bandwidth);
++            }
++            const uint64_t clamped_verts = MIN2(rp_state->vertex_count, 1ULL << 36);
++            const uint64_t vertex_binning_overhead =
++               (sparse_w > 0u && clamped_verts > 0u)
++                  ? ((clamped_verts * 64u * sparse_w) >> 10)
++                  : 0u;
 +            const uint64_t draw_binning_overhead =
 +               static_cast<uint64_t>(rp_state->drawcall_count) *
-+               (4096u + static_cast<uint64_t>(tile_count) * 2048u);
-+            /* On small-GMEM GPUs (<= 1 MiB, Adreno 722), each occlusion query
-+             * replays 2x (ZPASS_DONE + CCU_CLEAN_DEPTH) per tile, and each
-+             * a7xx_gen1 (!has_subpass_fence) in-pass barrier replays
-+             * CACHE_INVALIDATE + WFI per tile. Silicon-calibrated per-tile
-+             * costs (512 KiB/tile/query, 448 KiB/tile/barrier) switch
-+             * low/medium-overdraw passes cleanly to SYSMEM while keeping heavy
-+             * overdraw, deferred input-attachment, and transient MSAA passes
-+             * in GMEM.
-+             */
++               static_cast<uint64_t>(tile_count) * 256u;
 +            const uint64_t occ_query_overhead =
 +               static_cast<uint64_t>(rp_state->occlusion_query_count_in_rp) *
-+               static_cast<uint64_t>(tile_count) * 524288u;
++               static_cast<uint64_t>(tile_count) * 40960u;
 +            const uint64_t barrier_overhead =
 +               (!has_subpass_fence && !has_gmem_input_att)
 +                  ? static_cast<uint64_t>(rp_state->in_rp_barrier_count) *
-+                    static_cast<uint64_t>(tile_count) * 458752u
++                    static_cast<uint64_t>(tile_count) * 262144u
 +                  : 0u;
 +            gmem_bandwidth =
-+               (gmem_bandwidth * gmem_mult + total_draw_call_bandwidth) / 10u +
-+               draw_binning_overhead + occ_query_overhead + barrier_overhead;
++               (gmem_bandwidth * 19u + gmem_draw_call_bandwidth * 2u) / 20u +
++               draw_binning_overhead + vertex_binning_overhead +
++               occ_query_overhead + barrier_overhead;
 +         } else {
-+            gmem_bandwidth = (gmem_bandwidth * 11 + total_draw_call_bandwidth) / 10;
++            gmem_bandwidth = (gmem_bandwidth * 11 + gmem_draw_call_bandwidth) / 10;
++         }
++
++         /* Apply +-12.5% switching hysteresis once real sample data exists so
++          * passes near the crossover boundary cannot oscillate between GMEM and
++          * SYSMEM (audit V3-1). Before the first GPU sample arrives (samples_count
++          * == 0), do not lock prev_sel so warmup never biases frame 1.
++          */
++         bool select_sysmem;
++         if (prev_sel == 0) {
++            select_sysmem = sysmem_bandwidth <= gmem_bandwidth + (gmem_bandwidth >> 3);
++         } else if (prev_sel == 1) {
++            select_sysmem = gmem_bandwidth > sysmem_bandwidth + (sysmem_bandwidth >> 3);
++         } else {
++            select_sysmem = sysmem_bandwidth <= gmem_bandwidth;
 +         }
  
-          bool select_sysmem = sysmem_bandwidth <= gmem_bandwidth;
+-         bool select_sysmem = sysmem_bandwidth <= gmem_bandwidth;
           render_mode mode = select_sysmem ? render_mode::SYSMEM : render_mode::GMEM;
-+         last_was_gmem.store(mode == render_mode::GMEM ? 1u : 0u, std::memory_order_relaxed);
++         if (samples_count.load(std::memory_order_relaxed) > 0u) {
++            last_selected_mode.store(select_sysmem ? 0 : 1, std::memory_order_relaxed);
++         }
 +         if (settled_pixels.load(std::memory_order_relaxed) == 0u) {
 +            settled_drawcalls.store(rp_state->drawcall_count, std::memory_order_relaxed);
 +            settled_bw_sum.store(rp_state->drawcall_bandwidth_per_sample_sum, std::memory_order_relaxed);
++            settled_vertices.store(rp_state->vertex_count, std::memory_order_relaxed);
 +            settled_pixels.store(pass_pixel_count, std::memory_order_relaxed);
++         }
++
++         if (unlikely(stats_enabled())) {
++            const uint32_t idx = stat_decisions.fetch_add(1, std::memory_order_relaxed);
++            const int8_t cur_m = select_sysmem ? 0 : 1;
++            const int8_t prev_m = stat_last_mode.exchange(cur_m, std::memory_order_relaxed);
++            stat_last_tiles.store(tile_count, std::memory_order_relaxed);
++            if (idx >= 40u) {
++               if (select_sysmem)
++                  stat_after40_sysmem.fetch_add(1, std::memory_order_relaxed);
++               else
++                  stat_after40_gmem.fetch_add(1, std::memory_order_relaxed);
++               if (idx > 40u && prev_m >= 0 && prev_m != cur_m)
++                  stat_switches_after40.fetch_add(1, std::memory_order_relaxed);
++            }
++         }
++
++         if (unlikely(trace_enabled())) {
++            mesa_logi("autotune-trace rp=%016" PRIx64 " sel=%s tiles=%u draws=%u verts=%" PRIu64 " samples=%" PRIu64 " sys_bw=%" PRIu64 " gmem_bw=%" PRIu64,
++                      history.hash, render_mode_str(mode), tile_count, rp_state->drawcall_count,
++                      rp_state->vertex_count, sys_samples, sysmem_bandwidth, gmem_bandwidth);
 +         }
  
           UNUSED const VkExtent2D &extent = cmd_state->render_areas[0].extent;
           at_log_bandwidth_h(
-@@ -1156,7 +1288,7 @@ struct tu_autotune::rp_history {
+@@ -1100,9 +1486,9 @@ struct tu_autotune::rp_history {
+             "   mean_samples=%" PRIu64 ", draw_bandwidth_per_sample=%.2f, total_draw_call_bandwidth=%" PRIu64
+             ", render_areas[0]=%" PRIu32 "x%" PRIu32 ", sysmem_bandwidth_per_pixel=%" PRIu32
+             ", gmem_bandwidth_per_pixel=%" PRIu32 ", sysmem_bandwidth=%" PRIu64 ", gmem_bandwidth=%" PRIu64,
+-            history.hash, rp_state->drawcall_count, render_mode_str(mode), mean_samples,
++            history.hash, rp_state->drawcall_count, render_mode_str(mode), sys_samples,
+             static_cast<float>(rp_state->drawcall_bandwidth_per_sample_sum) / rp_state->drawcall_count,
+-            total_draw_call_bandwidth,
++            sys_draw_call_bandwidth,
+             extent.width, extent.height, pass->sysmem_bandwidth_per_pixel, pass->gmem_bandwidth_per_pixel,
+             sysmem_bandwidth, gmem_bandwidth);
+ 
+@@ -1156,7 +1542,7 @@ struct tu_autotune::rp_history {
           } else {
              if (sysmem_ema.count < MIN_PROFILE_DURATION_COUNT || gmem_ema.count < MIN_PROFILE_DURATION_COUNT) {
                 /* Not enough data to make a decision, bias towards least used. */
@@ -224,7 +617,52 @@ index ce8927f..b04f8b1 100644
                 should_reset = true;
              } else {
                 if (should_reset) {
-@@ -1887,7 +2019,53 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+@@ -1366,8 +1752,15 @@ struct tu_autotune::rp_history {
+       config_t entry_config = entry.config;
+       config_t at_config = at.active_config.load();
+ 
+-      if (entry_config.test(metric_flag::SAMPLES) && at_config.is_enabled(algorithm::BANDWIDTH))
+-         bandwidth.update(entry.get_samples_passed());
++      if (entry_config.test(metric_flag::SAMPLES) && at_config.is_enabled(algorithm::BANDWIDTH)) {
++         if (auto sp = entry.get_samples_passed()) {
++            bandwidth.note_sample_result(true);
++            uint32_t clamped = *sp > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(*sp);
++            bandwidth.update(clamped, entry.sysmem, entry.workload_gen);
++         } else {
++            bandwidth.note_sample_result(false);
++         }
++      }
+       if (entry_config.test(metric_flag::TS)) {
+          if (entry.sysmem) {
+             uint64_t rp_duration = entry.get_rp_duration();
+@@ -1747,6 +2140,12 @@ tu_autotune::~tu_autotune()
+       at_log_base("finished processing all entries");
+    }
+ 
++   if (unlikely(rp_history::bandwidth_algo::stats_enabled())) {
++      std::scoped_lock lock(rp_mutex);
++      for (const auto &kv : *rp_histories)
++         kv.second.bandwidth.log_stats(kv.second.hash);
++   }
++
+    active_batches.clear();
+    tu_bo_suballocator_finish(&suballoc);
+ 
+@@ -1788,10 +2187,11 @@ tu_autotune::rp_entry *
+ tu_autotune::cmd_buf_ctx::attach_rp_entry(struct tu_device *device,
+                                           rp_history_handle &&history,
+                                           config_t config,
+-                                          uint32_t drawcall_count)
++                                          uint32_t drawcall_count,
++                                          uint32_t workload_gen)
+ {
+    std::unique_ptr<rp_entry> &new_entry =
+-      batch->entries.emplace_back(std::make_unique<rp_entry>(device, std::move(history), config, drawcall_count));
++      batch->entries.emplace_back(std::make_unique<rp_entry>(device, std::move(history), config, drawcall_count, workload_gen));
+    return new_entry.get();
+ }
+ 
+@@ -1887,7 +2287,53 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
      *
      * Note: If we detect a small RP to be latency sensitive, we enable the autotuner for it anyway.
      */
@@ -279,52 +717,66 @@ index ce8927f..b04f8b1 100644
                            (!latency_info || !latency_info->seen_latency_spike);
  
     if (!enabled)
-@@ -1928,6 +2106,24 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
-       return forced(early_return_reason, *early_return_mode);
-    }
- 
-+   /* On small-GMEM GPUs (<= 1 MiB, e.g. Adreno 722) in BANDWIDTH mode, guard
-+    * against multi-bin tile explosion while fast-tracking small-draw deferred
-+    * subpass / transient MSAA resolve passes straight to GMEM.
-+    */
-+   if (small_gmem && can_early_return && config.is_enabled(algorithm::BANDWIDTH) &&
-+       !config.test(mod_flag::BIG_GMEM)) {
-+      if (pass_pixel_count <= 128u * 128u && !has_gmem_input_att && !has_transient_msaa_resolve)
-+         return forced("Small-GMEM tiny UCHE-resident pass", render_mode::SYSMEM);
-+      if (tile_count > 128)
-+         return forced("Small-GMEM tile count exceeds 128", render_mode::SYSMEM);
-+      if (tile_count > 64 && !has_gmem_input_att && !has_transient_msaa_resolve)
-+         return forced("Small-GMEM tile count too high", render_mode::SYSMEM);
-+      if (rp_state->drawcall_count < 5 && (has_gmem_input_att || has_transient_msaa_resolve) &&
-+          tile_count <= 96) {
-+         return forced("Small-GMEM transient MSAA or input-attachment pass", render_mode::GMEM);
+@@ -1918,10 +2364,31 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+          early_return_reason = "TU_AUTOTUNE_ALGO=prefer_sysmem";
+          return render_mode::SYSMEM;
+       }
++      /* On small-GMEM GPUs (<= 1 MiB) in BANDWIDTH mode, fast-skip tiny
++       * UCHE-resident passes (<= 128x128, heuristic SYSMEM fast-path) and
++       * fast-track small-draw transient MSAA or multi-subpass input-attachment
++       * passes to GMEM. Placed inside early_return_mode so PREEMPT_OPTIMIZE=0
++       * and 1 agree (audit A6/V3-12).
++       */
++      if (small_gmem && config.is_enabled(algorithm::BANDWIDTH) && !config.test(mod_flag::BIG_GMEM)) {
++         if (pass_pixel_count <= 128u * 128u && !has_gmem_input_att && !has_transient_msaa_resolve) {
++            early_return_reason = "Small-GMEM tiny UCHE-resident pass";
++            return render_mode::SYSMEM;
++         }
++         if (rp_state->drawcall_count < 5 && (has_gmem_input_att || has_transient_msaa_resolve)) {
++            early_return_reason = "Small-GMEM transient MSAA or input-attachment pass";
++            return render_mode::GMEM;
++         }
 +      }
-+   }
-+
-    rp_key key(0);
-    if (key_opt)
-       key = *key_opt;
-@@ -1955,6 +2151,19 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+       return std::nullopt;
+    }();
+ 
+    if (can_early_return && early_return_mode) {
++      if (unlikely(rp_history::bandwidth_algo::trace_enabled())) {
++         mesa_logi("autotune-trace rp=%016" PRIx64 " sel=%s tiles=%u draws=%u samples=0 sys_bw=0 gmem_bw=0 early=1",
++                   key_opt ? key_opt->hash : rp_key(pass, framebuffer, cmd_buffer).hash,
++                   render_mode_str(*early_return_mode), tile_count, rp_state->drawcall_count);
++      }
+       at_log_base_h("%" PRIu32 " draw calls, using %s (early)",
+                     key_opt ? key_opt->hash : rp_key(pass, framebuffer, cmd_buffer).hash, rp_state->drawcall_count,
+                     render_mode_str(*early_return_mode));
+@@ -1955,7 +2422,25 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
           history.preempt_optimize.mark_as_latency_sensitive();
        }
     }
+-   *rp_ctx = cb_ctx.attach_rp_entry(device, std::move(history_handle), config, rp_state->drawcall_count);
 +   static int always_sample = -1;
 +   if (unlikely(always_sample < 0))
 +      always_sample = debug_get_bool_option("TU_AUTOTUNE_ALWAYS_SAMPLE", false) ? 1 : 0;
 +
-+   if (!always_sample && !early_return_mode &&
-+       config.is_enabled(algorithm::BANDWIDTH) &&
-+       !config.test(mod_flag::PREEMPT_OPTIMIZE) &&
-+       history.bandwidth.should_skip_sampling(cmd_state, rp_state, pass_pixel_count)) {
-+      return history.bandwidth.get_optimal_mode(
-+         history, cmd_state, pass, framebuffer, rp_state, small_gmem, tile_count,
-+         device->physical_device->info->props.has_subpass_fence, has_gmem_input_att);
++   bool workload_shifted = true;
++   if (!early_return_mode && config.is_enabled(algorithm::BANDWIDTH)) {
++      workload_shifted = history.bandwidth.check_workload_shift(cmd_state, rp_state, pass_pixel_count);
++      if (!always_sample && !workload_shifted &&
++          !config.test(mod_flag::PREEMPT_OPTIMIZE) &&
++          history.bandwidth.should_skip_sampling_steady()) {
++         return history.bandwidth.get_optimal_mode(
++            history, cmd_state, pass, framebuffer, rp_state, small_gmem, tile_count,
++            device->physical_device->info->props.has_subpass_fence, has_gmem_input_att);
++      }
 +   }
 +
-    *rp_ctx = cb_ctx.attach_rp_entry(device, std::move(history_handle), config, rp_state->drawcall_count);
++   const uint32_t workload_gen = history.bandwidth.current_gen();
++   *rp_ctx = cb_ctx.attach_rp_entry(device, std::move(history_handle), config,
++                                    rp_state->drawcall_count, workload_gen);
  
     if (config.test(mod_flag::PREEMPT_OPTIMIZE) && history.preempt_optimize.is_latency_sensitive()) {
-@@ -1975,7 +2184,9 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+       /* Try to mitigate the risk of high preemption latency by always using GMEM, which should break up any larger
+@@ -1975,7 +2460,9 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
        return history.profiled.get_optimal_mode(history);
  
     if (config.is_enabled(algorithm::BANDWIDTH))
@@ -335,11 +787,25 @@ index ce8927f..b04f8b1 100644
  
     return default_mode;
  }
+diff --git a/src/freedreno/vulkan/tu_autotune.h b/src/freedreno/vulkan/tu_autotune.h
+index 15a1901..9db3237 100644
+--- a/src/freedreno/vulkan/tu_autotune.h
++++ b/src/freedreno/vulkan/tu_autotune.h
+@@ -285,7 +285,8 @@ struct tu_autotune {
+ 
+       /* Creates a new RP entry attached to this CB. */
+       rp_entry *
+-      attach_rp_entry(struct tu_device *device, rp_history_handle &&history, config_t config, uint32_t draw_count);
++      attach_rp_entry(struct tu_device *device, rp_history_handle &&history, config_t config,
++                      uint32_t draw_count, uint32_t workload_gen);
+ 
+       bool tracks_preempt_latency() const;
+ 
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
-index 8963eea..30fa2f4 100644
+index 7a4feef..14b37c1 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
-@@ -6609,6 +6609,12 @@ tu_render_pass_state_merge(struct tu_cmd_buffer *cmd, const struct tu_render_pas
+@@ -6645,6 +6645,12 @@ tu_render_pass_state_merge(struct tu_cmd_buffer *cmd, const struct tu_render_pas
     dst->has_prim_generated_query_in_rp |= src->has_prim_generated_query_in_rp;
     dst->has_vtx_stats_query_in_rp |= src->has_vtx_stats_query_in_rp;
     dst->has_zpass_done_sample_count_write_in_rp |= src->has_zpass_done_sample_count_write_in_rp;
@@ -352,7 +818,47 @@ index 8963eea..30fa2f4 100644
     dst->disable_gmem |= src->disable_gmem;
     dst->sysmem_single_prim_mode |= src->sysmem_single_prim_mode;
     dst->lrz_disable_for_next_rp |= src->lrz_disable_for_next_rp;
-@@ -11117,6 +11123,10 @@ tu_barrier(struct tu_cmd_buffer *cmd,
+@@ -6672,6 +6678,7 @@ tu_render_pass_state_merge(struct tu_cmd_buffer *cmd, const struct tu_render_pas
+    }
+ 
+    dst->drawcall_count += src->drawcall_count;
++   dst->vertex_count += src->vertex_count;
+ }
+ 
+ void
+@@ -9609,6 +9616,7 @@ tu_CmdDraw(VkCommandBuffer commandBuffer,
+    tu6_emit_vs_params(cmd, NULL, 0, firstVertex, firstInstance);
+ 
+    tu6_draw_common<CHIP>(cmd, cs, false, vertexCount);
++   cmd->state.rp.vertex_count += static_cast<uint64_t>(vertexCount) * instanceCount;
+ 
+    tu_cs_emit_pkt7(cs, CP_DRAW_INDX_OFFSET, 3);
+    tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_AUTO_INDEX));
+@@ -9657,6 +9665,7 @@ tu_CmdDrawMultiEXT(VkCommandBuffer commandBuffer,
+          cmd->state.dirty &= ~TU_CMD_DIRTY_VS_PARAMS;
+       }
+ 
++      cmd->state.rp.vertex_count += static_cast<uint64_t>(draw->vertexCount) * instanceCount;
+       tu_cs_emit_pkt7(cs, CP_DRAW_INDX_OFFSET, 3);
+       tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_AUTO_INDEX));
+       tu_cs_emit(cs, instanceCount);
+@@ -9683,6 +9692,7 @@ tu_CmdDrawIndexed(VkCommandBuffer commandBuffer,
+    tu6_emit_vs_params(cmd, NULL, 0, vertexOffset, firstInstance);
+ 
+    tu6_draw_common<CHIP>(cmd, cs, true, indexCount);
++   cmd->state.rp.vertex_count += static_cast<uint64_t>(indexCount) * instanceCount;
+ 
+    tu_cs_emit_pkt7(cs, CP_DRAW_INDX_OFFSET, 7);
+    tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_DMA));
+@@ -9736,6 +9746,7 @@ tu_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer,
+          cmd->state.dirty &= ~TU_CMD_DIRTY_VS_PARAMS;
+       }
+ 
++      cmd->state.rp.vertex_count += static_cast<uint64_t>(draw->indexCount) * instanceCount;
+       tu_cs_emit_pkt7(cs, CP_DRAW_INDX_OFFSET, 7);
+       tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_DMA));
+       tu_cs_emit(cs, instanceCount);
+@@ -11153,6 +11164,10 @@ tu_barrier(struct tu_cmd_buffer *cmd,
     if (cmd->state.pass && (dst_flags & TU_ACCESS_UCHE_READ_GMEM))
        cmd->state.rp.input_attachment_read_barrier = true;
  
@@ -364,7 +870,7 @@ index 8963eea..30fa2f4 100644
                                                dst_flags);
  
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
-index 2fba1e7..aaa3079 100644
+index 00a336b..980946e 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.h
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.h
 @@ -325,6 +325,8 @@ struct tu_render_pass_state
@@ -376,78 +882,116 @@ index 2fba1e7..aaa3079 100644
     bool disable_gmem;
     bool sysmem_single_prim_mode;
     bool lrz_disable_for_next_rp;
+@@ -362,6 +364,7 @@ struct tu_render_pass_state
+    bool read_only_input_attachments;
+ 
+    uint32_t drawcall_count;
++   uint64_t vertex_count;
+ 
+    /* A calculated "draw cost" value for renderpass, which tries to
+     * estimate the bandwidth-per-sample of all the draws according
 diff --git a/src/freedreno/vulkan/tu_pass.cc b/src/freedreno/vulkan/tu_pass.cc
-index 613ccf5..c762982 100644
+index 613ccf5..d26add4 100644
 --- a/src/freedreno/vulkan/tu_pass.cc
 +++ b/src/freedreno/vulkan/tu_pass.cc
-@@ -903,8 +903,10 @@ out:
+@@ -903,10 +903,14 @@ out:
  }
  
  static void
 -tu_render_pass_bandwidth_config(struct tu_render_pass *pass)
 +tu_render_pass_bandwidth_config(struct tu_render_pass *pass,
-+                                const struct tu_physical_device *phys_dev)
++                                const struct tu_physical_device *phys_dev,
++                                bool is_dynamic)
  {
 +   const bool has_generic_clear = phys_dev->info->props.has_generic_clear;
     pass->gmem_bandwidth_per_pixel = 0;
     pass->sysmem_bandwidth_per_pixel = 0;
++   pass->transient_ds_draw_bps = 0;
  
-@@ -919,9 +921,14 @@ tu_render_pass_bandwidth_config(struct tu_render_pass *pass)
+    for (uint32_t i = 0; i < pass->attachment_count; i++) {
+       const struct tu_render_pass_attachment *att = &pass->attachments[i];
+@@ -919,9 +923,21 @@ tu_render_pass_bandwidth_config(struct tu_render_pass *pass)
        if (att->store)
           pass->gmem_bandwidth_per_pixel += att->cpp;
  
 -      /* approximate tu_clear_sysmem_attachment */
 -      if (att->clear_mask)
 -         pass->sysmem_bandwidth_per_pixel += att->cpp;
-+      /* approximate tu_clear_sysmem_attachment / tu7_emit_subpass_clear:
-+       * generic clear on A7xx+ clears UBWC flag metadata rather than writing
-+       * every pixel, so charge ~1/16th of cpp instead of full pixel bandwidth.
++      /* approximate tu_clear_sysmem_attachment:
++       * Keep full att->cpp for color clears and stored depth clears (audit A1).
++       * On has_generic_clear GPUs, transient (!att->store) depth/stencil clears
++       * use UBWC + LRZ fast-clear (measured 0.067 ms delta on 4K 1-MRT
++       * RGBA8+D32S8 vs 0.789 ms on 4K 4-MRT), so skip full DRAM clear cost.
 +       */
 +      if (att->clear_mask) {
-+         pass->sysmem_bandwidth_per_pixel +=
-+            has_generic_clear ? DIV_ROUND_UP(att->cpp, 16) : att->cpp;
++         const bool transient_ds_fast_clear =
++            has_generic_clear && !att->store &&
++            vk_format_is_depth_or_stencil(att->format);
++         if (!transient_ds_fast_clear)
++            pass->sysmem_bandwidth_per_pixel += att->cpp;
++         else
++            pass->transient_ds_draw_bps += att->cpp * 2u;
 +      }
  
        /* approximate tu6_emit_sysmem_resolves */
        if (att->will_be_resolved) {
-@@ -929,6 +936,20 @@ tu_render_pass_bandwidth_config(struct tu_render_pass *pass)
+@@ -929,6 +945,26 @@ tu_render_pass_bandwidth_config(struct tu_render_pass *pass)
              att->cpp + att->cpp / att->samples;
        }
     }
 +
 +   /* Input attachments written by an earlier subpass stay on-chip in GMEM,
 +    * whereas SYSMEM flushes them out and reads them back via UCHE.
++    * Only count this for VkRenderPass where tu_render_pass_patch_input_gmem()
++    * analyzed actual subpass dependencies; never for dynamic rendering, where
++    * patch_input_gmem is defensively initialized to true for all attachments
++    * (audit A2 / C8).
 +    */
-+   for (uint32_t s = 0; s < pass->subpass_count; s++) {
-+      const struct tu_subpass *subpass = &pass->subpasses[s];
-+      for (uint32_t j = 0; j < subpass->input_count; j++) {
-+         if (!subpass->input_attachments[j].patch_input_gmem)
-+            continue;
-+         uint32_t a = subpass->input_attachments[j].attachment;
-+         if (a < pass->attachment_count)
-+            pass->sysmem_bandwidth_per_pixel += pass->attachments[a].cpp;
++   if (!is_dynamic) {
++      for (uint32_t s = 0; s < pass->subpass_count; s++) {
++         const struct tu_subpass *subpass = &pass->subpasses[s];
++         for (uint32_t j = 0; j < subpass->input_count; j++) {
++            if (!subpass->input_attachments[j].patch_input_gmem)
++               continue;
++            uint32_t a = subpass->input_attachments[j].attachment;
++            if (a < pass->attachment_count)
++               pass->sysmem_bandwidth_per_pixel += pass->attachments[a].cpp;
++         }
 +      }
 +   }
  }
  
  static void
-@@ -1391,7 +1412,7 @@ tu_CreateRenderPass2(VkDevice _device,
+@@ -1391,7 +1427,7 @@ tu_CreateRenderPass2(VkDevice _device,
     tu_render_pass_check_ib2_skip(pass);
     tu_render_pass_cond_config(device, pass);
     tu_render_pass_gmem_config(pass, device->physical_device);
 -   tu_render_pass_bandwidth_config(pass);
-+   tu_render_pass_bandwidth_config(pass, device->physical_device);
++   tu_render_pass_bandwidth_config(pass, device->physical_device, false);
     tu_render_pass_calc_views(pass);
  
     for (unsigned i = 0; i < pCreateInfo->dependencyCount; ++i) {
-@@ -1903,7 +1924,7 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
+@@ -1903,7 +1939,7 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
     tu_render_pass_check_ib2_skip(pass);
     tu_render_pass_cond_config(device, pass);
     tu_render_pass_gmem_config(pass, device->physical_device);
 -   tu_render_pass_bandwidth_config(pass);
-+   tu_render_pass_bandwidth_config(pass, device->physical_device);
++   tu_render_pass_bandwidth_config(pass, device->physical_device, true);
     tu_render_pass_calc_views(pass);
  }
+ 
+diff --git a/src/freedreno/vulkan/tu_pass.h b/src/freedreno/vulkan/tu_pass.h
+index c1b9f62..c2690d2 100644
+--- a/src/freedreno/vulkan/tu_pass.h
++++ b/src/freedreno/vulkan/tu_pass.h
+@@ -151,6 +151,8 @@ struct tu_render_pass
+    /* memory bandwidth costs (in bytes) for gmem / sysmem rendering */
+    uint32_t gmem_bandwidth_per_pixel;
+    uint32_t sysmem_bandwidth_per_pixel;
++   /* cleared transient (!store) depth/stencil R+W bytes/sample (2*cpp) */
++   uint32_t transient_ds_draw_bps;
+ 
+    unsigned num_views;
  
 diff --git a/src/freedreno/vulkan/tu_query_pool.cc b/src/freedreno/vulkan/tu_query_pool.cc
 index a982a57..c186aa8 100644

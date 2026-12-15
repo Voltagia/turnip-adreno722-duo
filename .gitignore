@@ -7,8 +7,10 @@ RELEASE_NOTES.md
 
 # Logs and local PGO profiles
 *.log
+!profiles/parity-guard-*.log
 *.profraw
 *.profdata
+!profiles/*.profdata
 
 # Python cache
 __pycache__/

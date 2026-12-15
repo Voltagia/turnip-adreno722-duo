@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Origin: adapted from WinNative / vauzi Android Turnip patchset; installs
+# patches/aimapper/u_gralloc_aimapper.c (ABI structs mirror AOSP IMapper.h,
+# Apache-2.0, Copyright The Android Open Source Project).
 """
 Add the IMapper5 stable-C gralloc backend (SP-HAL loaded) to Mesa.
 

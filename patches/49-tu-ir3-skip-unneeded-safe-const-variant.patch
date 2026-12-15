@@ -19,9 +19,11 @@ VS + FS << 512 and safe_const_variant is never used.
    safe_const_variant compilation until all stages' primary variants exist and
    ir3_trim_constlen() confirms which stages actually exceed 512.
 ---
+diff --git a/src/freedreno/ir3/ir3_shader.h b/src/freedreno/ir3/ir3_shader.h
+index 2f1269b..8475793 100644
 --- a/src/freedreno/ir3/ir3_shader.h
 +++ b/src/freedreno/ir3/ir3_shader.h
-@@ -1212,6 +1212,34 @@
+@@ -1212,6 +1212,34 @@ ir3_const_reg(const struct ir3_const_state *const_state,
  static inline bool
  ir3_exceeds_safe_constlen(const struct ir3_shader_variant *v)
  {
@@ -56,9 +58,23 @@ VS + FS << 512 and safe_const_variant is never used.
     return v->constlen > _ir3_max_const(v, true);
  }
  
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+index 822b0cc..745b462 100644
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -2095,6 +2095,7 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
+ 
+       result = tu_compile_shaders(builder->device,
+                                   builder->create_flags,
++                                  builder->fragment_density_map,
+                                   stage_infos,
+                                   nir,
+                                   keys,
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index a7fdd55..62d2bd0 100644
 --- a/src/freedreno/vulkan/tu_shader.cc
 +++ b/src/freedreno/vulkan/tu_shader.cc
-@@ -3834,17 +3834,18 @@
+@@ -3845,17 +3845,18 @@ tu_nir_lower_far_plane_pos(nir_shader *nir)
     return nir_progress(true, impl, nir_metadata_control_flow);
  }
  
@@ -88,7 +104,7 @@ VS + FS << 512 and safe_const_variant is never used.
  {
     struct tu_shader *shader = tu_shader_init(dev, key_data, key_size);
  
-@@ -3932,15 +3933,19 @@
+@@ -3944,15 +3945,19 @@ tu_shader_create(struct tu_device *dev,
     shader->variant =
        ir3_shader_create_variant(ir3_shader, ir3_key, executable_info);
  
@@ -99,8 +115,6 @@ VS + FS << 512 and safe_const_variant is never used.
 -         ir3_shader_create_variant(ir3_shader, &safe_constlen_key,
 -                                   executable_info);
 -   }
--
--   ir3_shader_destroy(ir3_shader);
 +   if (deferred_ir3_out) {
 +      *deferred_ir3_out = ir3_shader;
 +   } else {
@@ -111,13 +125,14 @@ VS + FS << 512 and safe_const_variant is never used.
 +            ir3_shader_create_variant(ir3_shader, &safe_constlen_key,
 +                                      executable_info);
 +      }
-+
+ 
+-   ir3_shader_destroy(ir3_shader);
 +      ir3_shader_destroy(ir3_shader);
 +   }
  
     shader->view_mask = key->multiview_mask;
  
-@@ -4007,14 +4012,33 @@
+@@ -4019,16 +4024,35 @@ tu_shader_create(struct tu_device *dev,
        break;
     }
  
@@ -135,8 +150,8 @@ VS + FS << 512 and safe_const_variant is never used.
  
     *shader_out = shader;
     return VK_SUCCESS;
-+}
-+
+ }
+ 
 +VkResult
 +tu_shader_create(struct tu_device *dev,
 +                 struct tu_shader **shader_out,
@@ -152,10 +167,20 @@ VS + FS << 512 and safe_const_variant is never used.
 +   return tu_shader_create_internal(dev, shader_out, nir, key, info, ir3_key,
 +                                    key_data, key_size, layout, executable_info,
 +                                    NULL);
- }
- 
++}
++
  static void
-@@ -4092,6 +4116,16 @@
+ link_opts(nir_shader *shader, void *data)
+ {
+@@ -4090,6 +4114,7 @@ tu6_get_tessmode(const struct nir_shader *shader)
+ VkResult
+ tu_compile_shaders(struct tu_device *device,
+                    VkPipelineCreateFlags2KHR pipeline_flags,
++                   bool fragment_density_map,
+                    const VkPipelineShaderStageCreateInfo **stage_infos,
+                    nir_shader **nir,
+                    const struct tu_shader_key *keys,
+@@ -4105,6 +4130,16 @@ tu_compile_shaders(struct tu_device *device,
     struct tu_shader_info info[MESA_SHADER_STAGES] = {};
     VkResult result = VK_SUCCESS;
     void *mem_ctx = ralloc_context(NULL);
@@ -172,7 +197,7 @@ VS + FS << 512 and safe_const_variant is never used.
  
     for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
          stage = static_cast<mesa_shader_stage>(stage + 1)) {
-@@ -4229,11 +4263,12 @@
+@@ -4241,11 +4276,12 @@ tu_compile_shaders(struct tu_device *device,
        memcpy(shader_blake3, pipeline_blake3, BLAKE3_KEY_LEN);
        shader_blake3[BLAKE3_KEY_LEN] = static_cast<unsigned char>(stage);
  
@@ -190,7 +215,7 @@ VS + FS << 512 and safe_const_variant is never used.
        if (result != VK_SUCCESS) {
           goto fail;
        }
-@@ -4241,6 +4276,43 @@
+@@ -4253,11 +4289,66 @@ tu_compile_shaders(struct tu_device *device,
        stage_feedbacks[stage].duration += os_time_get_nano() - stage_start;
     }
  
@@ -200,6 +225,15 @@ VS + FS << 512 and safe_const_variant is never used.
 +           stage = static_cast<mesa_shader_stage>(stage + 1)) {
 +         if (shaders[stage])
 +            variants[stage] = shaders[stage]->variant;
++      }
++      /* Account for the exact empty FS (empty_fs_fdm when FDM is active, else
++       * empty_fs) emitted at pipeline assembly when no FS is bound (S12 / m9).
++       */
++      if (!variants[MESA_SHADER_FRAGMENT]) {
++         struct tu_shader *empty_fs =
++            fragment_density_map ? device->empty_fs_fdm : device->empty_fs;
++         if (empty_fs)
++            variants[MESA_SHADER_FRAGMENT] = empty_fs->variant;
 +      }
 +
 +      uint32_t safe_variants = ir3_trim_constlen(variants, device->compiler);
@@ -234,12 +268,29 @@ VS + FS << 512 and safe_const_variant is never used.
     ralloc_free(mem_ctx);
  
     return VK_SUCCESS;
-@@ -4250,6 +4322,8 @@
  
-    for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
-         stage = static_cast<mesa_shader_stage>(stage + 1)) {
+ fail:
++   /* Destroy deferred ir3_shaders BEFORE freeing mem_ctx, because their NIR
++    * is a child of mem_ctx (audit C15: prevents double-free on upload fail).
++    */
++   for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
++        stage = static_cast<mesa_shader_stage>(stage + 1)) {
 +      if (deferred_ir3[stage])
 +         ir3_shader_destroy(deferred_ir3[stage]);
-       if (shaders[stage]) {
-          tu_shader_destroy(device, shaders[stage]);
-       }
++   }
++
+    ralloc_free(mem_ctx);
+ 
+    for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
+diff --git a/src/freedreno/vulkan/tu_shader.h b/src/freedreno/vulkan/tu_shader.h
+index 84dabab..bf95923 100644
+--- a/src/freedreno/vulkan/tu_shader.h
++++ b/src/freedreno/vulkan/tu_shader.h
+@@ -261,6 +261,7 @@ tu_shader_key_robustness(struct tu_shader_key *key,
+ VkResult
+ tu_compile_shaders(struct tu_device *device,
+                    VkPipelineCreateFlags2KHR pipeline_flags,
++                   bool fragment_density_map,
+                    const VkPipelineShaderStageCreateInfo **stage_infos,
+                    nir_shader **nir,
+                    const struct tu_shader_key *keys,

@@ -1,5 +1,5 @@
 From: Turnip Duo <turnip-duo@local>
-Subject: [PATCH] tu: pin far-plane (gl_Position.z == w) VS draws to exact maxDepth on A7xx+
+Subject: [PATCH] tu: pin far-plane (gl_Position.z == w) VS draws to exact maxDepth on A7xx+ (C5/V3-3/m1)
 
 On Adreno, a vertex shader writing the same non-constant value to both
 gl_Position.z and gl_Position.w (including after OpenGL [-1,1]->[0,1]
@@ -10,28 +10,277 @@ stair-stepped patches.
 
 Detect last-stage, non-XFB, non-multiview vertex shaders whose single
 gl_Position.z and .w output stores share a non-constant SSA value (or
-exact 0.5*w + 0.5*w equivalent), rewrite gl_Position.z to exact 2.0*w,
+exact 0.5*w + 0.5*w equivalent), rewrite gl_Position.z to w * (1 + 2^-20),
 and disable far-plane clipping while clamping to the viewport [minDepth,
 maxDepth] range on A7xx+ so every fragment lands on exact maxDepth.
+
+Audit C5 / S4 / V3-3 / m1:
+- Decision depends solely on the vertex shader and pre-rasterization state
+  (never on linked FS inputs/outputs or VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR),
+  preserving strict position invariance across depth pre-pass + EQUAL color
+  passes reading gl_FragCoord.xy and between GPL fast-link and monolithic
+  pipelines (audit V3-3).
+- S4 silicon probe on Adreno 722 confirmed GRAS does not clamp gl_FragCoord.z
+  before FS. With w * (1 + 2^-20), any unclamped gl_FragCoord.z excess is
+  bounded to <= 2^-20 * viewport range (~9.54e-7), and dynamic depthBiasEnable
+  draws biased toward near experience at most 2^-20 (~16 D24 steps) clamp
+  absorption (documented & measured in test_c5_v3_parity, audit m1).
+- Disabled when rasterizerDiscardEnable is true, when VK_EXT_depth_clamp_control
+  uses USER_DEFINED_RANGE (statically or via dynamic state), or when static
+  depthBiasEnable is true (audit C5a, C5b).
 ---
---- a/src/freedreno/vulkan/tu_shader.h
-+++ b/src/freedreno/vulkan/tu_shader.h
-@@ -90,6 +90,12 @@
-     * rewritten to equal the layer.
-     */
-    bool per_layer_viewport;
-+
-+   /* True for a last-stage vertex shader whose gl_Position.z == gl_Position.w
-+    * (non-constant far-plane geometry) was rewritten to 2*w so A7xx+ depth
-+    * clamping lands every pixel on the exact viewport far depth.
-+    */
-+   bool far_plane_pos;
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 76ecde2..5ed19bb 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -6216,6 +6216,15 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
+       cmd->state.dirty |= TU_CMD_DIRTY_PER_VIEW_VIEWPORT;
+    }
  
-    union {
-       struct {
++   if (pipeline->program.far_plane_pos != cmd->state.far_plane_pos) {
++      cmd->state.far_plane_pos = pipeline->program.far_plane_pos;
++      cmd->state.dirty |= TU_CMD_DIRTY_RAST;
++   }
++   if (pipeline->program.far_plane_zclamp != cmd->state.far_plane_zclamp) {
++      cmd->state.far_plane_zclamp = pipeline->program.far_plane_zclamp;
++      cmd->state.dirty |= TU_CMD_DIRTY_PER_VIEW_VIEWPORT;
++   }
++
+    if (gfx_pipeline->feedback_loops != cmd->state.pipeline_feedback_loops) {
+       cmd->state.pipeline_feedback_loops = gfx_pipeline->feedback_loops;
+       cmd->state.dirty |= TU_CMD_DIRTY_FEEDBACK_LOOPS | TU_CMD_DIRTY_LRZ;
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+index ad87a67..5e1abd9 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -534,6 +534,9 @@ struct tu_cmd_state
+    bool per_layer_viewport;
+    /* See tu_pipeline::fake_single_viewport */
+    bool fake_single_viewport;
++   /* See tu_pipeline::program::far_plane_pos / far_plane_zclamp (n4) */
++   bool far_plane_pos;
++   bool far_plane_zclamp;
+ 
+    /* If per_layer_viewport is true, the maximum number of layers rendered to.
+     * We need to save this because we might not necessarily know the number of
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+index 697242a..9ed7a57 100644
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -1926,6 +1926,33 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
+       }
+ 
+       keys[last_pre_rast_stage].fdm_per_layer = builder->fdm_per_layer;
++
++      /* Gate Patch 43 far-plane rewrite (audit C5 / V3-3): depend only on
++       * pre-rasterization state so GPL pre-rast libraries and monolithic
++       * pipelines stay position-invariant. Disable for rasterizer discard,
++       * user-defined depth clamp range (static or dynamic), or static
++       * depthBiasEnable (dynamic depthBiasEnable error bounded to <= 2^-20,
++       * ~16 D24 steps; audit m1).
++       */
++      bool allow_far_plane = !builder->rasterizer_discard;
++      if (allow_far_plane &&
++          BITSET_TEST(builder->graphics_state.dynamic,
++                      MESA_VK_DYNAMIC_VP_DEPTH_CLAMP_RANGE)) {
++         allow_far_plane = false;
++      }
++      if (allow_far_plane && builder->graphics_state.vp &&
++          builder->graphics_state.vp->depth_clamp_mode ==
++             VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT) {
++         allow_far_plane = false;
++      }
++      if (allow_far_plane &&
++          !BITSET_TEST(builder->graphics_state.dynamic,
++                       MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE) &&
++          builder->graphics_state.rs &&
++          builder->graphics_state.rs->depth_bias.enable) {
++         allow_far_plane = false;
++      }
++      keys[MESA_SHADER_VERTEX].allow_far_plane_pos = allow_far_plane;
+    }
+ 
+    if (builder->state & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT) {
+@@ -2473,6 +2500,18 @@ tu_emit_program_state(struct tu_cs *sub_cs,
+        (shaders[MESA_SHADER_FRAGMENT]->fs.has_fdm &&
+        dev->physical_device->info->props.has_per_view_viewport));
+    prog->per_layer_viewport = last_shader->per_layer_viewport;
++   prog->far_plane_pos = (last_shader == shaders[MESA_SHADER_VERTEX]) &&
++                         last_shader->far_plane_pos;
++   /* Keep [0,1] depth clamp at viewport emit time when the bound FS writes
++    * gl_FragDepth so explicit FS depths outside [minDepth, maxDepth] are not
++    * clamped to the viewport range (audit n4), while still disabling far clip
++    * in tu6_emit_rast() via far_plane_pos.
++    */
++   prog->far_plane_zclamp =
++      prog->far_plane_pos &&
++      !(shaders[MESA_SHADER_FRAGMENT] &&
++        shaders[MESA_SHADER_FRAGMENT]->variant &&
++        shaders[MESA_SHADER_FRAGMENT]->variant->writes_pos);
+    prog->fake_single_viewport =
+       (prog->per_view_viewport &&
+        !dev->vk.enabled_features.multiviewPerViewViewports) ||
+@@ -2602,7 +2641,8 @@ template <chip CHIP>
+ static unsigned
+ tu6_viewport_size(struct tu_device *dev,
+                   const struct vk_viewport_state *vp,
+-                  const struct vk_rasterization_state *rs)
++                  const struct vk_rasterization_state *rs,
++                  bool far_plane_pos)
+ {
+    return 1 + 2 * tu6_viewport_nregs<CHIP>(vp);
+ }
+@@ -2611,7 +2651,8 @@ template <chip CHIP>
+ static void
+ tu6_emit_viewport(struct tu_cs *cs,
+                   const struct vk_viewport_state *vp,
+-                  const struct vk_rasterization_state *rs)
++                  const struct vk_rasterization_state *rs,
++                  bool far_plane_pos)
+ {
+    VkExtent2D guardband = {511, 511};
+    tu_crb crb = cs->crb(tu6_viewport_nregs<CHIP>(vp));
+@@ -2685,7 +2726,8 @@ tu6_emit_viewport(struct tu_cs *cs,
+     * VK_EXT_depth_clamp_zero_one we have to always enable clamp and manually
+     * set range to [0,1] when rs->depth_clamp_enable is false.
+     */
+-   bool zero_one_depth_clamp = CHIP >= A7XX && !rs->depth_clamp_enable;
++   bool zero_one_depth_clamp =
++      CHIP >= A7XX && !rs->depth_clamp_enable && !far_plane_pos;
+ 
+    for (uint32_t i = 0; i < vp->viewport_count; i++) {
+       const VkViewport *viewport = &vp->viewports[i];
+@@ -2726,6 +2768,7 @@ struct apply_viewport_state {
+    /* See tu_pipeline::fake_single_viewport */
+    bool fake_single_viewport;
+    bool custom_resolve;
++   bool far_plane_pos;
+ };
+ 
+ /* It's a hardware restriction that the window offset (i.e. common_bin_offset)
+@@ -2851,13 +2894,14 @@ fdm_apply_viewports(struct tu_cmd_buffer *cmd, struct tu_cs *cs, void *data,
+       vp.viewports[i].y = scale_y * viewport.y + offset.y;
+    }
+ 
+-   TU_CALLX(cs->device, tu6_emit_viewport)(cs, &vp, &state->rs);
++   TU_CALLX(cs->device, tu6_emit_viewport)(cs, &vp, &state->rs, state->far_plane_pos);
+ }
+ 
+ static void
+ tu6_emit_viewport_fdm(struct tu_cs *cs, struct tu_cmd_buffer *cmd,
+                       const struct vk_viewport_state *vp,
+-                      const struct vk_rasterization_state *rs)
++                      const struct vk_rasterization_state *rs,
++                      bool far_plane_pos)
+ {
+    unsigned num_views = MAX2(cmd->state.pass->num_views, 1);
+    struct apply_viewport_state state = {
+@@ -2867,12 +2911,13 @@ tu6_emit_viewport_fdm(struct tu_cs *cs, struct tu_cmd_buffer *cmd,
+          !cmd->state.per_layer_viewport,
+       .fake_single_viewport = cmd->state.fake_single_viewport,
+       .custom_resolve = cmd->state.subpass->custom_resolve,
++      .far_plane_pos = far_plane_pos,
+    };
+    if (cmd->state.per_view_viewport)
+       state.vp.viewport_count = num_views;
+    else if (cmd->state.per_layer_viewport)
+       state.vp.viewport_count = cmd->state.max_fdm_layers;
+-   unsigned size = TU_CALLX(cmd->device, tu6_viewport_size)(cmd->device, &state.vp, &state.rs);
++   unsigned size = TU_CALLX(cmd->device, tu6_viewport_size)(cmd->device, &state.vp, &state.rs, state.far_plane_pos);
+    tu_cs_begin_sub_stream(&cmd->sub_cs, size, cs);
+    tu_create_fdm_bin_patchpoint(cmd, cs, size, TU_FDM_NONE,
+                                 fdm_apply_viewports, state);
+@@ -3517,7 +3562,8 @@ tu6_rast_size(struct tu_device *dev,
+               bool multiview,
+               bool per_view_viewport,
+               bool disable_fs,
+-              bool fdm)
++              bool fdm,
++              bool far_plane_pos)
+ {
+    if (CHIP == A6XX && dev->physical_device->info->props.is_a702) {
+       return 17;
+@@ -3536,7 +3582,8 @@ tu6_emit_rast(struct tu_cs *cs,
+               bool multiview,
+               bool per_view_viewport,
+               bool disable_fs,
+-              bool fdm)
++              bool fdm,
++              bool far_plane_pos)
+ {
+    enum a5xx_line_mode line_mode =
+       rs->line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM_KHR ?
+@@ -3565,9 +3612,9 @@ tu6_emit_rast(struct tu_cs *cs,
+    tu_cs_emit_regs(cs,
+                    GRAS_CL_CNTL(CHIP,
+                      .znear_clip_disable = !depth_clip_enable,
+-                     .zfar_clip_disable = !depth_clip_enable,
++                     .zfar_clip_disable = !depth_clip_enable || far_plane_pos,
+                      /* To support VK_EXT_depth_clamp_zero_one on a7xx+ */
+-                     .z_clamp_enable = rs->depth_clamp_enable || CHIP >= A7XX,
++                     .z_clamp_enable = rs->depth_clamp_enable || far_plane_pos || CHIP >= A7XX,
+                      .zero_gb_scale_z = vp->depth_clip_negative_one_to_one ? 0 : 1,
+                      .vp_clip_code_ignore = 1));
+ 
+@@ -4041,7 +4088,8 @@ tu_pipeline_builder_emit_state(struct tu_pipeline_builder *builder,
+       !(fs && fs->fs.has_fdm);
+    DRAW_STATE_COND(viewport, TU_DYNAMIC_STATE_VIEWPORT, no_per_view_viewport,
+                    builder->graphics_state.vp,
+-                   builder->graphics_state.rs);
++                   builder->graphics_state.rs,
++                   pipeline->program.far_plane_zclamp);
+    DRAW_STATE_COND(scissor, TU_DYNAMIC_STATE_SCISSOR, no_per_view_viewport,
+               builder->graphics_state.vp);
+    DRAW_STATE(sample_locations,
+@@ -4118,7 +4166,8 @@ tu_pipeline_builder_emit_state(struct tu_pipeline_builder *builder,
+                       builder->device->physical_device->info->props.has_hw_multiview,
+                    pipeline->program.per_view_viewport,
+                    pipeline->disable_fs.disable_fs,
+-                   builder->fragment_density_map);
++                   builder->fragment_density_map,
++                   pipeline->program.far_plane_pos);
+    DRAW_STATE_COND(ds, TU_DYNAMIC_STATE_DS,
+               attachments_valid,
+               builder->graphics_state.ds,
+@@ -4319,7 +4368,8 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
+ 
+    DRAW_STATE_FDM(viewport, TU_DYNAMIC_STATE_VIEWPORT,
+                   &cmd->vk.dynamic_graphics_state.vp,
+-                  &cmd->vk.dynamic_graphics_state.rs);
++                  &cmd->vk.dynamic_graphics_state.rs,
++                  cmd->state.far_plane_zclamp);
+    DRAW_STATE_FDM(scissor, TU_DYNAMIC_STATE_SCISSOR,
+                   &cmd->vk.dynamic_graphics_state.vp);
+    DRAW_STATE(sample_locations,
+@@ -4393,7 +4443,8 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
+                    hw_multiview,
+                    cmd->state.per_view_viewport,
+                    cmd->state.disable_fs,
+-                   cmd->state.has_fdm);
++                   cmd->state.has_fdm,
++                   cmd->state.far_plane_pos);
+    DRAW_STATE_COND(ds, TU_DYNAMIC_STATE_DS,
+               cmd->state.dirty & TU_CMD_DIRTY_SUBPASS,
+               &cmd->vk.dynamic_graphics_state.ds,
+diff --git a/src/freedreno/vulkan/tu_pipeline.h b/src/freedreno/vulkan/tu_pipeline.h
+index f9b4c7c..1884f0a 100644
+--- a/src/freedreno/vulkan/tu_pipeline.h
++++ b/src/freedreno/vulkan/tu_pipeline.h
+@@ -159,6 +159,9 @@ struct tu_program_state
+        */
+       bool fake_single_viewport;
+ 
++      bool far_plane_pos;
++      bool far_plane_zclamp;
++
+       bool writes_shading_rate;
+       bool reads_shading_rate;
+       bool uses_ray_intersection;
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index 2b6a60f..a7fdd55 100644
 --- a/src/freedreno/vulkan/tu_shader.cc
 +++ b/src/freedreno/vulkan/tu_shader.cc
-@@ -3440,6 +3440,7 @@
+@@ -3440,6 +3440,7 @@ tu_shader_cache_process_blob(IO &io, struct tu_shader *shader)
     io.u32(shader->view_mask);
     io.u8(shader->active_desc_sets);
     io.boolean(shader->per_layer_viewport);
@@ -39,7 +288,7 @@ maxDepth] range on A7xx+ so every fragment lands on exact maxDepth.
  
     io.variant(shader->variant);
  
-@@ -3680,6 +3681,159 @@
+@@ -3680,6 +3681,170 @@ tu_lower_nir(struct tu_device *dev,
        lower_alpha_to_coverage(nir);
  }
  
@@ -121,8 +370,19 @@ maxDepth] range on A7xx+ so every fragment lands on exact maxDepth.
 +/* On Adreno, a far-plane triangle with gl_Position.z == gl_Position.w (non-
 + * constant w) can rasterize pixels 1 ULP under the viewport far depth, causing
 + * subsequent EQUAL passes over the same skybox mesh (e.g. MK8D Sky-High Sundae)
-+ * to fail in stair-stepped patches. Rewriting z to exact 2*w and disabling far
-+ * clipping with viewport depth clamping pins every pixel to exact maxDepth.
++ * to fail in stair-stepped patches. Rewriting z to w * (1 + 2^-20) (+8 ULPs)
++ * and disabling far clipping with viewport depth clamping pins every pixel to
++ * exact maxDepth.
++ *
++ * Verified on Adreno 722 (audit S4 / V3-3): GRAS does not clamp gl_FragCoord.z
++ * before FS. Because the decision must depend only on the vertex shader and
++ * pre-rasterization state (preserving position invariance across pre-pass /
++ * EQUAL gl_FragCoord.xy passes and GPL fast-link vs monolithic pipelines),
++ * we do not gate on FS inputs/outputs or LIBRARY_BIT. Using w * (1 + 2^-20)
++ * bounds any unclamped gl_FragCoord.z excess to <= 2^-20 * viewport range
++ * (~9.54e-7) and bounds dynamic depthBiasEnable error toward near to <= 16
++ * D24 steps (audit m1). Disabled for rasterizerDiscard, USER_DEFINED_RANGE
++ * depth clamp (static or dynamic), and static depthBiasEnable (audit C5).
 + */
 +static bool
 +tu_nir_lower_far_plane_pos(nir_shader *nir)
@@ -179,7 +439,7 @@ maxDepth] range on A7xx+ so every fragment lands on exact maxDepth.
 +   b.fp_math_ctrl = nir_fp_exact;
 +
 +   nir_def *w_val = nir_mov_scalar(&b, w_sc);
-+   nir_def *z2 = nir_fmul_imm(&b, w_val, 2.0);
++   nir_def *z2 = nir_fmul_imm(&b, w_val, 1.0f + 0x1p-20f);
 +   nir_def *orig = z_store->src[0].ssa;
 +   unsigned z_ch = 2 - nir_intrinsic_component(z_store);
 +   nir_def *new_val;
@@ -199,13 +459,13 @@ maxDepth] range on A7xx+ so every fragment lands on exact maxDepth.
  VkResult
  tu_shader_create(struct tu_device *dev,
                   struct tu_shader **shader_out,
-@@ -3728,6 +3882,18 @@
-    init_ir3_nir_options(&nir_options, key);
+@@ -3729,6 +3894,19 @@ tu_shader_create(struct tu_device *dev,
  
     ir3_finalize_nir(dev->compiler, &nir_options, nir);
-+
+ 
 +   if (dev->physical_device->info->chip >= 7 &&
 +       nir->info.stage == MESA_SHADER_VERTEX &&
++       key->allow_far_plane_pos &&
 +       !ir3_key->has_gs && !ir3_key->tessellation &&
 +       !nir->xfb_info && !key->multiview_mask) {
 +      bool far_plane = false;
@@ -215,195 +475,34 @@ maxDepth] range on A7xx+ so every fragment lands on exact maxDepth.
 +         NIR_PASS(_, nir, nir_opt_dce);
 +      }
 +   }
- 
++
     /* This has to happen after finalizing, so that we know the final bitsize
      * after vectorizing.
---- a/src/freedreno/vulkan/tu_pipeline.h
-+++ b/src/freedreno/vulkan/tu_pipeline.h
-@@ -159,6 +159,8 @@
-        */
-       bool fake_single_viewport;
- 
-+      bool far_plane_pos;
-+
-       bool writes_shading_rate;
-       bool reads_shading_rate;
-       bool uses_ray_intersection;
---- a/src/freedreno/vulkan/tu_pipeline.cc
-+++ b/src/freedreno/vulkan/tu_pipeline.cc
-@@ -2479,6 +2479,8 @@
-        (shaders[MESA_SHADER_FRAGMENT]->fs.has_fdm &&
-        dev->physical_device->info->props.has_per_view_viewport));
-    prog->per_layer_viewport = last_shader->per_layer_viewport;
-+   prog->far_plane_pos = (last_shader == shaders[MESA_SHADER_VERTEX]) &&
-+                         last_shader->far_plane_pos;
-    prog->fake_single_viewport =
-       (prog->per_view_viewport &&
-        !dev->vk.enabled_features.multiviewPerViewViewports) ||
-@@ -2608,7 +2610,8 @@
- static unsigned
- tu6_viewport_size(struct tu_device *dev,
-                   const struct vk_viewport_state *vp,
--                  const struct vk_rasterization_state *rs)
-+                  const struct vk_rasterization_state *rs,
-+                  bool far_plane_pos)
- {
-    return 1 + 2 * tu6_viewport_nregs<CHIP>(vp);
- }
-@@ -2617,7 +2620,8 @@
- static void
- tu6_emit_viewport(struct tu_cs *cs,
-                   const struct vk_viewport_state *vp,
--                  const struct vk_rasterization_state *rs)
-+                  const struct vk_rasterization_state *rs,
-+                  bool far_plane_pos)
- {
-    VkExtent2D guardband = {511, 511};
-    tu_crb crb = cs->crb(tu6_viewport_nregs<CHIP>(vp));
-@@ -2691,7 +2695,8 @@
-     * VK_EXT_depth_clamp_zero_one we have to always enable clamp and manually
-     * set range to [0,1] when rs->depth_clamp_enable is false.
      */
--   bool zero_one_depth_clamp = CHIP >= A7XX && !rs->depth_clamp_enable;
-+   bool zero_one_depth_clamp =
-+      CHIP >= A7XX && !rs->depth_clamp_enable && !far_plane_pos;
- 
-    for (uint32_t i = 0; i < vp->viewport_count; i++) {
-       const VkViewport *viewport = &vp->viewports[i];
-@@ -2732,6 +2737,7 @@
-    /* See tu_pipeline::fake_single_viewport */
-    bool fake_single_viewport;
-    bool custom_resolve;
-+   bool far_plane_pos;
- };
- 
- /* It's a hardware restriction that the window offset (i.e. common_bin_offset)
-@@ -2857,13 +2863,14 @@
-       vp.viewports[i].y = scale_y * viewport.y + offset.y;
-    }
- 
--   TU_CALLX(cs->device, tu6_emit_viewport)(cs, &vp, &state->rs);
-+   TU_CALLX(cs->device, tu6_emit_viewport)(cs, &vp, &state->rs, state->far_plane_pos);
- }
- 
- static void
- tu6_emit_viewport_fdm(struct tu_cs *cs, struct tu_cmd_buffer *cmd,
-                       const struct vk_viewport_state *vp,
--                      const struct vk_rasterization_state *rs)
-+                      const struct vk_rasterization_state *rs,
-+                      bool far_plane_pos)
- {
-    unsigned num_views = MAX2(cmd->state.pass->num_views, 1);
-    struct apply_viewport_state state = {
-@@ -2873,12 +2880,13 @@
-          !cmd->state.per_layer_viewport,
-       .fake_single_viewport = cmd->state.fake_single_viewport,
-       .custom_resolve = cmd->state.subpass->custom_resolve,
-+      .far_plane_pos = far_plane_pos,
-    };
-    if (cmd->state.per_view_viewport)
-       state.vp.viewport_count = num_views;
-    else if (cmd->state.per_layer_viewport)
-       state.vp.viewport_count = cmd->state.max_fdm_layers;
--   unsigned size = TU_CALLX(cmd->device, tu6_viewport_size)(cmd->device, &state.vp, &state.rs);
-+   unsigned size = TU_CALLX(cmd->device, tu6_viewport_size)(cmd->device, &state.vp, &state.rs, state.far_plane_pos);
-    tu_cs_begin_sub_stream(&cmd->sub_cs, size, cs);
-    tu_create_fdm_bin_patchpoint(cmd, cs, size, TU_FDM_NONE,
-                                 fdm_apply_viewports, state);
-@@ -3523,7 +3531,8 @@
-               bool multiview,
-               bool per_view_viewport,
-               bool disable_fs,
--              bool fdm)
-+              bool fdm,
-+              bool far_plane_pos)
- {
-    if (CHIP == A6XX && dev->physical_device->info->props.is_a702) {
-       return 17;
-@@ -3542,7 +3551,8 @@
-               bool multiview,
-               bool per_view_viewport,
-               bool disable_fs,
--              bool fdm)
-+              bool fdm,
-+              bool far_plane_pos)
- {
-    enum a5xx_line_mode line_mode =
-       rs->line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM_KHR ?
-@@ -3571,9 +3581,9 @@
-    tu_cs_emit_regs(cs,
-                    GRAS_CL_CNTL(CHIP,
-                      .znear_clip_disable = !depth_clip_enable,
--                     .zfar_clip_disable = !depth_clip_enable,
-+                     .zfar_clip_disable = !depth_clip_enable || far_plane_pos,
-                      /* To support VK_EXT_depth_clamp_zero_one on a7xx+ */
--                     .z_clamp_enable = rs->depth_clamp_enable || CHIP >= A7XX,
-+                     .z_clamp_enable = rs->depth_clamp_enable || far_plane_pos || CHIP >= A7XX,
-                      .zero_gb_scale_z = vp->depth_clip_negative_one_to_one ? 0 : 1,
-                      .vp_clip_code_ignore = 1));
- 
-@@ -4047,7 +4057,8 @@
-       !(fs && fs->fs.has_fdm);
-    DRAW_STATE_COND(viewport, TU_DYNAMIC_STATE_VIEWPORT, no_per_view_viewport,
-                    builder->graphics_state.vp,
--                   builder->graphics_state.rs);
-+                   builder->graphics_state.rs,
-+                   pipeline->program.far_plane_pos);
-    DRAW_STATE_COND(scissor, TU_DYNAMIC_STATE_SCISSOR, no_per_view_viewport,
-               builder->graphics_state.vp);
-    DRAW_STATE(sample_locations,
-@@ -4124,7 +4135,8 @@
-                       builder->device->physical_device->info->props.has_hw_multiview,
-                    pipeline->program.per_view_viewport,
-                    pipeline->disable_fs.disable_fs,
--                   builder->fragment_density_map);
-+                   builder->fragment_density_map,
-+                   pipeline->program.far_plane_pos);
-    DRAW_STATE_COND(ds, TU_DYNAMIC_STATE_DS,
-               attachments_valid,
-               builder->graphics_state.ds,
-@@ -4325,7 +4337,8 @@
- 
-    DRAW_STATE_FDM(viewport, TU_DYNAMIC_STATE_VIEWPORT,
-                   &cmd->vk.dynamic_graphics_state.vp,
--                  &cmd->vk.dynamic_graphics_state.rs);
-+                  &cmd->vk.dynamic_graphics_state.rs,
-+                  cmd->state.far_plane_pos);
-    DRAW_STATE_FDM(scissor, TU_DYNAMIC_STATE_SCISSOR,
-                   &cmd->vk.dynamic_graphics_state.vp);
-    DRAW_STATE(sample_locations,
-@@ -4399,7 +4412,8 @@
-                    hw_multiview,
-                    cmd->state.per_view_viewport,
-                    cmd->state.disable_fs,
--                   cmd->state.has_fdm);
-+                   cmd->state.has_fdm,
-+                   cmd->state.far_plane_pos);
-    DRAW_STATE_COND(ds, TU_DYNAMIC_STATE_DS,
-               cmd->state.dirty & TU_CMD_DIRTY_SUBPASS,
-               &cmd->vk.dynamic_graphics_state.ds,
---- a/src/freedreno/vulkan/tu_cmd_buffer.h
-+++ b/src/freedreno/vulkan/tu_cmd_buffer.h
-@@ -534,6 +534,8 @@
+diff --git a/src/freedreno/vulkan/tu_shader.h b/src/freedreno/vulkan/tu_shader.h
+index e729d44..84dabab 100644
+--- a/src/freedreno/vulkan/tu_shader.h
++++ b/src/freedreno/vulkan/tu_shader.h
+@@ -91,6 +91,12 @@ struct tu_shader
+     */
     bool per_layer_viewport;
-    /* See tu_pipeline::fake_single_viewport */
-    bool fake_single_viewport;
-+   /* See tu_pipeline::program::far_plane_pos */
+ 
++   /* True for a last-stage vertex shader whose gl_Position.z == gl_Position.w
++    * (non-constant far-plane geometry) was rewritten to w * (1 + 2^-20) so
++    * A7xx+ depth clamping lands every pixel on the exact viewport far depth.
++    */
 +   bool far_plane_pos;
- 
-    /* If per_layer_viewport is true, the maximum number of layers rendered to.
-     * We need to save this because we might not necessarily know the number of
---- a/src/freedreno/vulkan/tu_cmd_buffer.cc
-+++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
-@@ -6198,6 +6198,11 @@
-       cmd->state.fake_single_viewport =
-          pipeline->program.fake_single_viewport;
-       cmd->state.dirty |= TU_CMD_DIRTY_PER_VIEW_VIEWPORT;
-+   }
 +
-+   if (pipeline->program.far_plane_pos != cmd->state.far_plane_pos) {
-+      cmd->state.far_plane_pos = pipeline->program.far_plane_pos;
-+      cmd->state.dirty |= TU_CMD_DIRTY_RAST | TU_CMD_DIRTY_PER_VIEW_VIEWPORT;
-    }
+    union {
+       struct {
+          unsigned patch_type;
+@@ -141,7 +147,8 @@ struct tu_shader_key {
+    bool lower_view_index_to_device_index : 1;
+    bool custom_resolve : 1;
+    bool emulate_alpha_to_coverage : 1;
+-   uint32_t padding : 23;
++   bool allow_far_plane_pos : 1;
++   uint32_t padding : 22;
  
-    if (gfx_pipeline->feedback_loops != cmd->state.pipeline_feedback_loops) {
+    enum ir3_wavesize_option api_wavesize, real_wavesize;
+ 

@@ -1,28 +1,110 @@
 From: Turnip Duo
-Subject: tu/kgsl: Vulkan context flags, priority, thermally-safe GPU+L3 constraints, and L1 preemption restore
+Subject: tu/kgsl: Vulkan context flags, VK_KHR_global_priority, thermally-safe GPU+L3 constraints, L1 preemption restore, and A7xx RB_UNKNOWN_88F0/0x88db reset
 
 On Retroid Pocket Duo (Adreno 722, Android 16 / Linux 6.6.127 KGSL):
 1. Advertise KGSL_CONTEXT_TYPE_VK, drop legacy KGSL_CONTEXT_SAVE_GMEM (matching
    Qualcomm's OEM Adreno 722 Vulkan driver 0x005080d2), add KGSL_CONTEXT_NO_SNAPSHOT,
-   and set interactive KGSL priority (default 2, configurable via TU_KGSL_PRIORITY)
-   with graceful fallback for older kernels.
+   and wire real VK_KHR_global_priority on KGSL (submitqueue_priority_count = 4,
+   exposing LOW / MEDIUM / HIGH and rejecting REALTIME; verified via KGSL ioctl
+   interception against OEM 1.3.284):
+   - VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR   -> KGSL prio 4  (RB1, matches OEM 0x005040d2)
+   - VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR -> KGSL prio 8  (RB2, matches OEM 0x005080d2, default)
+   - VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR    -> KGSL prio 12 (RB3, matches OEM 0x0050c0d2)
+   - TU_QUEUE_SPARSE                     -> KGSL prio 8  (RB2)
+   Defaulting normal MEDIUM contexts to KGSL prio 8 (RB2) instead of RB0 (prio 2)
+   eliminates SurfaceFlinger (RB1) and dual-screen 2nd-screen (RB2) starvation.
+   TU_KGSL_PRIORITY=0..15 remains available as an explicit override (-1 default).
 2. Apply thermally-safe KGSL_PROP_PWR_CONSTRAINT + KGSL_PROP_L3_PWR_CONSTRAINT
    (KGSL_CONSTRAINT_PWR_MAX, always bounded by kernel thermal_pwrlevel; never
-   touches KGSL_PROP_PWRCTRL) on queue creation and clear both on queue destroy
-   (opt-out TU_NO_PWR_CONSTRAINT=1). For Peanuts Native (engine_name "nxnative"),
-   skip Turnip's permanent GPU core PWR_MAX override (opt-in
-   TU_FORCE_PWR_CONSTRAINT=1) so its dynamic GPU governor prevents thermal soak
-   in prewarm/menus, while keeping KGSL_PROP_L3_PWR_CONSTRAINT active because
-   nxnative never sets L3/DDR bus constraints.
-3. Restore SP_UPDATE_CNTL and tu_init_hw_rp() in tu_emit_bin_preamble() so L1
-   skipsaverestore preemption between GMEM tiles cleanly restores SP/VPC/RB state
-   (verified 30/30 bit-exact across active SurfaceFlinger preemptions).
+   touches KGSL_PROP_PWRCTRL) on MEDIUM/HIGH graphics queue creation and clear both
+   on queue destroy (opt-out TU_NO_PWR_CONSTRAINT=1). Skip permanent GPU core
+   PWR_MAX for Peanuts Native (engine_name "nxnative", opt-in
+   TU_FORCE_PWR_CONSTRAINT=1) and for LOW-priority / sparse queues so background
+   and 2nd-screen contexts do not force peak GPU clocks.
+3. Fix A7xx BIN_PREAMBLE preemption restore and re-emit per-tile RB clear state
+   (audit V3-4):
+   - Hardware CP_MEM_WRITE markers inside tu_emit_bin_preamble() proved that on
+     Adreno 722 KGSL, upstream's second CP_SET_AMBLE(bin_preamble_bv_entry) under
+     CP_SET_THREAD_BV overwrites the BR BIN_PREAMBLE slot (br_hits=0, bv_hits=387
+     across 848 preemptions), causing BR preemption resumes to execute
+     bin_preamble_bv_entry which skips emit_rb_ccu_cntl() and
+     tu7_emit_tile_render_begin_regs(). Emit BV BIN_PREAMBLE only when concurrent
+     binning is enabled and before BR BIN_PREAMBLE so BR always restores
+     RB_CCU_CNTL, RB_BUFFER_CNTL, and RB_CLEAR_TARGET.
+   - Wrap the BR-only emit_rb_ccu_cntl() and tu7_emit_tile_render_begin_regs()
+     writes inside tu_emit_bin_preamble() with CP_COND_REG_EXEC(THREAD_MODE | BR)
+     on A7xx so bin_preamble_entry is also safe if preemption resumes during the
+     brief non-CB CP_SET_THREAD_BV INC_BV_COUNT / RM7_BIN_VISIBILITY_END window.
+   - Also keep SP_UPDATE_CNTL + tu_init_hw_rp() in tu_emit_bin_preamble() and
+     keep the 4-dword per-tile tu7_emit_tile_render_begin_regs() emission in
+     tu6_emit_tile_select() as defense-in-depth on A7xx+.
+4. Reset RB_UNKNOWN_88F0 (0x88f0) and RB_RESOLVE_SYSTEM_BUFFER_ARRAY_PITCH
+   (0x88db, audit p2) on A7xx as well as A6xx in tu6_init_static_regs() and
+   widen RB_UNKNOWN_88F0's XML variant from A6XX to A6XX-A7XX:
+   - Hardware CP_REG_TO_MEM scans on Adreno 722 KGSL caught co-resident RB2 OEM
+     contexts (e.g. com.rp.gameassistant at 10 Hz) leaving 0x88f0=1 across
+     intra-ringbuffer switches (clipping subsequent Turnip GMEM LOAD_OP_CLEAR
+     and STORE_OP_STORE to a stale band) and non-zero 0x88db (outside Turnip's
+     4-dword 0x88d7..0x88da resolve write).
 ---
+diff --git a/src/freedreno/registers/adreno/a6xx.xml b/src/freedreno/registers/adreno/a6xx.xml
+index 9462058..4bfeeb2 100644
+--- a/src/freedreno/registers/adreno/a6xx.xml
++++ b/src/freedreno/registers/adreno/a6xx.xml
+@@ -2706,8 +2706,10 @@ by a particular renderpass/blit.
+ 		<bitfield name="FULL_IN_GMEM" pos="0" type="boolean"/>
+ 	</reg32>
+ 
+-	<!-- always 0x0 ? -->
+-	<reg32 offset="0x88f0" name="RB_UNKNOWN_88F0" low="0" high="11" variants="A6XX" usage="resolve"/>
++	<!-- always 0x0 ? On A7xx (Adreno 722 KGSL), co-resident OEM RB2
++	     contexts can leave 0x88f0=1 across intra-ringbuffer switches,
++	     clipping Turnip GMEM clears/stores unless reset in static init. -->
++	<reg32 offset="0x88f0" name="RB_UNKNOWN_88F0" low="0" high="11" variants="A6XX-A7XX" usage="resolve"/>
+ 	<!-- could be for separate stencil? (or may not be a flag buffer at all) -->
+ 	<reg64 offset="0x88f1" name="RB_UNK_FLAG_BUFFER_BASE" type="waddress" align="64" variants="A6XX"/>
+ 	<reg32 offset="0x88f3" name="RB_UNK_FLAG_BUFFER_PITCH" type="a6xx_flag_buffer_pitch" variants="A6XX"/>
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
-index 4e71581..d173698 100644
+index 62fb30a..f537dac 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
-@@ -2468,7 +2468,27 @@ template <chip CHIP>
+@@ -1722,11 +1722,13 @@ tu6_emit_tile_select(struct tu_cmd_buffer *cmd,
+    if (fdm_offsets && (tile->pos.x == 0 || tile->pos.y == 0))
+       disable_lrz = true;
+ 
+-   /* When using custom resolve we need to re-emit these regs as they are
+-    * overwritten when switching to sysmem.
++   /* Re-emit RB_BUFFER_CNTL (GMEM) and RB_CLEAR_TARGET (CLEAR_MODE_GMEM) at
++    * every tile start on A7xx+: both after custom resolve sysmem transitions
++    * and after L1 preemption by SYSMEM contexts (such as SurfaceFlinger on
++    * Adreno 722 KGSL) where RB_CLEAR_TARGET is not restored and would cause
++    * subsequent tile clears to wipe the entire DRAM surface.
+     */
+-   if (CHIP >= A7XX &&
+-       cmd->state.pass->subpasses[cmd->state.pass->subpass_count - 1].custom_resolve) {
++   if (CHIP >= A7XX) {
+       tu7_emit_tile_render_begin_regs<CHIP>(cs);
+    }
+ 
+@@ -2355,8 +2357,17 @@ tu6_init_static_regs(struct tu_device *dev, struct tu_cs *cs)
+       tu_cs_emit_write_reg(cs, REG_A6XX_RB_UNKNOWN_881C, 0);
+       tu_cs_emit_write_reg(cs, REG_A6XX_RB_UNKNOWN_881D, 0);
+       tu_cs_emit_write_reg(cs, REG_A6XX_RB_UNKNOWN_881E, 0);
++   }
+ 
++   if (CHIP <= A7XX) {
++      /* Reset RB_UNKNOWN_88F0 (0x88f0) and RB_RESOLVE_SYSTEM_BUFFER_ARRAY_PITCH
++       * (0x88db) on A7xx as well as A6xx: co-resident OEM RB2 contexts leave
++       * 0x88f0=1 (clipping GMEM LOAD_OP_CLEAR/STORE_OP_STORE) and non-zero
++       * 0x88db (outside Turnip's 4-dword 0x88d7..0x88da resolve write, audit p2)
++       * across intra-ringbuffer switches on Adreno 722 KGSL.
++       */
+       tu_cs_emit_regs(cs, RB_UNKNOWN_88F0(CHIP));
++      tu_cs_emit_write_reg(cs, REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_ARRAY_PITCH, 0);
+    }
+ 
+    tu_cs_emit_regs(cs, VPC_REPLACE_MODE_CNTL(CHIP, false));
+@@ -2468,14 +2479,44 @@ template <chip CHIP>
  static void
  tu_emit_bin_preamble(struct tu_device *dev, struct tu_cs *cs, bool bv)
  {
@@ -48,31 +130,96 @@ index 4e71581..d173698 100644
     tu6_init_static_regs<CHIP>(dev, cs);
 +   tu_init_hw_rp<CHIP>(cs);
  
-    if (!bv)
-       emit_rb_ccu_cntl<CHIP>(cs, dev, true);
-@@ -2489,7 +2509,7 @@ VkResult
+-   if (!bv)
+-      emit_rb_ccu_cntl<CHIP>(cs, dev, true);
+    emit_vpc_attr_buf<CHIP>(cs, dev, true);
+ 
+-   if (CHIP >= A7XX && !bv) {
+-      tu7_emit_tile_render_begin_regs<CHIP>(cs);
++   /* Guard BR-only RB CCU and tile-render-begin registers with
++    * CP_COND_REG_EXEC(THREAD_MODE | BR) on A7xx so bin_preamble_entry is
++    * safe even if a preemption resumes while CP_SET_THREAD_BV is active
++    * during the brief non-CB INC_BV_COUNT / RM7_BIN_VISIBILITY_END window.
++    */
++   if (!bv) {
++      if (CHIP == A7XX)
++         tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) |
++                                CP_COND_REG_EXEC_0_BR);
++      emit_rb_ccu_cntl<CHIP>(cs, dev, true);
++      if (CHIP >= A7XX)
++         tu7_emit_tile_render_begin_regs<CHIP>(cs);
++      if (CHIP == A7XX)
++         tu_cond_exec_end(cs);
+    }
+ 
+    if (CHIP == A6XX) {
+@@ -2489,7 +2530,7 @@ VkResult
  tu_init_bin_preamble(struct tu_device *device)
  {
     struct tu_cs preamble_cs;
 -   VkResult result = tu_cs_begin_sub_stream(&device->sub_cs, 256, &preamble_cs);
-+   VkResult result = tu_cs_begin_sub_stream(&device->sub_cs, 320, &preamble_cs);
++   VkResult result = tu_cs_begin_sub_stream(&device->sub_cs, 352, &preamble_cs);
     if (result != VK_SUCCESS)
        return vk_startup_errorf(device->instance, result, "bin restore");
  
-@@ -2498,7 +2518,7 @@ tu_init_bin_preamble(struct tu_device *device)
+@@ -2498,7 +2539,7 @@ tu_init_bin_preamble(struct tu_device *device)
     device->bin_preamble_entry = tu_cs_end_sub_stream(&device->sub_cs, &preamble_cs);
  
     if (device->physical_device->info->chip >= 7) {
 -      result = tu_cs_begin_sub_stream(&device->sub_cs, 256, &preamble_cs);
-+      result = tu_cs_begin_sub_stream(&device->sub_cs, 320, &preamble_cs);
++      result = tu_cs_begin_sub_stream(&device->sub_cs, 352, &preamble_cs);
        if (result != VK_SUCCESS)
           return vk_startup_errorf(device->instance, result, "bin restore");
  
+@@ -2628,14 +2669,17 @@ tu_init_hw(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+ 
+    bool track_preempt_latency = dev->autotune->emit_preempt_latency_tracking_setup(cmd, cs);
+ 
+-   tu_cs_emit_pkt7(cs, CP_SET_AMBLE, 3);
+-   tu_cs_emit_qw(cs, cmd->device->bin_preamble_entry.bo->iova +
+-                     cmd->device->bin_preamble_entry.offset);
+-   tu_cs_emit(cs, CP_SET_AMBLE_2_DWORDS(cmd->device->bin_preamble_entry.size /
+-                                        sizeof(uint32_t)) |
+-                  CP_SET_AMBLE_2_TYPE(BIN_PREAMBLE_AMBLE_TYPE));
+-
+-   if (CHIP >= A7XX) {
++   /* On Adreno 7xx (confirmed on Adreno 722 Linux 6.6 KGSL via BIN_PREAMBLE
++    * CP_MEM_WRITE markers: br_hits=0, bv_hits=387), emitting the BV
++    * CP_SET_AMBLE(BIN_PREAMBLE_AMBLE_TYPE) after the BR one overwrites the BR
++    * bin preamble with bin_preamble_bv_entry (which omits emit_rb_ccu_cntl and
++    * tu7_emit_tile_render_begin_regs). Only emit the BV preamble when
++    * concurrent binning is enabled, and emit it before the BR preamble so BR
++    * always restores CCU and RB_CLEAR_TARGET after preemption (audit V3-4).
++    */
++   if (CHIP >= A7XX &&
++       (dev->instance->drirc.perf.allow_concurrent_binning ||
++        TU_DEBUG(FORCE_CONCURRENT_BINNING))) {
+       tu7_thread_control(cs, CP_SET_THREAD_BV);
+ 
+       tu_cs_emit_pkt7(cs, CP_SET_AMBLE, 3);
+@@ -2645,6 +2689,17 @@ tu_init_hw(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+                                            sizeof(uint32_t)) |
+                      CP_SET_AMBLE_2_TYPE(BIN_PREAMBLE_AMBLE_TYPE));
+ 
++      tu7_thread_control(cs, CP_SET_THREAD_BR);
++   }
++
++   tu_cs_emit_pkt7(cs, CP_SET_AMBLE, 3);
++   tu_cs_emit_qw(cs, cmd->device->bin_preamble_entry.bo->iova +
++                     cmd->device->bin_preamble_entry.offset);
++   tu_cs_emit(cs, CP_SET_AMBLE_2_DWORDS(cmd->device->bin_preamble_entry.size /
++                                        sizeof(uint32_t)) |
++                  CP_SET_AMBLE_2_TYPE(BIN_PREAMBLE_AMBLE_TYPE));
++
++   if (CHIP >= A7XX) {
+       tu7_thread_control(cs, CP_SET_THREAD_BOTH);
+ 
+       tu7_set_pred_mask(cs, (1u << TU_PREDICATE_VTX_STATS_RUNNING) |
 diff --git a/src/freedreno/vulkan/tu_knl_kgsl.cc b/src/freedreno/vulkan/tu_knl_kgsl.cc
-index 8d4328a..ce8bf37 100644
+index 3f8ecf6..405ecf0 100644
 --- a/src/freedreno/vulkan/tu_knl_kgsl.cc
 +++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
-@@ -51,24 +51,119 @@ safe_ioctl(int fd, unsigned long request, void *arg)
+@@ -51,24 +51,140 @@ safe_ioctl(int fd, unsigned long request, void *arg)
  static int
  kgsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
  {
@@ -84,38 +231,59 @@ index 8d4328a..ce8bf37 100644
 +   if (unlikely(force_pwr_constraint < 0))
 +      force_pwr_constraint = debug_get_bool_option("TU_FORCE_PWR_CONSTRAINT", false) ? 1 : 0;
 +
-+   static int prio_opt = -1;
-+   if (unlikely(prio_opt < 0))
-+      prio_opt = (int)debug_get_num_option("TU_KGSL_PRIORITY", 2);
++   static int prio_opt = -2;
++   if (unlikely(prio_opt == -2))
++      prio_opt = (int)debug_get_num_option("TU_KGSL_PRIORITY", -1);
 +
-+   uint32_t kgsl_prio = (prio_opt >= 0 && prio_opt <= 15) ? (uint32_t)prio_opt : 2u;
++   /* Map Vulkan VK_KHR_global_priority (queue->priority: 1=HIGH, 2=MEDIUM,
++    * 3=LOW) directly to Qualcomm's OEM Adreno 722 KGSL priority buckets:
++    *   HIGH   -> 4  (RB1, matches OEM 0x005040d2)
++    *   MEDIUM -> 8  (RB2, matches OEM 0x005080d2, default)
++    *   LOW    -> 12 (RB3, matches OEM 0x0050c0d2)
++    * Sparse queues (TU_QUEUE_SPARSE, queue->priority==0) always map to RB2
++    * (prio 8) so they never land on SurfaceFlinger's RB0.
++    */
++   uint32_t kgsl_prio;
++   if (prio_opt >= 0 && prio_opt <= 15) {
++      kgsl_prio = (uint32_t)prio_opt;
++   } else if (queue->type == TU_QUEUE_SPARSE) {
++      kgsl_prio = 8u;
++   } else {
++      switch (queue->priority) {
++      case 1:  kgsl_prio = 4u;  break; /* VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR   (RB1) */
++      case 2:  kgsl_prio = 8u;  break; /* VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR (RB2) */
++      case 3:  kgsl_prio = 12u; break; /* VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR    (RB3) */
++      default: kgsl_prio = 8u;  break; /* Safe fallback to RB2 (never RB0) */
++      }
++   }
 +
 +   /* Match Qualcomm's OEM Adreno 722 Vulkan driver (0x005080d2): advertise
 +    * KGSL_CONTEXT_TYPE_VK, omit legacy KGSL_CONTEXT_SAVE_GMEM (which triggers
 +    * GMEM corruption across L1 skipsaverestore preemptions on Adreno 722),
-+    * request interactive gaming priority, and enable thermally-safe
-+    * KGSL_CONTEXT_PWR_CONSTRAINT + L3_PWR_CONSTRAINT (bounded by kernel
-+    * thermal_pwrlevel; never touches KGSL_PROP_PWRCTRL).
++    * honor VK_KHR_global_priority without starving SurfaceFlinger or dual-
++    * screen overlays, and enable thermally-safe KGSL_CONTEXT_PWR_CONSTRAINT +
++    * L3_PWR_CONSTRAINT (bounded by kernel thermal_pwrlevel; never touches
++    * KGSL_PROP_PWRCTRL).
 +    *
-+    * Peanuts Native (engine_name "nxnative") runs its own dynamic KGSL GPU
-+    * core clock-floor governor (dropping to 0% in prewarm/menus and raising
-+    * under load), but does NOT set KGSL_PROP_L3_PWR_CONSTRAINT. On nxnative,
-+    * skip Turnip's permanent GPU core PWR_MAX override (opt-in
-+    * TU_FORCE_PWR_CONSTRAINT=1) while keeping KGSL_PROP_L3_PWR_CONSTRAINT
-+    * active so L3/DDR memory bandwidth stays boosted without premature GPU
-+    * core thermal soak.
++    * Skip permanent GPU core PWR_MAX on:
++    * - Peanuts Native (engine_name "nxnative"), which runs its own dynamic
++    *   GPU core clock-floor governor (opt-in TU_FORCE_PWR_CONSTRAINT=1).
++    * - LOW-priority and TU_QUEUE_SPARSE contexts so background / 2nd-screen
++    *   queues do not pin peak GPU clocks.
 +    */
 +   const char *engine_name = dev->instance->vk.app_info.engine_name;
 +   const bool is_nxnative = engine_name && strcmp(engine_name, "nxnative") == 0;
-+   const bool apply_gpu_pwr_max = !no_pwr_constraint && (!is_nxnative || force_pwr_constraint);
-+   const bool apply_l3_pwr_max = !no_pwr_constraint;
++   const bool is_bg_queue = (queue->type == TU_QUEUE_SPARSE) || (kgsl_prio >= 12u);
++   const bool apply_gpu_pwr_max =
++      !no_pwr_constraint && !is_bg_queue && (!is_nxnative || force_pwr_constraint);
++   const bool apply_l3_pwr_max = !no_pwr_constraint && !is_bg_queue;
 +
 +   uint32_t base_flags = KGSL_CONTEXT_NO_GMEM_ALLOC |
 +                         KGSL_CONTEXT_PREAMBLE |
 +                         (KGSL_CONTEXT_TYPE_VK << KGSL_CONTEXT_TYPE_SHIFT) |
 +                         (kgsl_prio << KGSL_CONTEXT_PRIORITY_SHIFT);
 +   uint32_t opt_flags = KGSL_CONTEXT_NO_SNAPSHOT |
-+                        (no_pwr_constraint ? 0u : KGSL_CONTEXT_PWR_CONSTRAINT);
++                        ((apply_gpu_pwr_max || apply_l3_pwr_max) ? KGSL_CONTEXT_PWR_CONSTRAINT : 0u);
 +
     struct kgsl_drawctxt_create req = {
 -      .flags = KGSL_CONTEXT_SAVE_GMEM |
@@ -197,3 +365,16 @@ index 8d4328a..ce8bf37 100644
     struct kgsl_drawctxt_destroy req = {
        .drawctxt_id = queue->msm_queue_id,
     };
+@@ -2502,7 +2618,11 @@ tu_knl_kgsl_load(struct tu_instance *instance, int fd)
+    uint64_t ts;
+    device->has_gpu_timestamp = kgsl_read_calibrated_ts(fd, &ts) == 0;
+ 
+-   device->submitqueue_priority_count = 1;
++   /* Expose LOW / MEDIUM / HIGH via VK_KHR_global_priority (MIN2(4, 3) == 3,
++    * rejecting REALTIME, matching Qualcomm OEM Adreno 722) and map them to
++    * KGSL priorities 12 / 8 / 4 (RB3 / RB2 / RB1) in kgsl_submitqueue_new().
++    */
++   device->submitqueue_priority_count = 4;
+    
+    device->timeline_type = vk_sync_timeline_get_type(&vk_kgsl_sync_type);
+ 

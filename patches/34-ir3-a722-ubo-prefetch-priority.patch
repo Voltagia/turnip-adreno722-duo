@@ -13,6 +13,20 @@ when the sampler table is full but the texture table still has room, doubling
 effective FS descriptor prefetch utilization (4 UBOs + 4 textures) on A722.
 Opt-out: IR3_NO_UBO_PREFETCH_PRIO=1.
 ---
+diff --git a/src/freedreno/ir3/ir3_compiler.h b/src/freedreno/ir3/ir3_compiler.h
+index 1111111..2222222 100644
+--- a/src/freedreno/ir3/ir3_compiler.h
++++ b/src/freedreno/ir3/ir3_compiler.h
+@@ -60,6 +60,9 @@ struct ir3_compiler_options {
+ 
+    /* Opt-in to uniform-math preamble hoisting on vertex shaders (IR3_VS_PREAMBLE) */
+    bool vs_preamble;
++
++   /* Opt-out of UBO-first descriptor prefetch priority (IR3_NO_UBO_PREFETCH_PRIO) */
++   bool no_ubo_prefetch_prio;
+ };
+ 
+ struct ir3_compiler {
 diff --git a/src/freedreno/ir3/ir3_nir_opt_preamble.c b/src/freedreno/ir3/ir3_nir_opt_preamble.c
 index 8e356db..a4ce7f3 100644
 --- a/src/freedreno/ir3/ir3_nir_opt_preamble.c
@@ -38,23 +52,20 @@ index 8e356db..a4ce7f3 100644
  
           if (tex_already_prefetched && sampler_already_prefetched)
              return false;
-@@ -782,9 +792,29 @@ ir3_nir_opt_prefetch_descriptors(nir_shader *nir, struct ir3_shader_variant *v)
+@@ -782,9 +792,26 @@ ir3_nir_opt_prefetch_descriptors(nir_shader *nir, struct ir3_shader_variant *v)
        }
     }
  
 -   nir_foreach_block (block, main) {
 -      nir_foreach_instr (instr, block) {
 -         nir_def *descs[2] = { NULL, NULL };
-+   static int no_ubo_prio = -1;
-+   if (unlikely(no_ubo_prio < 0))
-+      no_ubo_prio = debug_get_bool_option("IR3_NO_UBO_PREFETCH_PRIO", false) ? 1 : 0;
-+
 +   /* On a7xx_gen1 (e.g. Adreno 722: max_desc_prefetches_fs == 4), UBOs share
 +    * the small sampler/UBO prefetch table with texture samplers. Do a first
 +    * pass over load_ubo intrinsics so hot uniform buffers are not starved by
 +    * earlier texture instructions in NIR order, then fill remaining sampler
 +    * and texture slots on the second pass.
 +    */
++   const bool no_ubo_prio = v->compiler->options.no_ubo_prefetch_prio;
 +   const unsigned start_pass = (!no_ubo_prio && max_prefetches <= 8) ? 0u : 1u;
 +   for (unsigned pass = start_pass; pass < 2u; pass++) {
 +      nir_foreach_block (block, main) {
@@ -71,7 +82,7 @@ index 8e356db..a4ce7f3 100644
           nir_def *preamble_descs[2] = { NULL, NULL };
           get_descriptors(instr, descs);
  
-@@ -861,6 +891,7 @@ ir3_nir_opt_prefetch_descriptors(nir_shader *nir, struct ir3_shader_variant *v)
+@@ -861,6 +887,7 @@ ir3_nir_opt_prefetch_descriptors(nir_shader *nir, struct ir3_shader_variant *v)
           if (state.sampler.num_prefetches == state.max_prefetches &&
               state.tex.num_prefetches == state.max_prefetches)
              goto finished;
@@ -79,3 +90,39 @@ index 8e356db..a4ce7f3 100644
        }
     }
  
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index 1111111..2222222 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -108,6 +108,8 @@ tu_physical_device_compiler_options_init(struct tu_physical_device *device,
+    device->compiler_options.compute_round_robin = TU_DEBUG(COMPUTE_ROUND_ROBIN);
+    device->compiler_options.ir3_vs_preamble =
+       debug_get_bool_option("IR3_VS_PREAMBLE", false);
++   device->compiler_options.ir3_no_ubo_prefetch_prio =
++      debug_get_bool_option("IR3_NO_UBO_PREFETCH_PRIO", false);
+ }
+ 
+ static int
+@@ -3084,6 +3086,8 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+          .uche_trap_base = physical_device->uche_trap_base,
+          .lower_draw_id = physical_device->info->chip >= A8XX,
+          .vs_preamble = physical_device->compiler_options.ir3_vs_preamble,
++         .no_ubo_prefetch_prio =
++            physical_device->compiler_options.ir3_no_ubo_prefetch_prio,
+       };
+       device->compiler = ir3_compiler_create(
+          NULL, &physical_device->dev_id, physical_device->info, &ir3_options);
+diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+index 1111111..2222222 100644
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -159,7 +159,8 @@ struct tu_physical_device
+       bool no_multi_pos : 1;
+       bool compute_round_robin : 1;
+       bool ir3_vs_preamble : 1;
+-      uint32_t padding : 26;
++      bool ir3_no_ubo_prefetch_prio : 1;
++      uint32_t padding : 25;
+    } compiler_options;
+ 
+    struct {

@@ -1,15 +1,58 @@
 From: Turnip Duo
-Subject: tu: do not force per-sample interpolation under sample shading by default (opt-in via TU_FORCE_SAMPLE_INTERP=1)
+Subject: tu: keep sample-rate shading enabled under sampleShadingEnable and scope per-sample interpolation opt-out to Switch emulators
 
-MrPurple666's T30 (clean MK8 menu icons in Eden on A722) leaves
-tu_shader_key::force_sample_interp false; upstream sets it whenever
-sampleShadingEnable is set, so every non-centroid FS input is evaluated
-at its sample position. Eden's MSAA blits (blit_color_msaa.frag:
-texelFetch(tex, ivec2(texcoord), gl_SampleID), sampleShadingEnable with
-minSampleShading 1.0) then fetch different source texels per sample when
-the blit is scaled. Default to false to match T30 while allowing opt-in
-via TU_FORCE_SAMPLE_INTERP=1.
+Upstream sets tu_shader_key::force_sample_interp whenever sampleShadingEnable
+is true, which both forces per-sample execution (nir->info.fs.uses_sample_shading)
+and rewrites all non-centroid FS inputs to var->data.sample = true.
+
+Previously, disabling force_sample_interp globally also turned off
+uses_sample_shading, causing 4x MSAA pipelines with sampleShadingEnable and
+minSampleShading = 1.0 (whose FS does not read gl_SampleID/gl_SamplePosition)
+to execute only once per pixel in violation of the Vulkan spec (audit C3).
+
+Split force_sample_shading (always enabled whenever sampleShadingEnable is set
+and rasterizer discard is off) from force_sample_interp (per-sample input
+rewrite), and move the per-sample interpolation opt-out into a per-app driconf
+option (tu_no_force_sample_interp) enabled for Switch emulators
+(^(Eden|yuzu|citron|sudachi|suyu)( .*)?$|^nxnative$, matching real
+pEngineName="yuzu Emulator" used by Eden/yuzu while rejecting
+unanchored substrings such as "my_Eden_app", audit V4-1) whose MSAA
+blits expect pixel-center texcoords with gl_SampleID. Setting
+TU_FORCE_SAMPLE_INTERP=1 overrides the driconf opt-out and forces
+per-sample interpolation everywhere.
 ---
+diff --git a/src/freedreno/vulkan/00-turnip-defaults.conf b/src/freedreno/vulkan/00-turnip-defaults.conf
+--- a/src/freedreno/vulkan/00-turnip-defaults.conf
++++ b/src/freedreno/vulkan/00-turnip-defaults.conf
+@@ -105,6 +105,15 @@
+             -->
+             <option name="tu_autotune_algorithm" value="bandwidth" />
+         </engine>
++        <engine engine_name_match="^(Eden|yuzu|citron|sudachi|suyu)( .*)?$|^nxnative$">
++            <!-- Switch emulator MSAA color blits (e.g. blit_color_msaa.frag)
++                 use texelFetch(tex, ivec2(texcoord), gl_SampleID) with
++                 sampleShadingEnable and expect pixel-center texcoords while
++                 still executing per-sample (C3). Override with
++                 TU_FORCE_SAMPLE_INTERP=1.
++            -->
++            <option name="tu_no_force_sample_interp" value="true" />
++        </engine>
+         <application name="Sons Of The Forest" application_name_match="SonsOfTheForest.exe">
+             <option name="tu_ignore_frag_depth_direction" value="true" />
+         </application>
+diff --git a/src/freedreno/vulkan/tu_drirc_gen.py b/src/freedreno/vulkan/tu_drirc_gen.py
+--- a/src/freedreno/vulkan/tu_drirc_gen.py
++++ b/src/freedreno/vulkan/tu_drirc_gen.py
+@@ -126,6 +126,9 @@
+         B("tu_disable_conservative_fdm_binning", False,
+           "Don't enable conservative rasterization during binning of a renderpass with FDM, for non-identity FDM tiles may result in tiny see-through gaps in the geometry in places with dense geometry. Improves performance up to 4% on A7XX.",
+           c_name="disable_conservative_fdm_binning"),
++        B("tu_no_force_sample_interp", False,
++          "Do not rewrite non-centroid FS inputs to per-sample interpolation under sampleShadingEnable while preserving per-sample FS execution",
++          c_name="no_force_sample_interp"),
+     ]
+ 
+     features_options = []
 diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
 --- a/src/freedreno/vulkan/tu_pipeline.cc
 +++ b/src/freedreno/vulkan/tu_pipeline.cc
@@ -22,17 +65,69 @@ diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipel
  /* Emit IB that preloads the descriptors that the shader uses */
  
  static void
-@@ -1966,8 +1968,12 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
+@@ -1966,8 +1968,19 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
         * just checked in tu6_emit_fs_inputs.  We will also copy the value to
         * tu_shader_key::force_sample_interp in a bit.
         */
-+      /* Like MrPurple T30: Eden's MSAA blits expect pixel-center inputs.
-+       * Set TU_FORCE_SAMPLE_INTERP=1 to restore per-sample interpolation.
++      /* Always preserve sample-rate execution (force_sample_shading) when
++       * sampleShadingEnable is set (C3). Per-sample input interpolation
++       * (force_sample_interp) stays enabled by default for Vulkan compliance,
++       * is disabled via driconf (tu_no_force_sample_interp) for Switch
++       * emulators' MSAA blits, and can be forced on with TU_FORCE_SAMPLE_INTERP=1.
 +       */
++      const bool sample_shading =
++         !builder->rasterizer_discard && msaa_info && msaa_info->sampleShadingEnable;
++      keys[MESA_SHADER_FRAGMENT].force_sample_shading = sample_shading;
        keys[MESA_SHADER_FRAGMENT].force_sample_interp =
 -         !builder->rasterizer_discard && msaa_info && msaa_info->sampleShadingEnable;
-+         debug_get_option_tu_force_sample_interp() &&
-+         !builder->rasterizer_discard && msaa_info && msaa_info->sampleShadingEnable;
++         sample_shading &&
++         (debug_get_option_tu_force_sample_interp() ||
++          !builder->device->physical_device->instance->drirc.misc.no_force_sample_interp);
     }
  
     unsigned char pipeline_blake3[BLAKE3_KEY_LEN];
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -3603,11 +3603,15 @@
+    if (!key->multiview_mask)
+       tu_nir_lower_view_to_zero(nir);
+ 
+-   if (nir->info.stage == MESA_SHADER_FRAGMENT && key->force_sample_interp) {
+-      nir->info.fs.uses_sample_shading = true;
+-      nir_foreach_shader_in_variable(var, nir) {
+-         if (!var->data.centroid)
+-            var->data.sample = true;
++   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
++      if (key->force_sample_shading || key->force_sample_interp)
++         nir->info.fs.uses_sample_shading = true;
++
++      if (key->force_sample_interp) {
++         nir_foreach_shader_in_variable(var, nir) {
++            if (!var->data.centroid)
++               var->data.sample = true;
++         }
+       }
+    }
+ 
+diff --git a/src/freedreno/vulkan/tu_shader.h b/src/freedreno/vulkan/tu_shader.h
+--- a/src/freedreno/vulkan/tu_shader.h
++++ b/src/freedreno/vulkan/tu_shader.h
+@@ -138,6 +138,7 @@
+    uint8_t unscaled_input_fragcoord;
+ 
+    bool force_sample_interp : 1; /* Set when VkPipelineMultisampleStateCreateInfo->sampleShadingEnable */
++   bool force_sample_shading : 1; /* Always set when sampleShadingEnable so sample-rate execution stays active */
+    bool fragment_density_map : 1;
+    bool fdm_per_layer : 1;
+    bool dynamic_renderpass : 1;
+@@ -146,8 +147,8 @@
+    bool lower_view_index_to_device_index : 1;
+    bool custom_resolve : 1;
+    bool emulate_alpha_to_coverage : 1;
+    bool allow_far_plane_pos : 1;
+-   uint32_t padding : 22;
++   uint32_t padding : 21;
+ 
+    enum ir3_wavesize_option api_wavesize, real_wavesize;
+ 

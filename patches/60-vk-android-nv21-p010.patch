@@ -1,0 +1,180 @@
+From: Turnip Duo
+Subject: vulkan/android + fdl/tu: NV21/YUV420/P010 external AHB support
+
+1. src/vulkan/runtime/vk_android.{c,h} & vk_ycbcr_conversion.c:
+   - Add DRM_FORMAT_NV21 (mapped to VK_FORMAT_G8_B8R8_2PLANE_420_UNORM with
+     R<->B samplerYcbcrConversionComponents swizzle) and DRM_FORMAT_YUV420
+     (VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM).
+   - Encode the NV21 RB-swizzle tag in bit 30 (0x40000000u) of externalFormat
+     instead of bit 32 so it never collides with VkFormat (< 0x3c000000) and
+     survives apps that store externalFormat in a 32-bit integer (audit S14).
+2. src/freedreno/fdl/fd6_format_table.c, fd6_view.cc & tu_image.cc:
+   - Map Vulkan P010 (PIPE_FORMAT_X6G10_X6B10X6R10_420_UNORM) to FMT6_P010 with
+     Vulkan Cr/Y/Cb format swizzle ([Z, X, Y, W]) and R16_UNORM / R16G16_UNORM
+     plane formats; preserve FMT6_P010 on 2-plane UBWC descriptors.
+   - Paired with u_gralloc_aimapper's PLANE_LAYOUTS fourcc inference, fd_index
+     mapping, and QCOM_DX linear P010 normalization, NV21, NV12, and P010 AHB
+     render bit-exact to Qualcomm OEM on Android 16 (max_channel_diff=0).
+
+(Note: the previous tu_autotune.cc LRZ lock and 64->96 tile cutoff hunks were
+removed in Phase 3 after fixing the root cost-model defect in Patch 36; audit
+A1/A3/A4/A6/A11.)
+---
+diff --git a/src/freedreno/fdl/fd6_format_table.c b/src/freedreno/fdl/fd6_format_table.c
+--- a/src/freedreno/fdl/fd6_format_table.c
++++ b/src/freedreno/fdl/fd6_format_table.c
+@@ -385,6 +385,7 @@
+    _T_(G8_B8R8_420_UNORM, R8_G8B8_2PLANE_420_UNORM, WZYX), /* Vulkan NV12 */
+    _T_(G8_B8_R8_420_UNORM, R8_G8_B8_3PLANE_420_UNORM, WZYX),
+    _T_(X6R10_X6G10X6B10_420_UNORM, P010, WZYX), /* Gallium P010 */
++   _T_(X6G10_X6B10X6R10_420_UNORM, P010, WZYX), /* Vulkan P010 */
+ };
+ /* clang-format on */
+ 
+diff --git a/src/freedreno/fdl/fd6_view.cc b/src/freedreno/fdl/fd6_view.cc
+--- a/src/freedreno/fdl/fd6_view.cc
++++ b/src/freedreno/fdl/fd6_view.cc
+@@ -43,8 +43,9 @@ fdl6_format_swiz(enum pipe_format format, bool has_z24uint_s8uint,
+    switch (format) {
+    case PIPE_FORMAT_G8B8_G8R8_UNORM:
+    case PIPE_FORMAT_B8G8_R8G8_UNORM:
+    case PIPE_FORMAT_G8_B8R8_420_UNORM:
+    case PIPE_FORMAT_G8_B8_R8_420_UNORM:
++   case PIPE_FORMAT_X6G10_X6B10X6R10_420_UNORM:
+       /* These formats are currently only used for Vulkan, and border colors
+        * aren't allowed on these formats in Vulkan because, from the
+        * description of VkImageViewCreateInfo:
+@@ -240,7 +241,8 @@ fdl6_view_init(struct fdl6_view *view, const struct fdl_layout **layouts,
+    enum a6xx_tile_mode tile_mode = (enum a6xx_tile_mode)fdl_tile_mode(layout, args->base_miplevel);
+ 
+    if (ubwc_enabled && util_format_is_yuv(args->format) &&
+-       util_format_get_num_planes(args->format) == 2) {
++       util_format_get_num_planes(args->format) == 2 &&
++       texture_format != FMT6_P010) {
+       texture_format = FMT6_R8_G8B8_2PLANE_420_UNORM;
+    }
+ 
+diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -59,6 +59,10 @@ tu6_plane_format(VkFormat format, uint32_t plane)
+    case VK_FORMAT_G8_B8R8_2PLANE_420_UNORM:
+       /* The 0'th plane of this format has a different UBWC compression */
+       return !plane ? PIPE_FORMAT_Y8_UNORM : PIPE_FORMAT_R8G8_UNORM;
++
++   case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16:
++      /* 10-bit P010 stores Y in 16-bit and interleaved UV in 32-bit containers */
++      return !plane ? PIPE_FORMAT_R16_UNORM : PIPE_FORMAT_R16G16_UNORM;
+ 
+    default:
+       return vk_format_to_pipe_format(vk_format_get_plane_format(format, plane));
+diff --git a/src/vulkan/runtime/vk_android.c b/src/vulkan/runtime/vk_android.c
+--- a/src/vulkan/runtime/vk_android.c
++++ b/src/vulkan/runtime/vk_android.c
+@@ -1118,6 +1118,7 @@ get_ahb_buffer_format_properties2(
+    p->format = vk_ahb_format_to_image_format(desc.format);
+ 
+    VkFormat external_format = p->format;
++   bool swap_rb = false;
+ 
+    if (p->format != VK_FORMAT_UNDEFINED)
+       goto finish;
+@@ -1144,12 +1145,21 @@ get_ahb_buffer_format_properties2(
+    }
+ 
+    switch (info.drm_fourcc) {
++   case DRM_FORMAT_YUV420:
++      external_format = VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM;
++      break;
+    case DRM_FORMAT_YVU420:
+       /* Assuming that U and V planes are swapped earlier */
+       external_format = VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM;
+       break;
+    case DRM_FORMAT_NV12:
+       external_format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
++      break;
++   case DRM_FORMAT_NV21:
++      external_format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
++      swap_rb = true;
++      p->samplerYcbcrConversionComponents.r = VK_COMPONENT_SWIZZLE_B;
++      p->samplerYcbcrConversionComponents.b = VK_COMPONENT_SWIZZLE_R;
+       break;
+    case DRM_FORMAT_P010:
+       external_format = VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
+@@ -1211,7 +1221,11 @@ finish:
+       (VkPhysicalDevice)device->physical, external_format, &format_properties);
+ 
+    p->formatFeatures = format_properties.formatProperties.optimalTilingFeatures;
+-   p->externalFormat = external_format;
++   /* Encode NV21 R<->B swizzle in bit 30 (0x40000000u) instead of bit 32:
++    * all VkFormat enums are < 0x3c000000, so bit 30 never collides and
++    * survives apps that truncate externalFormat to 32-bit int/uint (audit S14).
++    */
++   p->externalFormat = (uint64_t)external_format | (swap_rb ? (1ull << 30) : 0ull);
+ 
+    /* From vkGetAndroidHardwareBufferPropertiesANDROID spec:
+     * "The formatFeatures member *must* include
+@@ -1281,7 +1295,7 @@ vk_common_GetAndroidHardwareBufferPropertiesANDROID(
+    if (format_resolve) {
+       assert(format_prop2->externalFormat != VK_FORMAT_UNDEFINED);
+       format_resolve->colorAttachmentFormat =
+-         vk_external_format_to_efr_format((VkFormat)format_prop2->externalFormat);
++         vk_external_format_to_efr_format((VkFormat)(format_prop2->externalFormat & ~(1ull << 30)));
+ 
+       if (format_resolve->colorAttachmentFormat != VK_FORMAT_UNDEFINED) {
+          format_prop2->formatFeatures |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT;
+@@ -1441,7 +1455,15 @@ vk_android_get_external_format(const void *pnext)
+ {
+    const VkExternalFormatANDROID *info =
+       vk_find_struct_const(pnext, EXTERNAL_FORMAT_ANDROID);
+-   return info ? (VkFormat)info->externalFormat : VK_FORMAT_UNDEFINED;
++   return info ? (VkFormat)(info->externalFormat & ~(1ull << 30)) : VK_FORMAT_UNDEFINED;
++}
++
++bool
++vk_android_external_format_swizzle_rb(const void *pnext)
++{
++   const VkExternalFormatANDROID *info =
++      vk_find_struct_const(pnext, EXTERNAL_FORMAT_ANDROID);
++   return info && (info->externalFormat & (1ull << 30)) != 0;
+ }
+ 
+ static bool
+diff --git a/src/vulkan/runtime/vk_android.h b/src/vulkan/runtime/vk_android.h
+--- a/src/vulkan/runtime/vk_android.h
++++ b/src/vulkan/runtime/vk_android.h
+@@ -137,6 +137,7 @@ bool vk_android_rp_attachment_has_external_format(
+    const VkAttachmentDescription2 *desc);
+ 
+ VkFormat vk_android_get_external_format(const void *pnext);
++bool vk_android_external_format_swizzle_rb(const void *pnext);
+ 
+ bool vk_android_is_efr_rp(struct vk_device *device,
+                           const VkRenderPassCreateInfo2 *info);
+@@ -253,6 +254,12 @@ vk_android_get_external_format(const void *pnext)
+    return VK_FORMAT_UNDEFINED;
+ }
+ 
++static inline bool
++vk_android_external_format_swizzle_rb(const void *pnext)
++{
++   return false;
++}
++
+ static inline bool
+ vk_android_is_efr_rp(struct vk_device *device,
+                      const VkRenderPassCreateInfo2 *info)
+diff --git a/src/vulkan/runtime/vk_ycbcr_conversion.c b/src/vulkan/runtime/vk_ycbcr_conversion.c
+--- a/src/vulkan/runtime/vk_ycbcr_conversion.c
++++ b/src/vulkan/runtime/vk_ycbcr_conversion.c
+@@ -58,6 +58,10 @@ vk_common_CreateSamplerYcbcrConversion(
+    if (external_format != VK_FORMAT_UNDEFINED) {
+       assert(pCreateInfo->format == VK_FORMAT_UNDEFINED);
+       state->format = external_format;
++      if (vk_android_external_format_swizzle_rb(pCreateInfo->pNext)) {
++         state->mapping[0] = VK_COMPONENT_SWIZZLE_B;
++         state->mapping[2] = VK_COMPONENT_SWIZZLE_R;
++      }
+    } else {
+       /* The Vulkan 1.1.95 spec says:
+        *
