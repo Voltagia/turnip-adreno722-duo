@@ -73,7 +73,7 @@ BUILD_VERSION=test PATCH_ONLY=1 BUILD_TARGET=glibc bash turnip_builder.sh   # in
 This clones Mesa and applies everything, then stops before downloading the
 NDK or compiling.
 
-## Active patch list (40 entries: 39 applied + 1 read-only guard)
+## Active patch list (70 applied patches and one read-only guard)
 
 | Patch | Purpose |
 |---|---|
@@ -96,7 +96,7 @@ NDK or compiling.
 | `33-kgsl-vk-context-prio-pwr-and-preempt.patch` | Standard KGSL priority mapping (`LOW=12/MEDIUM=8/HIGH=4`, default `TU_KGSL_PRIORITY=-1`), thermally-bounded GPU/L3 constraints, A7xx `BIN_PREAMBLE` BV/BR ordering fix + preventive `CP_COND_REG_EXEC(THREAD_MODE \| BR)` guard (no failure reproduced), per-tile `tu7_emit_tile_render_begin_regs`, and A7xx `RB_UNKNOWN_88F0` (`0x88f0`) + `RB_RESOLVE_SYSTEM_BUFFER_ARRAY_PITCH` (`0x88db`, `p2`) static resets |
 | `34-ir3-a722-ubo-prefetch-priority.patch` | Prioritize UBO prefetches on small `a7xx_gen1` tables (`IR3_NO_UBO_PREFETCH_PRIO` toggle) |
 | `35-tu-pipeline-suballoc-and-zstd-fast.patch` | 512 KiB `pipeline_suballoc`, `ZSTD_COMPRESSION_LEVEL=1`, skip inactive stage const emission |
-| `36-tu-a722-smart-autotune.patch` | Small-GMEM (`<= 1 MiB`) autotuner fixes: 16-byte aligned `tile_gpu_data::samples_start`/`samples_end` for `RB_SAMPLE_COUNTER_BASE`, `ZPASS_DONE` underflow drop, separate GMEM/SYSMEM EMAs + Q8 normalization (`[1.0, 64]`, `p3`) + `+-12.5%` hysteresis, `workload_gen`, sparse-coverage per-pass `vertex_count` (`64 B/vertex * sparse_w`, direct draws only, `V7-5`) + transient-depth UBWC/CCU credit (`D1` resolved in synthetic sweep), `TU_AUTOTUNE_TRACE=1`, `TU_AUTOTUNE_STATS=1` |
+| `36-tu-a722-smart-autotune.patch` | Small-GMEM autotuning with aligned sample counters, underflow rejection, separate GMEM/SYSMEM averages and ±12.5% hysteresis. Sparse coverage requires a measurement. Vertex count affects live binning cost without resetting coverage history. Includes `TU_AUTOTUNE_TRACE` and `TU_AUTOTUNE_STATS`. |
 | `37-tu-driconf-nxnative.patch` | Select `bandwidth` autotuner for Peanuts Native (`nxnative`) |
 | `38-tu-draw-state-and-sysmem-fastpath.patch` | Dirty-masked draw-state emission, merged descriptor draw-state, skip color-only LRZ flush |
 | `39-ir3-a7xx-native-trig-and-mulhi.patch` | Native A7xx trig (`IR3_TRIG_WA` toggle) and `umul_high`/`imul_high` (`IR3_NO_NATIVE_MULHI` toggle) |
@@ -108,7 +108,7 @@ NDK or compiling.
 | `45-util-mesa-cache-db-multipart-fast-index-lookup.patch` | Shared-mmap atomic `mesa_cache_gen`, lazy partition open + failure cap reset (`n2`), race-free `init_part` pointer return (`V4-2`), remap-before-retire wipe recovery (`n1`), skip unreadable/dead partitions in `entry_write()` & `select_victim_part()` (`p10`), in-memory index pre-filter |
 | `46-tu-lazy-sparse-aliasing-barriers.patch` | Track active sparse-aliased binds to skip redundant L2 barrier flushes when unused |
 | `47-tu-submit-and-dynamic-rp-fastpaths.patch` | 16-slot `dynamic_gmem_cache`, inline `rp_entry_batch`, 1-in-4 steady-state sampling throttle, cached `approx_now_ns`, single-slot `kgsl_cached_submit`, primary CB `emitted_init_hw` boundary tracking (`V4-4`/`p1`), waiter-gated `timeline_cond`, `vis_stream` mutex elision |
-| `48-tu-stencil-lrz-per-draw.patch` | Per-draw read-only stencil LRZ write disable |
+| `48-tu-stencil-lrz-per-draw.patch` | Disable LRZ writes per draw for read-only stencil tests. A later stencil write or clear in the pass also invalidates the earlier assumption. |
 | `49-tu-ir3-skip-unneeded-safe-const-variant.patch` | Defer monolithic `safe_const_variant` until >512 const overflow, clean `deferred_ir3[]` teardown, `empty_fs_fdm` constlen accounting |
 | `50-tu-bind-pipeline-static-dedup-and-push-template.patch` | Fix `tu_CmdBindPipeline` static-state ping-pong and deduplicate push-descriptor template updates |
 | `56-fd722-blob.py` | Inherited `a722_raw_magic_regs` (37 entries from `sherft2607/turnip-adreno722-duo`), `enable_tp_ubwc_flag_hint = False`, `QCTDD11168486 = True` |
@@ -117,3 +117,34 @@ NDK or compiling.
 | `59-vk-android-release-fence-deferred.patch` | Bounded monotonic condvar wait (`MESA_VK_ANB_DEFERRED_WAIT_MS`, default 2000 ms) with soft fallback (`*pNativeFenceFd = -1`, `VK_SUCCESS`) and real error mapping (`V4-7`) |
 | `60-vk-android-nv21-p010.patch` | Bit-30-tagged NV21 Cr/Cb swizzle and Vulkan P010 format/view/plane mappings |
 | `61-tu-fix-vpc-strict-aliasing.patch` | Fix strict-aliasing UB in `tu6_emit_vpc()` and `tu6_emit_blend_constants()` |
+| `62-tu-nxnative-mrt-reload.patch` | Keep single-sample, fully reloaded multi-target passes with depth in system memory for `nxnative` on small GMEM. |
+| `63-ir3-a722-tight-vertex-ubo-ranges.patch` | Align Adreno 722 vertex preamble uploads to the vec4 reads requested by the shader. |
+| `64-tu-citra-feedback-copies.patch` | Track changed alpha values on the GPU between repeated Citra Vulkan copies on A722. Preserve complete first and final snapshots. |
+| `65-tu-citra-feedback-regions.patch` | Limit repeated Citra copies to the affected region and handle matching subregions used by Azahar RF. |
+| `66-tu-citra-mutable-targets.patch` | Enable compression for selected mutable Azahar display targets. Allocate a second backing image on demand for incompatible integer views. |
+| `67-tu-copy-srgb-as-unorm.patch` | Copy matching sRGB and UNORM image data directly without a temporary buffer. Keep the existing paths for filtering and resolves. |
+| `68-tu-citra-feedback-cells.patch` | Use a GPU bit mask to copy only cells touched by alpha changes between Citra snapshots. |
+| `69-tu-a722-stage-cache.patch` | Reuse SPIR-V translations and compiled IR3 variants across A722 pipeline misses with identical inputs. |
+| `70-tu-nxnative-compile-pair.patch` | Compile vertex and fragment shaders concurrently for eligible nxnative pipelines. |
+| `71-tu-graphics-cache-feedback.patch` | Report application pipeline cache hits only for entries actually found in the application cache. |
+| `72-ir3-order-ready-instructions.patch` | Reduce redundant SSA scans and rank ready post-RA instructions in a single pass. |
+| `73-ir3-inline-single-use.patch` | Store the first SSA consumer inline and allocate additional use sets on demand. |
+| `74-nir-leaf-queries-and-deref-passes.patch` | Handle simple NIR bound queries directly and skip IR3 dereference passes when there are no dereferences. |
+| `75-nir-build-algebraic-worklist-once.patch` | Collect algebraic simplification candidates in the initial walk and defer analysis until there is work. |
+| `76-tu-a722-stage-budget.patch` | Keep recently used compressed NIR and compiled IR3 stages within a combined 24 MiB budget for data and entry headers. |
+| `77-tu-overlap-varying-preparation.patch` | Prepare vertex outputs and fragment inputs on the existing workers before linking the pair. |
+| `78-ir3-prune-detached-sources.patch` | Prune references to removed instructions without constructing a reverse index for every dead-code pass. |
+| `79-ir3-demand-driven-use-sets.patch` | Build IR3 use sets only after local tests identify a candidate for shared-register or conversion folding. |
+| `80-ir3-skip-empty-nir-passes.patch` | Check for relevant dereferences, non-boolean phi nodes and undefined values before scanning NIR. |
+| `81-nir-index-scalar-bounds.patch` | Cache component-zero integer bounds by SSA index and retain sparse storage for the rest. |
+| `82-nir-lighter-scalar-queries.patch` | Reduce setup for repeated floating-point class queries and hash ALU source swizzles in one operation. |
+| `83-nir-prune-repeated-algebraic-matches.patch` | End a failed algebraic search once all remaining permutations duplicate failed choices. |
+| `84-nir-cached-integer-operands.patch` | Use existing bounds of ALU operands directly when every input is known. |
+| `85-tu-nxnative-reuse-library-stages.patch` | Reuse independently compiled vertex and fragment shaders in Peanuts Native across pipeline caches. Keep full library keys and a bounded set of device-local references. |
+| `86-nir-check-common-operands.patch` | Reject impossible repeated operands before recursively matching NIR patterns. Keep the existing checks for swizzles and operand order. |
+| `87-nir-skip-unbounded-inputs.patch` | Handle unconstrained NIR loads and simple unsigned upper bounds without a recursive walk. |
+| `88-nir-pack-scalar-keys.patch` | Hash scalar instructions using a compact list of operands. Check instruction equality on every hash match. |
+| `89-tu-nxnative-translate-on-cold-start.patch` | Translate eligible vertex and fragment modules during the first parallel loading phase of Peanuts Native. Stop when a populated cache is loaded or the first frame is presented. |
+| `90-tu-lrz-input-attachments.patch` | Backport Mesa cc3586074. Preserve earlier fragments when an input attachment can read them and a later draw writes depth. |
+| `91-nir-retain-conditional-phi-components.patch` | Backport Mesa 6084c28e2. Keep vector components that affect shader control flow even if no other instruction consumes the comparison. |
+| `92-tu-a722-share-large-vertex-stages.patch` | Share large vertex shader modules in Azahar across fragment programs. When workers request the same stage concurrently, prepare the fragment shader while the first vertex build completes. |

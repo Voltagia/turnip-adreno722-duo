@@ -1,0 +1,379 @@
+From: Turnip Duo
+Subject: tu/a722: handle partial feedback copies with Citra pipeline libraries
+
+Allow the shader library to instrument the same alpha expression as a
+monolithic pipeline. Test the final output interface at link or draw time.
+Advance an unbroken copy sequence across timestamp-only query commands.
+
+RF copies rectangles of one compressed image to another at matching
+coordinates. Execute small inner copies unchanged. Keep a union of
+changed alpha bounds until the next exact overwrite. A different image,
+draw, or unknown operation leaves the last snapshot complete.
+---
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -3702,10 +3702,15 @@
+
+    uint32_t *pending = NULL;
+    uint64_t bounds = 0;
+-   bool track = false;
++   VkRect2D rect = {};
++   bool full = false, track = false, accumulate = false;
+    if (unlikely(cmd->device->instance->drirc.perf.track_feedback_copies)) {
+       auto &fb = cmd->state.feedback;
+       const auto &r = pCopyImageInfo->pRegions[0];
++      full = !r.srcOffset.x && !r.srcOffset.y &&
++             r.extent.width == src_image->vk.extent.width &&
++             r.extent.height == src_image->vk.extent.height;
++      rect = {{r.srcOffset.x, r.srcOffset.y}, {r.extent.width, r.extent.height}};
+       track = pCopyImageInfo->regionCount == 1 &&
+               (uint32_t)cmd->device->compiler->dev_id->chip_id == 0x43020100 &&
+               cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+@@ -3714,29 +3719,33 @@
+               dst_image->vk.format == src_image->vk.format &&
+               src_image->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
+               dst_image->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
+-              !r.pNext && !r.srcOffset.x && !r.srcOffset.y && !r.srcOffset.z &&
+-              !r.dstOffset.x && !r.dstOffset.y && !r.dstOffset.z &&
+-              r.extent.width >= 512 && r.extent.height >= 512 &&
+-              r.extent.width < 0x4000 && r.extent.height < 0x4000 &&
++              !r.pNext && !r.srcOffset.z && !r.dstOffset.z &&
++              r.srcOffset.x == r.dstOffset.x && r.srcOffset.y == r.dstOffset.y &&
++              src_image->vk.extent.width < 0x4000 &&
++              src_image->vk.extent.height < 0x4000 &&
+               src_image->vk.image_type == VK_IMAGE_TYPE_2D &&
+               dst_image->vk.image_type == VK_IMAGE_TYPE_2D &&
+-              src_image->vk.create_flags == VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT &&
++              ((full && src_image->vk.create_flags == VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) ||
++               (!src_image->vk.create_flags && src_image->layout[0].ubwc)) &&
+               !dst_image->vk.create_flags && dst_image->layout[0].ubwc &&
+               src_image->vk.mip_levels == 1 && dst_image->vk.mip_levels == 1 &&
+               src_image->vk.array_layers == 1 && dst_image->vk.array_layers == 1 &&
+-              r.extent.width == src_image->vk.extent.width &&
+-              r.extent.height == src_image->vk.extent.height &&
+-              r.extent.width == dst_image->vk.extent.width &&
+-              r.extent.height == dst_image->vk.extent.height &&
++              src_image->vk.extent.width == dst_image->vk.extent.width &&
++              src_image->vk.extent.height == dst_image->vk.extent.height &&
+               r.extent.depth == 1;
+-      /* A full copy, one known alpha-only draw, then the same full copy.
+-       * At copy N, only commit the optimization for copy N-1. Thus the
+-       * final copy, or one followed by any unknown use, always retains
+-       * complete RGBA. No application data or GPU counters are read back.
++
++      /* Narrow the previous snapshot only once this copy replaces it
++       * and all intervening reads used only alpha. The first and last
++       * snapshots and any unknown use keep complete RGBA.
+        */
+-      if (track && fb.src == src_image && fb.dst == dst_image &&
+-          fb.pass + 1 == cmd->state.total_renderpasses &&
+-          fb.cur == cmd->cs.cur && fb.bounds) {
++      const bool chain = track && fb.src == src_image && fb.dst == dst_image &&
++                         fb.pass + 1 == cmd->state.total_renderpasses &&
++                         fb.cur == cmd->cs.cur && fb.bounds;
++      track = track && r.extent.width >= 512 && r.extent.height >= 512;
++      if (chain && fb.rect.offset.x == rect.offset.x &&
++          fb.rect.offset.y == rect.offset.y &&
++          fb.rect.extent.width == rect.extent.width &&
++          fb.rect.extent.height == rect.extent.height) {
+          if (fb.pending) {
+             fb.pending[0] = 0x3fff;
+             fb.pending[1] = 0;
+@@ -3745,14 +3754,30 @@
+          }
+          bounds = fb.bounds;
+          pending = fb.map;
+-      }
+-      fb = {};
++      } else if (chain && fb.pending &&
++                 rect.offset.x >= fb.rect.offset.x &&
++                 rect.offset.y >= fb.rect.offset.y &&
++                 rect.offset.x + rect.extent.width <=
++                    fb.rect.offset.x + fb.rect.extent.width &&
++                 rect.offset.y + rect.extent.height <=
++                    fb.rect.offset.y + fb.rect.extent.height) {
++         /* RF interleaves smaller copies within the same window. Execute
++          * each as requested and accumulate the bounds until another
++          * exact overwrite. No earlier copy can shrink on this branch.
++          */
++         accumulate = true;
++         fb.accumulated = fb.bounds;
++         fb.bounds = 0;
++      }
++      if (!accumulate)
++         fb = {};
+    }
+
+    /* Reproduce a preceding full clear on the compressed snapshot instead
+     * of reading the uncompressed source back through the texture pipe.
+     */
+-   const bool cleared = track && cmd->state.feedback_clear_src == src_image &&
++   const bool cleared = full && track &&
++                        cmd->state.feedback_clear_src == src_image &&
+                         cmd->state.feedback_clear_cursor == cmd->cs.cur;
+    cmd->state.feedback_clear_src = NULL;
+    if (cleared) {
+@@ -3764,6 +3789,7 @@
+       auto &fb = cmd->state.feedback;
+       fb.src = src_image;
+       fb.dst = dst_image;
++      fb.rect = rect;
+       fb.cur = cmd->cs.cur;
+       fb.pass = cmd->state.total_renderpasses;
+       return;
+@@ -3793,10 +3819,15 @@
+    }
+
+    trace_end_copy_image(&cmd->trace, &cmd->cs);
+-   if (track) {
++   if (accumulate) {
++      auto &fb = cmd->state.feedback;
++      fb.cur = cmd->cs.cur;
++      fb.pass = cmd->state.total_renderpasses;
++   } else if (track) {
+       auto &fb = cmd->state.feedback;
+       fb.src = src_image;
+       fb.dst = dst_image;
++      fb.rect = rect;
+       fb.cur = cmd->cs.cur;
+       fb.pending = pending;
+       fb.pass = cmd->state.total_renderpasses;
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -9185,6 +9185,18 @@
+    }
+ }
+
++static bool
++tu_feedback_alpha_direct(const struct tu_cmd_buffer *cmd)
++{
++   const auto *program = cmd->state.program;
++   if (!program || program->feedback_alpha != TU_FEEDBACK_ALPHA_DYNAMIC)
++      return program && program->feedback_alpha == TU_FEEDBACK_ALPHA_DIRECT;
++
++   const auto &dyn = cmd->vk.dynamic_graphics_state;
++   return !dyn.ms.alpha_to_one_enable && !dyn.cb.logic_op_enable &&
++          tu_blend_writes_direct_alpha(dyn.cb.attachments[0]);
++}
++
+ static void
+ tu_prepare_feedback(struct tu_cmd_buffer *cmd)
+ {
+@@ -9200,6 +9212,7 @@
+       return;
+
+    if (!pass || !fs || !fs->fs.tracks_feedback || st.rp.drawcall_count ||
++       !tu_feedback_alpha_direct(cmd) ||
+        st.total_renderpasses != fb.pass || cmd->cs.cur != fb.cur ||
+        pass->subpass_count != 1 || sp->color_count != 1 ||
+        sp->input_count || sp->resolve_count || sp->multiview_mask ||
+@@ -9245,6 +9258,15 @@
+       }
+    }
+
++   /* A smaller copy updated part of the window. Keep earlier changes
++    * in the union. Only reuse the box after verifying this draw too.
++    */
++   if (fb.accumulated) {
++      fb.bounds = fb.accumulated;
++      fb.accumulated = 0;
++      return;
++   }
++
+    struct tu_cs_memory mem;
+    tu_cs_set_writeable(&cmd->sub_cs, true);
+    VkResult result = tu_cs_alloc(&cmd->sub_cs, 1, 16, &mem);
+@@ -9255,12 +9277,13 @@
+       return;
+    }
+
+-   /* Default to a full copy. Narrow it only after the next draw and the
+-    * following overwrite have both been seen in this command buffer.
+-    */
+-   mem.map[0] = mem.map[2] = 0;
+-   mem.map[1] = fb.src->vk.extent.width - 1;
+-   mem.map[3] = (fb.src->vk.extent.height - 1) << 16;
++   /* Default to the requested rectangle. Only a later overwrite of the
++    * same rectangle can commit the reduced bounds for this copy.
++    */
++   mem.map[0] = fb.rect.offset.x;
++   mem.map[1] = fb.rect.offset.x + fb.rect.extent.width - 1;
++   mem.map[2] = (uint32_t)fb.rect.offset.y << 16;
++   mem.map[3] = (fb.rect.offset.y + fb.rect.extent.height - 1) << 16;
+    mem.map[6] = 1;
+    fb.map = mem.map;
+    fb.bounds = mem.iova;
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -713,9 +713,10 @@
+    struct {
+       uint32_t *pending, *map;
+       const struct tu_image *src, *dst;
+-      uint64_t bounds;
++      uint64_t bounds, accumulated;
+       const uint32_t *cur;
+       uint32_t pass;
++      VkRect2D rect;
+    } feedback;
+    const struct tu_image *feedback_clear_src;
+    const uint32_t *feedback_clear_cursor;
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -1976,26 +1976,14 @@
+    }
+
+    if (builder->state & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT) {
+-      /* The feedback shader compares the output alpha with the sampled
+-       * value. Only use it when the framebuffer writes that alpha directly.
+-       * Keep the choice in the fragment key for both pipeline caches.
++      /* RF often compiles the fragment library before the output
++       * interface exists. The completed pipeline decides whether it
++       * can use the instrumentation, even on a shader cache hit.
+        */
+-      const auto &gs = builder->graphics_state;
+-      if (unlikely(builder->device->instance->drirc.perf.track_feedback_copies) &&
+-          (uint32_t)builder->device->compiler->dev_id->chip_id == 0x43020100 &&
+-          stage_infos[MESA_SHADER_FRAGMENT] && gs.cb && gs.ms &&
+-          gs.cb->attachment_count == 1 &&
+-          !BITSET_TEST(gs.dynamic, MESA_VK_DYNAMIC_CB_LOGIC_OP_ENABLE) &&
+-          !BITSET_TEST(gs.dynamic, MESA_VK_DYNAMIC_CB_BLEND_ENABLES) &&
+-          !BITSET_TEST(gs.dynamic, MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS) &&
+-          !BITSET_TEST(gs.dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE) &&
+-          !gs.ms->alpha_to_one_enable && !gs.cb->logic_op_enable) {
+-         const auto &b = gs.cb->attachments[0];
+-         keys[MESA_SHADER_FRAGMENT].feedback_alpha =
+-            !b.blend_enable || (b.alpha_blend_op == VK_BLEND_OP_ADD &&
+-                                b.src_alpha_blend_factor == VK_BLEND_FACTOR_ONE &&
+-                                b.dst_alpha_blend_factor == VK_BLEND_FACTOR_ZERO);
+-      }
++      keys[MESA_SHADER_FRAGMENT].feedback_alpha =
++         builder->device->instance->drirc.perf.track_feedback_copies &&
++         (uint32_t)builder->device->compiler->dev_id->chip_id == 0x43020100 &&
++         stage_infos[MESA_SHADER_FRAGMENT];
+       keys[MESA_SHADER_FRAGMENT].multiview_mask =
+          builder->graphics_state.mv->view_mask;
+       keys[MESA_SHADER_FRAGMENT].fragment_density_map =
+@@ -4833,6 +4821,27 @@
+    } else {
+       struct tu_graphics_pipeline *gfx_pipeline =
+          tu_pipeline_to_graphics(*pipeline);
++      /* Check the blend state after linking any pipeline libraries.
++       * RF sets all four controls at draw time. Mixed static/dynamic
++       * state uses ordinary copies.
++       */
++      const auto &gs = builder->graphics_state;
++      const auto *fs = (*pipeline)->shaders[MESA_SHADER_FRAGMENT];
++      if (unlikely(fs && fs->fs.tracks_feedback) &&
++          gs.cb && gs.ms && gs.cb->attachment_count == 1) {
++         const bool logic = BITSET_TEST(gs.dynamic, MESA_VK_DYNAMIC_CB_LOGIC_OP_ENABLE);
++         const bool blend = BITSET_TEST(gs.dynamic, MESA_VK_DYNAMIC_CB_BLEND_ENABLES);
++         const bool equation = BITSET_TEST(gs.dynamic, MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS);
++         const bool one = BITSET_TEST(gs.dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE);
++         if (logic && blend && equation && one) {
++            (*pipeline)->program.feedback_alpha = TU_FEEDBACK_ALPHA_DYNAMIC;
++         } else if (!logic && !blend && !equation && !one &&
++                    !gs.ms->alpha_to_one_enable && !gs.cb->logic_op_enable &&
++                    tu_blend_writes_direct_alpha(gs.cb->attachments[0])) {
++            (*pipeline)->program.feedback_alpha = TU_FEEDBACK_ALPHA_DIRECT;
++         }
++      }
++
+       gfx_pipeline->dynamic_state.ms.sample_locations =
+          &gfx_pipeline->sample_locations;
+       vk_dynamic_graphics_state_fill(&gfx_pipeline->dynamic_state,
+diff --git a/src/freedreno/vulkan/tu_pipeline.h b/src/freedreno/vulkan/tu_pipeline.h
+--- a/src/freedreno/vulkan/tu_pipeline.h
++++ b/src/freedreno/vulkan/tu_pipeline.h
+@@ -96,6 +96,21 @@
+    struct tu_const_state tu_const_state;
+ };
+
++/* Only the completed graphics pipeline knows its output interface. */
++enum tu_feedback_alpha : uint8_t {
++   TU_FEEDBACK_ALPHA_NONE,
++   TU_FEEDBACK_ALPHA_DIRECT,
++   TU_FEEDBACK_ALPHA_DYNAMIC,
++};
++
++static inline bool
++tu_blend_writes_direct_alpha(const vk_color_blend_attachment_state &b)
++{
++   return !b.blend_enable || (b.alpha_blend_op == VK_BLEND_OP_ADD &&
++                               b.src_alpha_blend_factor == VK_BLEND_FACTOR_ONE &&
++                               b.dst_alpha_blend_factor == VK_BLEND_FACTOR_ZERO);
++}
++
+ struct tu_program_state
+ {
+       struct tu_draw_state config_state;
+@@ -118,6 +133,7 @@
+        * consts, so the consts have to be re-emitted when sets change.
+        */
+       bool uses_bindless_base_addrs;
++      enum tu_feedback_alpha feedback_alpha;
+
+       /* With FDM, we control the fragment area by overriding the viewport and
+        * scsissor. In order to have different areas for different views, we
+diff --git a/src/freedreno/vulkan/tu_query_pool.cc b/src/freedreno/vulkan/tu_query_pool.cc
+--- a/src/freedreno/vulkan/tu_query_pool.cc
++++ b/src/freedreno/vulkan/tu_query_pool.cc
+@@ -1061,6 +1061,9 @@
+    VK_FROM_HANDLE(tu_cmd_buffer, cmdbuf, commandBuffer);
+    VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
+
++   auto &fb = cmdbuf->state.feedback;
++   const bool timestamp = fb.src && fb.cur == cmdbuf->cs.cur &&
++                          pool->vk.query_type == VK_QUERY_TYPE_TIMESTAMP;
+    switch (pool->vk.query_type) {
+    case VK_QUERY_TYPE_TIMESTAMP:
+    case VK_QUERY_TYPE_OCCLUSION:
+@@ -1073,6 +1076,8 @@
+    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR:
+    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR:
+       emit_reset_query_pool<CHIP>(cmdbuf, pool, firstQuery, queryCount);
++      if (timestamp)
++         fb.cur = cmdbuf->cs.cur;
+       break;
+    default:
+       assert(!"Invalid query type");
+@@ -2291,6 +2296,12 @@
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
+
++   /* Timestamps do not access either feedback image. Only advance a
++    * cursor which still matched on entry, preserving any prior mismatch.
++    */
++   auto &fb = cmd->state.feedback;
++   const bool advance = fb.src && fb.cur == cmd->cs.cur;
++
+    /* Inside a render pass, just write the timestamp multiple times so that
+     * the user gets the last one if we use GMEM. There isn't really much
+     * better we can do, and this seems to be what the blob does too.
+@@ -2354,6 +2365,8 @@
+     * option, the same as regular queries.
+     */
+    handle_multiview_queries(cmd, pool, query);
++   if (advance)
++      fb.cur = cmd->cs.cur;
+ }
+ TU_GENX(tu_CmdWriteTimestamp2);
+
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -4019,6 +4019,11 @@
+        !dev->compiler->info->props.load_shader_consts_via_preamble &&
+        !key->fragment_density_map && layout->num_sets > 1 && layout->set[1].layout &&
+        layout->set[1].layout->binding_count == 4) {
++      /* A separately compiled library may still have the final color
++       * in a per-invocation temporary after interface lowering.
++       */
++      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
++      NIR_PASS(_, nir, nir_opt_copy_prop);
+       shader->fs.tracks_feedback = tu_track_feedback_alpha(nir);
+    }
+

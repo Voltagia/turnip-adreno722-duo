@@ -1,0 +1,261 @@
+From: Turnip Duo
+Subject: tu: overlap cold nxnative SPIR-V translation before first present
+---
+diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -332,6 +332,7 @@
+
+    /* Hold a reference to recent device-local GPL shaders. */
+    struct tu_library_stages {
++      int preview_vs, preview_vs_bool, preview_fs, preview_closed;
+       struct tu_shader *buckets[256][32];
+    } *library_stages;
+
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -50,6 +50,8 @@
+ #include "tu_pass.h"
+ #include "tu_query_pool.h"
+ #include "tu_queue.h"
++#include "vk_pipeline_cache.h"
++#include "util/set.h"
+ #include "tu_rmv.h"
+ #include "tu_tracepoints.h"
+ #include "tu_wsi.h"
+@@ -3429,6 +3431,41 @@
+    return result;
+ }
+
++/* Only overlap SPIR-V translation on cold starts. An application
++ * cache can satisfy most stage requests without translation at all.
++ */
++VKAPI_ATTR VkResult VKAPI_CALL
++tu_CreatePipelineCache(VkDevice device, const VkPipelineCacheCreateInfo *info,
++                       const VkAllocationCallbacks *allocator,
++                       VkPipelineCache *cache)
++{
++   VkResult result = vk_common_CreatePipelineCache(device, info, allocator, cache);
++   VK_FROM_HANDLE(tu_device, dev, device);
++   if (result == VK_SUCCESS && dev->library_stages && info->initialDataSize) {
++      VK_FROM_HANDLE(vk_pipeline_cache, obj, *cache);
++      if (obj->object_cache && obj->object_cache->entries)
++         p_atomic_set(&dev->library_stages->preview_closed, 1);
++   }
++   return result;
++}
++
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++/* Android releases the image through the native-buffer entrypoint
++ * instead of presenting it through Mesa WSI. Stop at the first release.
++ */
++VKAPI_ATTR VkResult VKAPI_CALL
++tu_QueueSignalReleaseImageANDROID(VkQueue _queue, uint32_t count,
++                                  const VkSemaphore *waits, VkImage image,
++                                  int *fence)
++{
++   VK_FROM_HANDLE(tu_queue, queue, _queue);
++   auto *stages = queue->device->library_stages;
++   if (stages && !p_atomic_read(&stages->preview_closed))
++      p_atomic_set(&stages->preview_closed, 1);
++   return vk_common_QueueSignalReleaseImageANDROID(_queue, count, waits, image, fence);
++}
++#endif
++
+ VKAPI_ATTR void VKAPI_CALL
+ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+ {
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -10,6 +10,7 @@
+ #include "nir/nir_xfb_info.h"
+ #include "nir/nir_serialize.h"
+ #include "spirv/nir_spirv.h"
++#include "spirv/spirv.h"
+ #include "util/blob.h"
+ extern "C" {
+ #include "util/compress.h"
+@@ -273,6 +274,15 @@
+ tu_stage_lookup(struct tu_device *dev, const blake3_hash key,
+                 bool backend, struct blob *out)
+ {
++   /* No copy or decompression when checking for a pending translation. */
++   if (!out) {
++      mtx_lock(&dev->pipeline_mutex);
++      bool found = dev->stage_cache &&
++                   tu_stage_find(&dev->stage_cache->sets[backend], key);
++      mtx_unlock(&dev->pipeline_mutex);
++      return found;
++   }
++
+    struct blob packed;
+    blob_init(&packed);
+    uint32_t raw_size = 0;
+@@ -475,7 +485,7 @@
+                       VkPipelineCreateFlags2KHR pipeline_flags,
+                       const VkPipelineShaderStageCreateInfo *stage_info,
+                       const struct tu_shader_key *key, mesa_shader_stage stage,
+-                      bool executable_info)
++                      bool executable_info, bool preview = false)
+ {
+    if (executable_info || !tu_cache_stage(dev, stage))
+       return tu_spirv_to_nir(dev, mem_ctx, pipeline_flags, stage_info, key, stage);
+@@ -493,12 +503,38 @@
+    struct blob data;
+    blob_init(&data);
+    nir_shader *nir;
+-   if (tu_stage_lookup(dev, digest, false, &data)) {
++   if (tu_stage_lookup(dev, digest, false, preview ? NULL : &data)) {
++      if (preview) {
++         blob_finish(&data);
++         return NULL;
++      }
++
+       struct blob_reader reader;
+       blob_reader_init(&reader, data.data, data.size);
+       nir = nir_deserialize(mem_ctx, ir3_get_compiler_options(dev->compiler), &reader);
+    } else {
+       nir = tu_spirv_to_nir(dev, mem_ctx, pipeline_flags, stage_info, key, stage);
++      auto *lib = dev->library_stages;
++      if (nir && lib && !preview && !p_atomic_read(&lib->preview_closed)) {
++         /* Learn the shapes from actual cache misses in the current
++          * device. Accept unspecialized stages and VS with SpecId 0 = true.
++          */
++         const auto *spec = stage_info->pSpecializationInfo;
++         if (stage == MESA_SHADER_FRAGMENT && !spec)
++            p_atomic_set(&lib->preview_fs, 1);
++
++         if (stage == MESA_SHADER_VERTEX && !spec)
++            p_atomic_set(&lib->preview_vs, 1);
++         if (stage == MESA_SHADER_VERTEX && spec && spec->mapEntryCount == 1 &&
++             !spec->pMapEntries[0].constantID && !spec->pMapEntries[0].offset &&
++             spec->pMapEntries[0].size == 4 && spec->dataSize == 4) {
++            uint32_t value;
++            memcpy(&value, spec->pData, sizeof(value));
++            if (value == 1)
++               p_atomic_set(&lib->preview_vs_bool, 1);
++         }
++      }
++
+       if (nir && !data.out_of_memory) {
+          nir_serialize(&data, nir, false);
+          tu_stage_insert(dev, digest, false, &data);
+@@ -506,6 +542,116 @@
+    }
+    blob_finish(&data);
+    return nir;
++}
++
++/* Identify a single entry point. Skip non-scalar specializations
++ * and uses in declarations (including type sizes and execution modes).
++ * Only override a boolean with SpecId 0 on vertex shaders. No module data
++ * or entry point pointer is retained after CreateShaderModule.
++ */
++static bool
++tu_preview_entry(const VkShaderModuleCreateInfo *info, const char **name,
++                 bool *vertex, bool *has_bool)
++{
++   const uint32_t *p = info->pCode;
++   const unsigned count = info->codeSize / sizeof(uint32_t);
++   if (count < 10 || p[0] != SpvMagicNumber)
++      return false;
++
++   unsigned ids[32], nr = 0, target = 0;
++   for (unsigned i = 5; i < count;) {
++      const unsigned len = p[i] >> SpvWordCountShift, op = p[i] & SpvOpCodeMask;
++      if (!len || len > count - i)
++         return false;
++      if (op == SpvOpEntryPoint) {
++         if (*name || len < 4 ||
++             (p[i + 1] != SpvExecutionModelFragment &&
++              p[i + 1] != SpvExecutionModelVertex) ||
++             !memchr(p + i + 3, 0, (len - 3) * 4))
++            return false;
++         *vertex = p[i + 1] == SpvExecutionModelVertex;
++         *name = reinterpret_cast<const char *>(p + i + 3);
++      }
++      if (op == SpvOpDecorate && len == 4 &&
++          p[i + 2] == SpvDecorationSpecId && !p[i + 3])
++         target = p[i + 1];
++      if (op == SpvOpExecutionModeId || op == SpvOpDecorateId)
++         return false;
++      if (op == SpvOpFunction)
++         return *name != NULL;
++
++      if ((op == SpvOpSpecConstant && len == 4) ||
++          ((op == SpvOpSpecConstantTrue || op == SpvOpSpecConstantFalse) &&
++           len == 3)) {
++         if (nr == ARRAY_SIZE(ids))
++            return false;
++         ids[nr++] = p[i + 2];
++         *has_bool |= p[i + 2] == target && op == SpvOpSpecConstantFalse;
++      } else {
++         if (op >= SpvOpSpecConstantTrue && op <= SpvOpSpecConstantOp)
++            return false;
++         for (unsigned j = 0; j < nr; j++) {
++            for (unsigned k = 1; k < len; k++) {
++               if (p[i + k] == ids[j])
++                  return false;
++            }
++         }
++      }
++      i += len;
++   }
++   return false;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++tu_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo *info,
++                      const VkAllocationCallbacks *allocator,
++                      VkShaderModule *module)
++{
++   VkResult result = vk_common_CreateShaderModule(device, info, allocator, module);
++   VK_FROM_HANDLE(tu_device, dev, device);
++   auto *lib = dev->library_stages;
++   if (result != VK_SUCCESS || !lib || allocator || info->pNext ||
++       info->codeSize > 128 * 1024 || p_atomic_read(&lib->preview_closed) ||
++       p_atomic_read(&dev->vk.current_frame) ||
++       (!p_atomic_read(&lib->preview_vs) && !p_atomic_read(&lib->preview_vs_bool) &&
++        !p_atomic_read(&lib->preview_fs)))
++      return result;
++
++   const char *entry = NULL;
++   bool vertex = false, has_bool = false;
++   if (!tu_preview_entry(info, &entry, &vertex, &has_bool))
++      return result;
++   bool specialize = vertex && has_bool && p_atomic_read(&lib->preview_vs_bool);
++   if (!specialize &&
++       !(vertex ? p_atomic_read(&lib->preview_vs) : p_atomic_read(&lib->preview_fs)))
++      return result;
++
++   /* The application creates modules on multiple threads before
++    * serializing pipeline requests. Use that time for layout-independent
++    * work. The actual lookup still hashes the entire specialization,
++    * entry point, stage, SPIR-V, flags and view-index remap.
++    */
++   const auto st = vertex ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT;
++   if (!tu_cache_stage(dev, st))
++      return result;
++
++   const VkSpecializationMapEntry item = { 0, 0, 4 };
++   const uint32_t value = 1;
++   const VkSpecializationInfo spec = { 1, &item, 4, &value };
++   const VkPipelineShaderStageCreateInfo stage = {
++      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
++      .stage = vertex ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT,
++      .module = *module,
++      .pName = entry,
++      .pSpecializationInfo = specialize ? &spec : NULL,
++   };
++   void *ctx = ralloc_context(NULL);
++   if (ctx) {
++      const struct tu_shader_key key = {};
++      tu_graphics_stage_nir(dev, ctx, 0, &stage, &key, st, false, true);
++      ralloc_free(ctx);
++   }
++   return result;
+ }
+
+ static void

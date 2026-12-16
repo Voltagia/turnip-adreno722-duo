@@ -1,0 +1,67 @@
+From: Turnip Duo
+Subject: tu: keep wide nxnative G-buffer reloads in sysmem on small GMEM
+
+The Oman Au lift intermittently loses its illuminated rim and front as
+nxnative switches split passes with six color attachments and depth
+between tile memory and sysmem. A/B replays isolate this to loaded MRT
+passes with depth, even with LRZ off. Avoid repeatedly importing and
+exporting the complete buffer set. Preserve adaptive selection for
+clears, resolves, inputs, small attachment sets and other applications.
+---
+diff --git a/src/freedreno/vulkan/tu_drirc_gen.py b/src/freedreno/vulkan/tu_drirc_gen.py
+--- a/src/freedreno/vulkan/tu_drirc_gen.py
++++ b/src/freedreno/vulkan/tu_drirc_gen.py
+@@ -34,6 +34,9 @@
+         B("tu_independent_icache_miss", False,
+           "On A750, let each wave handle its instruction cache misses independently instead of stalling all waves together, which helps when waves fetch divergent code and hurts when they would take the same miss",
+           c_name="independent_icache_miss"),
++        B("tu_sysmem_mrt_reload", False,
++          "Keep wide multi-target passes that reload every attachment in system memory",
++          c_name="sysmem_mrt_reload"),
+         S("tu_autotune_algorithm",
+           description="Set the preferred autotune algorithm",
+           c_name="autotune_algo"),
+diff --git a/src/freedreno/vulkan/00-turnip-defaults.conf b/src/freedreno/vulkan/00-turnip-defaults.conf
+--- a/src/freedreno/vulkan/00-turnip-defaults.conf
++++ b/src/freedreno/vulkan/00-turnip-defaults.conf
+@@ -101,6 +101,7 @@
+                  override via TU_AUTOTUNE_ALGO=prefer_sysmem.
+             -->
+             <option name="tu_autotune_algorithm" value="bandwidth" />
++            <option name="tu_sysmem_mrt_reload" value="true" />
+         </engine>
+         <engine engine_name_match="^(Eden|yuzu|citron|sudachi|suyu)( .*)?$|^nxnative$">
+             <!-- Switch emulator MSAA color blits (e.g. blit_color_msaa.frag)
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -2367,6 +2367,29 @@
+    const uint32_t pass_pixel_count =
+       rp_history::bandwidth_algo::calc_pass_pixel_count(cmd_state);
+
++   /* A split deferred pass in nxnative can reload an entire G-buffer
++    * and its depth buffer several times per frame. A coverage estimate
++    * from another split is a poor predictor of the next one. On the Duo
++    * those GMEM round trips also drop geometry during the shrine lift.
++    * Decide once per pass, before allocating a history or sample query.
++    */
++   if (pass->attachment_count >= 5 && small_gmem &&
++       device->instance->drirc.perf.sysmem_mrt_reload &&
++       pass->subpass_count == 1 && !has_gmem_input_att &&
++       !has_transient_msaa_resolve && cmd_state->subpass->color_count >= 4 &&
++       cmd_state->subpass->depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED) {
++      bool reload = true;
++      for (uint32_t i = 0; i < pass->attachment_count; ++i) {
++         const auto &att = pass->attachments[i];
++         if (!att.load || !att.store || att.samples != VK_SAMPLE_COUNT_1_BIT) {
++            reload = false;
++            break;
++         }
++      }
++      if (reload)
++         return forced("Preserve reloaded MRT and depth in sysmem", render_mode::SYSMEM);
++   }
++
+    bool tune_small_a722 = false;
+    if (small_gmem && config.is_enabled(algorithm::BANDWIDTH) && rp_state->drawcall_count >= 1) {
+       if (has_gmem_input_att || has_transient_msaa_resolve) {

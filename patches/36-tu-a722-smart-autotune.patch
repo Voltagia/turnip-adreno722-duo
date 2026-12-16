@@ -28,9 +28,9 @@ Small-GMEM (<= 1 MiB, Adreno 722) autotuner improvements:
      inside early_return_mode so PREEMPT_OPTIMIZE=0 and 1 agree (audit A6).
    - Sparse-coverage geometry & transient-depth model (audit D1 / V5-1):
      accumulate direct draw vertex_count on tu_render_pass_state (merged across
-     secondary CBs and suspended dynamic rendering; also tracked in
-     check_workload_shift()). When coverage is sparse (samples <= 1/4 of pass
-     pixels, linearly tapering to 0 at 1/3), credit cleared transient depth
+     secondary CBs and suspended dynamic rendering). A change in vertex count
+     alone leaves coverage history intact. When measured coverage is sparse
+     (samples <= 1/4 of pass pixels, tapering to 0 at 1/3), credit transient depth
      UBWC/CCU hits (transient_ds_draw_bps) in SYSMEM and charge 64 B/vertex
      (1 cache line) BV+VSC+BR binning overhead in GMEM. At dense coverage
      (>= 1/3), sparse_w == 0 and dense overdraw passes stay unaffected.
@@ -178,7 +178,7 @@ index ce8927f..b0923b7 100644
  
        if (config.test(metric_flag::TS_TILE))
           emit_metric_timestamp(cs, bo.iova + tile_gpu_data::offset(tile_index) + offsetof(tile_gpu_data, ts_end));
-@@ -1041,19 +1086,94 @@ struct tu_autotune::rp_history {
+@@ -1041,19 +1086,92 @@ struct tu_autotune::rp_history {
     /** Bandwidth Estimation Algorithm **/
     struct bandwidth_algo {
      private:
@@ -191,10 +191,8 @@ index ce8927f..b0923b7 100644
 +      std::atomic<uint32_t> settled_drawcalls = 0;
 +      std::atomic<uint32_t> settled_bw_sum = 0;
 +      std::atomic<uint32_t> settled_pixels = 0;
-+      std::atomic<uint64_t> settled_vertices = 0;
 +      std::atomic<uint32_t> pending_drawcalls = 0;
 +      std::atomic<uint32_t> pending_pixels = 0;
-+      std::atomic<uint64_t> pending_vertices = 0;
 +      std::atomic<uint32_t> workload_gen = 0;
 +      std::atomic<uint8_t> has_sysmem_samples = 0;
 +      std::atomic<uint8_t> has_gmem_samples = 0;
@@ -281,7 +279,7 @@ index ce8927f..b0923b7 100644
        {
           uint32_t pass_pixel_count = 0;
           if (cmd_state->per_layer_render_area) {
-@@ -1066,33 +1186,299 @@ struct tu_autotune::rp_history {
+@@ -1066,33 +1184,293 @@ struct tu_autotune::rp_history {
              pass_pixel_count =
                 extent.width * extent.height * MAX2(cmd_state->pass->num_views, cmd_state->framebuffer->layers);
           }
@@ -374,32 +372,26 @@ index ce8927f..b0923b7 100644
 +
 +         const uint32_t dc = rp_state->drawcall_count;
 +         const uint32_t bw = rp_state->drawcall_bandwidth_per_sample_sum;
-+         const uint64_t vc = rp_state->vertex_count;
++         /* LOD changes affect the live binning cost below. Keep the coverage
++          * history until the measured samples or pass signature change.
++          */
 +         const uint32_t s_dc = settled_drawcalls.load(std::memory_order_relaxed);
 +         const uint32_t s_bw = settled_bw_sum.load(std::memory_order_relaxed);
-+         const uint64_t s_vc = settled_vertices.load(std::memory_order_relaxed);
 +         const uint32_t dc_diff = dc > s_dc ? (dc - s_dc) : (s_dc - dc);
 +         const uint32_t bw_diff = bw > s_bw ? (bw - s_bw) : (s_bw - bw);
-+         const uint64_t vc_diff = vc > s_vc ? (vc - s_vc) : (s_vc - vc);
 +         if (pass_pixel_count != s_px || dc_diff * 4u > s_dc + 4u ||
-+             bw_diff * 4u > s_bw + 16u || vc_diff * 4u > s_vc + 256u) {
++             bw_diff * 4u > s_bw + 16u) {
 +            const uint32_t p_px = pending_pixels.load(std::memory_order_relaxed);
 +            const uint32_t p_dc = pending_drawcalls.load(std::memory_order_relaxed);
-+            const uint64_t p_vc = pending_vertices.load(std::memory_order_relaxed);
 +            const uint32_t p_dc_diff = dc > p_dc ? (dc - p_dc) : (p_dc - dc);
-+            const uint64_t p_vc_diff = vc > p_vc ? (vc - p_vc) : (p_vc - vc);
-+            if (p_px == pass_pixel_count && p_dc_diff * 4u <= p_dc + 4u &&
-+                p_vc_diff * 4u <= p_vc + 256u) {
++            if (p_px == pass_pixel_count && p_dc_diff * 4u <= p_dc + 4u) {
 +               workload_gen.fetch_add(1, std::memory_order_relaxed);
 +               reset_sample_state();
 +               settled_pixels.store(0u, std::memory_order_relaxed);
-+               settled_vertices.store(0u, std::memory_order_relaxed);
 +               pending_pixels.store(0u, std::memory_order_relaxed);
-+               pending_vertices.store(0u, std::memory_order_relaxed);
 +            } else {
 +               pending_pixels.store(pass_pixel_count, std::memory_order_relaxed);
 +               pending_drawcalls.store(dc, std::memory_order_relaxed);
-+               pending_vertices.store(vc, std::memory_order_relaxed);
 +            }
 +            samples_count.store(0u, std::memory_order_relaxed);
 +            return true;
@@ -505,7 +497,8 @@ index ce8927f..b0923b7 100644
 +             * At dense coverage (>= 1/3 of pass pixels), sparse_w == 0.
 +             */
 +            uint64_t sparse_w = 0u;
-+            if (pass_pixel_count > 0u) {
++            /* A measured zero is sparse. An unmeasured pass is unknown. */
++            if ((has_s || has_g) && pass_pixel_count > 0u) {
 +               const uint64_t lo_s = static_cast<uint64_t>(pass_pixel_count) / 4u;
 +               const uint64_t hi_s = static_cast<uint64_t>(pass_pixel_count) / 3u;
 +               if (sys_samples <= lo_s) {
@@ -569,7 +562,6 @@ index ce8927f..b0923b7 100644
 +         if (settled_pixels.load(std::memory_order_relaxed) == 0u) {
 +            settled_drawcalls.store(rp_state->drawcall_count, std::memory_order_relaxed);
 +            settled_bw_sum.store(rp_state->drawcall_bandwidth_per_sample_sum, std::memory_order_relaxed);
-+            settled_vertices.store(rp_state->vertex_count, std::memory_order_relaxed);
 +            settled_pixels.store(pass_pixel_count, std::memory_order_relaxed);
 +         }
 +
@@ -596,7 +588,7 @@ index ce8927f..b0923b7 100644
  
           UNUSED const VkExtent2D &extent = cmd_state->render_areas[0].extent;
           at_log_bandwidth_h(
-@@ -1100,9 +1486,9 @@ struct tu_autotune::rp_history {
+@@ -1100,9 +1478,9 @@ struct tu_autotune::rp_history {
              "   mean_samples=%" PRIu64 ", draw_bandwidth_per_sample=%.2f, total_draw_call_bandwidth=%" PRIu64
              ", render_areas[0]=%" PRIu32 "x%" PRIu32 ", sysmem_bandwidth_per_pixel=%" PRIu32
              ", gmem_bandwidth_per_pixel=%" PRIu32 ", sysmem_bandwidth=%" PRIu64 ", gmem_bandwidth=%" PRIu64,
@@ -608,7 +600,7 @@ index ce8927f..b0923b7 100644
              extent.width, extent.height, pass->sysmem_bandwidth_per_pixel, pass->gmem_bandwidth_per_pixel,
              sysmem_bandwidth, gmem_bandwidth);
  
-@@ -1156,7 +1542,7 @@ struct tu_autotune::rp_history {
+@@ -1156,7 +1534,7 @@ struct tu_autotune::rp_history {
           } else {
              if (sysmem_ema.count < MIN_PROFILE_DURATION_COUNT || gmem_ema.count < MIN_PROFILE_DURATION_COUNT) {
                 /* Not enough data to make a decision, bias towards least used. */
@@ -617,7 +609,7 @@ index ce8927f..b0923b7 100644
                 should_reset = true;
              } else {
                 if (should_reset) {
-@@ -1366,8 +1752,15 @@ struct tu_autotune::rp_history {
+@@ -1366,8 +1744,15 @@ struct tu_autotune::rp_history {
        config_t entry_config = entry.config;
        config_t at_config = at.active_config.load();
  
@@ -635,7 +627,7 @@ index ce8927f..b0923b7 100644
        if (entry_config.test(metric_flag::TS)) {
           if (entry.sysmem) {
              uint64_t rp_duration = entry.get_rp_duration();
-@@ -1747,6 +2140,12 @@ tu_autotune::~tu_autotune()
+@@ -1747,6 +2132,12 @@ tu_autotune::~tu_autotune()
        at_log_base("finished processing all entries");
     }
  
@@ -648,7 +640,7 @@ index ce8927f..b0923b7 100644
     active_batches.clear();
     tu_bo_suballocator_finish(&suballoc);
  
-@@ -1788,10 +2187,11 @@ tu_autotune::rp_entry *
+@@ -1788,10 +2179,11 @@ tu_autotune::rp_entry *
  tu_autotune::cmd_buf_ctx::attach_rp_entry(struct tu_device *device,
                                            rp_history_handle &&history,
                                            config_t config,
@@ -662,7 +654,7 @@ index ce8927f..b0923b7 100644
     return new_entry.get();
  }
  
-@@ -1887,7 +2287,53 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+@@ -1887,7 +2279,53 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
      *
      * Note: If we detect a small RP to be latency sensitive, we enable the autotuner for it anyway.
      */
@@ -717,7 +709,7 @@ index ce8927f..b0923b7 100644
                            (!latency_info || !latency_info->seen_latency_spike);
  
     if (!enabled)
-@@ -1918,10 +2364,31 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+@@ -1918,10 +2356,31 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
           early_return_reason = "TU_AUTOTUNE_ALGO=prefer_sysmem";
           return render_mode::SYSMEM;
        }
@@ -749,7 +741,7 @@ index ce8927f..b0923b7 100644
        at_log_base_h("%" PRIu32 " draw calls, using %s (early)",
                      key_opt ? key_opt->hash : rp_key(pass, framebuffer, cmd_buffer).hash, rp_state->drawcall_count,
                      render_mode_str(*early_return_mode));
-@@ -1955,7 +2422,25 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+@@ -1955,7 +2414,25 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
           history.preempt_optimize.mark_as_latency_sensitive();
        }
     }
@@ -776,7 +768,7 @@ index ce8927f..b0923b7 100644
  
     if (config.test(mod_flag::PREEMPT_OPTIMIZE) && history.preempt_optimize.is_latency_sensitive()) {
        /* Try to mitigate the risk of high preemption latency by always using GMEM, which should break up any larger
-@@ -1975,7 +2460,9 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+@@ -1975,7 +2452,9 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
        return history.profiled.get_optimal_mode(history);
  
     if (config.is_enabled(algorithm::BANDWIDTH))

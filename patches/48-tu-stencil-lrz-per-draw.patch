@@ -12,11 +12,13 @@ eliminates cross-layer binning-pass LRZ culling for every draw that follows.
 
 Disable gras_lrz_cntl.lrz_write for the stencil-tested draw itself (just like
 FS discard / alpha-to-coverage), and only escalate to
-tu_lrz_disable_write_for_rp() when stencil was written in the render pass
+tu_lrz_disable_write_for_rp() when stencil is written in the render pass
 (tracked across secondary cmdbuf / suspend-resume boundaries), an occlusion
 query may be running, or the draw is recorded in a secondary / resumed
 pre-chain command buffer. Blending, partial color masks, and skipped color
 writes remain guarded by the existing conservative LRZ checks immediately below.
+Track writes on either side of the test, including stencil-only draws with
+depth testing turned off and explicit in-pass stencil clears.
 ---
 --- a/src/freedreno/vulkan/tu_cmd_buffer.h
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.h
@@ -29,9 +31,34 @@ writes remain guarded by the existing conservative LRZ checks immediately below.
        bool incompatible;
     } lrz_stencil_tag;
  
+--- a/src/freedreno/vulkan/tu_lrz.h
++++ b/src/freedreno/vulkan/tu_lrz.h
+@@ -141,6 +141,9 @@
+                                              struct tu_cs *cs);
+
+ void
++tu_lrz_note_stencil_write(struct tu_cmd_buffer *cmd);
++
++void
+ tu_lrz_disable_write_for_rp(struct tu_cmd_buffer *cmd, const char *reason);
+
+ #endif /* TU_LRZ_H */
 --- a/src/freedreno/vulkan/tu_lrz.cc
 +++ b/src/freedreno/vulkan/tu_lrz.cc
-@@ -1132,13 +1132,17 @@
+@@ -47,10 +47,11 @@
+  *   - (pre-a650) Using secondary command buffers;
+  * LRZ WRITE is DISABLED until depth attachment is cleared when:
+  *   - Depth Write + blending (color blend, logic ops, partial color mask, etc.);
+- *   - Fragment may be killed by stencil;
++ *   - Stencil-tested depth writes mixed with stencil writes or queries;
+  * LRZ is disabled for CURRENT draw when:
+  *   - Fragment shader side-effects (writing to SSBOs, atomic operations, etc);
+  *   - Fragment shader writes depth or stencil;
++ * LRZ WRITE is DISABLED for a depth write with read-only stencil testing.
+  * LRZ WRITE is DISABLED (via LATE_Z) for CURRENT draw when:
+  *   - Fragment may be via killed alpha-to-coverage, discard, sample coverage;
+  *
+@@ -1132,13 +1133,17 @@
     const auto &src = secondary_rp.lrz_stencil_tag;
  
     dst.has_depth_dependent_stencil_write |= src.has_depth_dependent_stencil_write;
@@ -50,17 +77,39 @@ writes remain guarded by the existing conservative LRZ checks immediately below.
        tu_lrz_disable_write_for_rp(cmd, "incompatible stencil writes based on depth test in s/r chain or secondary");
        TU_CALLX(cmd->device, tu_lrz_emit_disable_write_for_rp)(cs);
     }
-@@ -1478,6 +1482,9 @@
-    if (z_write_enable && lrz_direction != TU_LRZ_UNKNOWN)
-       cmd->state.lrz.prev_direction = lrz_direction;
- 
-+   if (cmd->state.stencil_front_write || cmd->state.stencil_back_write)
-+      cmd->state.rp.lrz_stencil_tag.has_stencil_write = true;
+@@ -1289,6 +1294,19 @@
+       tu_lrz_disable_write_for_rp(cmd, "stencil write based on depth test");
+ }
+
++/* A stencil-tested depth write and a change to the tested values can
++ * occur in either order. A stencil-only clear also changes those values.
++ * Stop binning writes as soon as the second operation is known.
++ */
++void
++tu_lrz_note_stencil_write(struct tu_cmd_buffer *cmd)
++{
++   auto &tag = cmd->state.rp.lrz_stencil_tag;
++   tag.has_stencil_write = true;
++   if (tag.has_stencil_test_depth_write && !cmd->state.rp.lrz_write_disabled)
++      tu_lrz_disable_write_for_rp(cmd, "Stencil changed after stencil-tested depth write");
++}
 +
-    if (cmd->vk.dynamic_graphics_state.ds.stencil.test_enable) {
-       bool frag_may_be_killed_by_stencil =
-          !(cmd->vk.dynamic_graphics_state.ds.stencil.front.op.compare ==
-@@ -1486,10 +1493,26 @@
+ template <chip CHIP>
+ static struct __GRAS_LRZ_CNTL
+ tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
+@@ -1311,6 +1329,11 @@
+    }
+ 
+    tu_lrz_disable_stencil_tagging_for_feedback_loop(cmd, fs);
++
++   /* Stencil writes can occur even with depth testing disabled. */
++   if (a != VK_ATTACHMENT_UNUSED &&
++       (cmd->state.stencil_front_write || cmd->state.stencil_back_write))
++      tu_lrz_note_stencil_write(cmd);
+
+    /* If depth test is disabled we shouldn't touch LRZ.
+     * Same if there is no depth attachment.
+@@ -1486,10 +1509,26 @@
                VK_COMPARE_OP_ALWAYS);
  
        /* Stencil test happens after LRZ is written, so if stencil could kill
@@ -89,3 +138,17 @@ writes remain guarded by the existing conservative LRZ checks immediately below.
        }
  
        /* Because the LRZ test runs first, failing the LRZ test may result in
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -5307,5 +5307,11 @@
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+
+    for (uint32_t j = 0; j < attachmentCount; j++) {
++      if (pAttachments[j].aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) {
++         tu_lrz_note_stencil_write(cmd);
++         /* The next draw may otherwise reuse the previous LRZ state. */
++         cmd->state.dirty |= TU_CMD_DIRTY_LRZ;
++      }
++
+       if ((pAttachments[j].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) == 0)
+          continue;

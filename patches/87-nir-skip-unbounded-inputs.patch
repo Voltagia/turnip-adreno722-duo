@@ -1,0 +1,117 @@
+From: Turnip Duo
+Subject: nir: avoid queries for fixed or unrestricted scalar bounds
+---
+diff --git a/src/compiler/nir/nir_opt_uub.c b/src/compiler/nir/nir_opt_uub.c
+--- a/src/compiler/nir/nir_opt_uub.c
++++ b/src/compiler/nir/nir_opt_uub.c
+@@ -707,10 +707,14 @@
+    return false;
+ }
+
+-static bool
+-src_is_const(nir_src *src, void *data)
+-{
+-   return nir_src_is_const(*src);
++static inline bool
++alu_all_const(const nir_alu_instr *alu)
++{
++   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
++      if (!nir_src_is_const(alu->src[i].src))
++         return false;
++   }
++   return true;
+ }
+
+ static bool
+@@ -720,8 +724,42 @@
+    if (alu->def.num_components > 1)
+       return false;
+
++   /* No rewrite below handles these operations. The generic range
++    * query gives an unbounded result, or a fixed nonzero bound for
++    * fsat and b2i. Leave mov/vec alone because the query follows them.
++    */
++   switch (alu->op) {
++   case nir_op_fadd:
++   case nir_op_fneg:
++   case nir_op_fabs:
++   case nir_op_fmin:
++   case nir_op_fmax:
++   case nir_op_fsat:
++   case nir_op_ffma:
++   case nir_op_frcp:
++   case nir_op_frsq:
++   case nir_op_flog2:
++   case nir_op_fexp2:
++   case nir_op_feq:
++   case nir_op_fneu:
++   case nir_op_flt:
++   case nir_op_fge:
++   case nir_op_ine:
++   case nir_op_ieq:
++   case nir_op_b2i8:
++   case nir_op_b2i16:
++   case nir_op_b2i32:
++   case nir_op_i2f32:
++   case nir_op_u2f32:
++   case nir_op_f2f32:
++   case nir_op_f2f16:
++      return false;
++   default:
++      break;
++   }
++
+    /* If all sources are constant, let constant folding handle this. */
+-   if (nir_foreach_src(&alu->instr, src_is_const, NULL))
++   if (alu_all_const(alu))
+       return false;
+
+    /* If the upper bound is zero, zero is the only possible value.
+diff --git a/src/compiler/nir/nir_range_analysis.c b/src/compiler/nir/nir_range_analysis.c
+--- a/src/compiler/nir/nir_range_analysis.c
++++ b/src/compiler/nir/nir_range_analysis.c
+@@ -2344,6 +2344,35 @@
+    return nir_cached_unsigned_upper_bound(shader, &cache, scalar);
+ }
+
++/* Leaf loads in get_intrinsic_uub() have no constraints. A texture
++ * result is unconstrained too, except for texture_samples.
++ */
++static bool
++uub_full_source(nir_scalar s)
++{
++   if (nir_scalar_is_alu(s))
++      return !unsigned_upper_bound_alu_supported(s);
++   if (nir_scalar_is_intrinsic(s)) {
++      switch (nir_def_as_intrinsic(s.def)->intrinsic) {
++      case nir_intrinsic_load_ubo:
++      case nir_intrinsic_load_ubo_vec4:
++      case nir_intrinsic_load_ssbo:
++      case nir_intrinsic_load_input:
++      case nir_intrinsic_load_interpolated_input:
++      case nir_intrinsic_load_deref:
++      case nir_intrinsic_load_global:
++      case nir_intrinsic_load_shared:
++      case nir_intrinsic_load_push_constant:
++      case nir_intrinsic_load_frag_coord:
++         return true;
++      default:
++         return false;
++      }
++   }
++   return nir_def_instr_type(s.def) == nir_instr_type_tex &&
++          nir_scalar_as_tex(s)->op != nir_texop_texture_samples;
++}
++
+ /* A forward walk over SSA often has bounds for all sources before
+  * visiting the instruction itself. Resolve those cases without pushing
+  * queries or allocating stacks. A cold child or phi still goes through
+@@ -2365,7 +2394,7 @@
+          return false;
+       if (nir_scalar_is_const(s)) {
+          args[i] = nir_scalar_as_uint(s);
+-      } else if (nir_scalar_is_alu(s) && !unsigned_upper_bound_alu_supported(s)) {
++      } else if (uub_full_source(s)) {
+          args[i] = bitmask(s.def->bit_size);
+       } else {
+          struct scalar_query q = { .scalar = s };

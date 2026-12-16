@@ -1,0 +1,65 @@
+From: Turnip Duo
+Subject: nir: shorten cached FP queries and scalar expression hashing
+
+Look up the FP class of a known definition before setting up the
+traversal. Hash ALU input swizzles as a unit and pack the opcode,
+wrap flags, component count and bit size into a single word.
+The equality check and commutative argument handling stay the same.
+---
+diff --git a/src/compiler/nir/nir_range_analysis.c b/src/compiler/nir/nir_range_analysis.c
+--- a/src/compiler/nir/nir_range_analysis.c
++++ b/src/compiler/nir/nir_range_analysis.c
+@@ -1423,6 +1423,11 @@
+ fp_class_mask
+ nir_analyze_fp_class(nir_fp_analysis_state *fp_state, const nir_def *def)
+ {
++   /* The common hit only needs a bit test, not the two query stacks. */
++   fp_class_mask cached;
++   if (def->index < fp_state->size && fp_lookup(fp_state, def->index, &cached))
++      return cached;
++
+    struct fp_query query_alloc[64];
+    fp_class_mask result_alloc[64];
+
+diff --git a/src/compiler/nir/nir_instr_set.c b/src/compiler/nir/nir_instr_set.c
+--- a/src/compiler/nir/nir_instr_set.c
++++ b/src/compiler/nir/nir_instr_set.c
+@@ -100,11 +100,14 @@
+ static uint32_t
+ hash_alu_src(uint32_t hash, const nir_alu_src *src, unsigned num_components)
+ {
+-   for (unsigned i = 0; i < num_components; i++)
+-      hash = HASH(hash, src->swizzle[i]);
+-
+-   hash = hash_src(hash, &src->src);
+-   return hash;
++   /* Include exactly the lanes tested by nir_alu_srcs_equal. Fold a
++    * scalar swizzle into the seed and hash longer swizzles in one go.
++    */
++   if (num_components == 1)
++      hash ^= (uint32_t)src->swizzle[0] * 0x9e3779b9u;
++   else
++      hash = XXH32(src->swizzle, num_components * sizeof(src->swizzle[0]), hash);
++   return hash_src(hash, &src->src);
+ }
+
+ static uint32_t
+@@ -113,14 +116,10 @@
+    /* We explicitly don't hash instr->fp_math_ctrl. */
+    uint8_t flags = instr->no_signed_wrap |
+                    instr->no_unsigned_wrap << 1;
+-   uint8_t v[8];
+-   v[0] = flags;
+-   v[1] = instr->def.num_components;
+-   v[2] = instr->def.bit_size;
+-   v[3] = 0;
+-   uint32_t op = instr->op;
+-   memcpy(v + 4, &op, sizeof(op));
+-   hash = XXH32(v, sizeof(v), hash);
++   const uint32_t v = flags | ((uint32_t)instr->def.num_components << 2) |
++                      ((uint32_t)instr->def.bit_size << 8) |
++                      ((uint32_t)instr->op << 16);
++   hash = HASH(hash, v);
+
+    if (nir_op_infos[instr->op].algebraic_properties & NIR_OP_IS_2SRC_COMMUTATIVE) {
+       assert(nir_op_infos[instr->op].num_inputs >= 2);

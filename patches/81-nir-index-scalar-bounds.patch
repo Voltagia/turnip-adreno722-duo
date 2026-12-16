@@ -1,0 +1,213 @@
+From: Turnip Duo
+Subject: nir: cache scalar upper bounds by SSA index during the forward pass
+
+Use a local array for the first 255 SSA definitions and at most 64 KiB
+for a larger function. Keep the existing hash table for other vector
+components, definitions outside the array and allocation failures.
+Use the same cache for queries from signed range analysis, including
+phi cycle resolution. Public hash-table-only call sites keep their API.
+---
+diff --git a/src/compiler/nir/nir_range_analysis.h b/src/compiler/nir/nir_range_analysis.h
+--- a/src/compiler/nir/nir_range_analysis.h
++++ b/src/compiler/nir/nir_range_analysis.h
+@@ -81,6 +81,24 @@
+
+ typedef struct nir_signed_range_state nir_signed_range_state;
+
++/* Local to one forward analysis. Cache component zero by SSA index and
++ * keep a sparse table for other components and newly created definitions.
++ */
++typedef struct {
++   struct hash_table *ht;
++   uint64_t *first;
++   unsigned count;
++} nir_uub_cache;
++
++uint32_t
++nir_cached_unsigned_upper_bound(nir_shader *shader, nir_uub_cache *cache,
++                                nir_scalar scalar);
++
++nir_signed_range_state *
++nir_create_signed_analysis_for_cache(nir_function_impl *impl,
++                                     const nir_uub_cache *cache,
++                                     void *mem_ctx);
++
+ nir_signed_range_state *
+ nir_create_signed_analysis_state(nir_function_impl *impl, struct hash_table *uub_ht, void *mem_ctx);
+
+diff --git a/src/compiler/nir/nir_range_analysis.c b/src/compiler/nir/nir_range_analysis.c
+--- a/src/compiler/nir/nir_range_analysis.c
++++ b/src/compiler/nir/nir_range_analysis.c
+@@ -2304,9 +2304,44 @@
+       get_phi_uub(state, q, result, src);
+ }
+
++static bool
++uub_lookup(void *table, uint32_t key, void *value)
++{
++   nir_uub_cache *cache = table;
++   const unsigned slot = key / NIR_MAX_VEC_COMPONENTS;
++   if (key % NIR_MAX_VEC_COMPONENTS != 0 || slot >= cache->count)
++      return scalar_lookup(cache->ht, key, value);
++   const uint64_t v = cache->first[slot];
++   if (!v)
++      return false;
++   *(uint32_t *)value = v;
++   return true;
++}
++
++static void
++uub_insert(void *table, uint32_t key, const void *value)
++{
++   nir_uub_cache *cache = table;
++   const unsigned slot = key / NIR_MAX_VEC_COMPONENTS;
++   if (key % NIR_MAX_VEC_COMPONENTS != 0 || slot >= cache->count) {
++      scalar_insert(cache->ht, key, value);
++      return;
++   }
++   /* A separate valid bit represents both zero and UINT32_MAX. */
++   cache->first[slot] = BITFIELD64_BIT(32) | *(const uint32_t *)value;
++}
++
+ uint32_t
+ nir_unsigned_upper_bound(nir_shader *shader, struct hash_table *range_ht,
+                          nir_scalar scalar)
++{
++   nir_uub_cache cache = { .ht = range_ht };
++   return nir_cached_unsigned_upper_bound(shader, &cache, scalar);
++}
++
++uint32_t
++nir_cached_unsigned_upper_bound(nir_shader *shader, nir_uub_cache *cache,
++                                nir_scalar scalar)
+ {
+    /* Neither case participates in the range cache. The normal query
+     * would return the same constant or full mask without visiting a
+@@ -2318,19 +2353,27 @@
+    if (nir_scalar_is_alu(scalar) && !unsigned_upper_bound_alu_supported(scalar))
+       return bitmask(scalar.def->bit_size);
+
++   if (cache->count) {
++      struct scalar_query query = { .scalar = scalar };
++      uint32_t key = get_scalar_key(&query.head);
++      uint32_t value;
++      if (key != UINT32_MAX && uub_lookup(cache, key, &value))
++         return value;
++   }
++
+    struct scalar_query query_alloc[16];
+    uint32_t result_alloc[16];
+
+    struct analysis_state state;
+    state.shader = shader;
+-   state.range_ht = range_ht;
++   state.range_ht = cache->count ? (void *)cache : (void *)cache->ht;
+    util_dynarray_init_from_stack(&state.query_stack, query_alloc, sizeof(query_alloc));
+    util_dynarray_init_from_stack(&state.result_stack, result_alloc, sizeof(result_alloc));
+    state.query_size = sizeof(struct scalar_query);
+    state.result_size = sizeof(uint32_t);
+    state.get_key = &get_uub_scalar_key;
+-   state.lookup = &scalar_lookup,
+-   state.insert = &scalar_insert,
++   state.lookup = cache->count ? uub_lookup : scalar_lookup;
++   state.insert = cache->count ? uub_insert : scalar_insert;
+    state.process_query = &process_uub_query;
+
+    push_scalar_query(&state, scalar);
+@@ -2973,7 +3016,7 @@
+
+ typedef struct nir_signed_range_state {
+    nir_function_impl *impl;
+-   struct hash_table *uub_ht;
++   nir_uub_cache uub;
+    struct hash_table signed_ht;
+ } nir_signed_range_state;
+
+@@ -3288,7 +3331,7 @@
+
+    /* Fall back to uub to restrict the signed range. */
+    nir_signed_range_state *range_state = state->range_ht;
+-   uint32_t uub = nir_unsigned_upper_bound(state->shader, range_state->uub_ht, q.scalar);
++   uint32_t uub = nir_cached_unsigned_upper_bound(state->shader, &range_state->uub, q.scalar);
+    if (uub <= u_intN_max(q.scalar.def->bit_size)) {
+       result->upper_bound = MIN2(result->upper_bound, (int32_t)uub);
+       result->lower_bound = MAX2(result->lower_bound, 0);
+@@ -3298,9 +3341,18 @@
+ nir_signed_range_state *
+ nir_create_signed_analysis_state(nir_function_impl *impl, struct hash_table *uub_ht, void *mem_ctx)
+ {
++   const nir_uub_cache uub = { .ht = uub_ht };
++   return nir_create_signed_analysis_for_cache(impl, &uub, mem_ctx);
++}
++
++nir_signed_range_state *
++nir_create_signed_analysis_for_cache(nir_function_impl *impl,
++                                     const nir_uub_cache *cache,
++                                     void *mem_ctx)
++{
+    nir_signed_range_state *state = ralloc(mem_ctx, nir_signed_range_state);
+    state->impl = impl;
+-   state->uub_ht = uub_ht;
++   state->uub = *cache;
+    _mesa_pointer_hash_table_init(&state->signed_ht, state);
+
+    return state;
+diff --git a/src/compiler/nir/nir_opt_uub.c b/src/compiler/nir/nir_opt_uub.c
+--- a/src/compiler/nir/nir_opt_uub.c
++++ b/src/compiler/nir/nir_opt_uub.c
+@@ -12,6 +12,7 @@
+    const nir_opt_uub_options *options;
+    nir_shader *shader;
+    struct hash_table uub_ht;
++   nir_uub_cache uub;
+    struct hash_table num_lsb_zero_ht;
+    nir_signed_range_state *signed_ht;
+    nir_function_impl *impl;
+@@ -20,7 +21,7 @@
+ static uint32_t
+ uub(opt_uub_state *state, nir_scalar s)
+ {
+-   return nir_unsigned_upper_bound(state->shader, &state->uub_ht, s);
++   return nir_cached_unsigned_upper_bound(state->shader, &state->uub, s);
+ }
+
+ static uint32_t
+@@ -33,7 +34,7 @@
+ signed_range(opt_uub_state *state, nir_scalar s)
+ {
+    if (!state->signed_ht)
+-      state->signed_ht = nir_create_signed_analysis_state(state->impl, &state->uub_ht, NULL);
++      state->signed_ht = nir_create_signed_analysis_for_cache(state->impl, &state->uub, NULL);
+    return nir_analyze_signed_range(state->signed_ht, s);
+ }
+
+@@ -790,6 +791,20 @@
+       _mesa_pointer_hash_table_init(&state.num_lsb_zero_ht, NULL);
+
+       state.impl = impl;
++      /* get_scalar_key() numbers definitions starting at one. Cap
++       * temporary storage and use the normal table on allocation failure.
++       */
++      uint64_t local[256];
++      state.uub.ht = &state.uub_ht;
++      state.uub.count = MIN2(impl->ssa_alloc, 8191u) + 1;
++      if (state.uub.count <= ARRAY_SIZE(local)) {
++         state.uub.first = local;
++         memset(local, 0, sizeof(local[0]) * state.uub.count);
++      } else {
++         state.uub.first = calloc(state.uub.count, sizeof(local[0]));
++         if (!state.uub.first)
++            state.uub.count = 0;
++      }
+
+       bool impl_progress = false;
+       nir_builder b = nir_builder_create(impl);
+@@ -802,6 +817,8 @@
+       }
+
+       ralloc_free(state.signed_ht);
++      if (state.uub.first != local)
++         free(state.uub.first);
+       _mesa_hash_table_fini(&state.uub_ht, NULL);
+       _mesa_hash_table_fini(&state.num_lsb_zero_ht, NULL);
+

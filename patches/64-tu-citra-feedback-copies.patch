@@ -1,0 +1,671 @@
+From: Turnip Duo
+Subject: tu/a722: track changes to Citra's per-pixel alpha snapshots
+
+Citra Vulkan copies a mutable color target before every MinMax draw.
+On the Duo the dual-screen 3x Layton prologue performs 84 copies per
+heavy command buffer, including two initial copies of a cleared surface.
+
+On the one-time primary path, recognize a single alpha-only texel fetch
+of the snapshot and track the pixels with changed alpha on the GPU.
+Only narrow a copy when the next identical copy overwrites it before
+any other use. The first and last snapshots retain all four channels.
+Use the otherwise unused dynamic FS constant pair for a command-local
+buffer. No host waits, fixed GPU addresses or per-game shader hashes.
+---
+diff --git a/src/compiler/nir/nir_intrinsics.py b/src/compiler/nir/nir_intrinsics.py
+--- a/src/compiler/nir/nir_intrinsics.py
++++ b/src/compiler/nir/nir_intrinsics.py
+@@ -1681,6 +1681,10 @@
+           flags=[CAN_ELIMINATE, CAN_REORDER], bit_sizes=[32])
+ system_value("alpha_to_coverage_enable_ir3", 1)
+
++# Per-draw address of the feedback bounds, or zero when inactive.
++intrinsic("load_feedback_bounds_ir3", dest_comp=2,
++          flags=[CAN_ELIMINATE, CAN_REORDER])
++
+ # Per-view gl_FragSizeEXT and gl_FragCoord offset.
+ intrinsic("load_frag_size_ir3", src_comp=[1], dest_comp=2, indices=[RANGE],
+         flags=[CAN_ELIMINATE, CAN_REORDER], bit_sizes=[32])
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -3220,6 +3220,10 @@
+          dst[i] = create_driver_param(ctx, IR3_DP_TCS(default_inner_level_x) + i);
+       }
+       create_rpt = true;
++      break;
++   case nir_intrinsic_load_feedback_bounds_ir3:
++      dst[0] = create_driver_param(ctx, IR3_DP_FS(feedback_bounds));
++      dst[1] = create_driver_param(ctx, IR3_DP_FS(feedback_bounds) + 1);
+       break;
+    case nir_intrinsic_load_frag_invocation_count:
+       dst[0] = create_driver_param(ctx, IR3_DP_FS(frag_invocation_count));
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -1943,6 +1943,9 @@
+       param_info->offset = IR3_DP_FS(gmem_frag_offset);
+       param_info->extra_size = 8 * (nir_intrinsic_range(intr) - 1);
+       break;
++   case nir_intrinsic_load_feedback_bounds_ir3:
++      param_info->offset = IR3_DP_FS(feedback_bounds);
++      break;
+    case nir_intrinsic_load_frag_invocation_count:
+       param_info->offset = IR3_DP_FS(frag_invocation_count);
+       break;
+diff --git a/src/freedreno/ir3/ir3_shader.h b/src/freedreno/ir3/ir3_shader.h
+--- a/src/freedreno/ir3/ir3_shader.h
++++ b/src/freedreno/ir3/ir3_shader.h
+@@ -109,7 +109,7 @@
+ #define IR3_DP_FS_DYNAMIC dword_offsetof(struct ir3_driver_params_fs, frag_invocation_count)
+    uint32_t frag_invocation_count;
+    uint32_t alpha_to_coverage_enable;
+-   uint32_t __pad_06_07[2];
++   uint32_t feedback_bounds[2];
+    uint32_t frag_size;
+    uint32_t __pad_09;
+    uint32_t frag_offset;
+diff --git a/src/freedreno/vulkan/00-turnip-defaults.conf b/src/freedreno/vulkan/00-turnip-defaults.conf
+--- a/src/freedreno/vulkan/00-turnip-defaults.conf
++++ b/src/freedreno/vulkan/00-turnip-defaults.conf
+@@ -92,6 +92,9 @@
+                  were on Clausewitz engine version 4194304 at the time of testing.
+              -->
+             <option name="tu_allow_oob_indirect_ubo_loads" value="true" />
++        </engine>
++        <engine engine_name_match="^Citra Vulkan$">
++            <option name="tu_track_feedback_copies" value="true" />
+         </engine>
+         <engine engine_name_match="^nxnative$">
+             <!-- Peanuts Native. Both its game instance and its readiness probe pass
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -3423,10 +3423,44 @@
+
+ template <chip CHIP>
+ static void
++tu_run_feedback_blit(struct tu_cmd_buffer *cmd, uint64_t bounds)
++{
++   auto *cs = &cmd->cs;
++   tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_CLEAN);
++   tu_cs_emit_wfi(cs);
++   tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
++   /* The shader stores X and Y independently. Y already occupies bits
++    * 16..29. Sum the non-overlapping fields into the two A2D registers.
++    */
++   for (unsigned i = 0; i < 2; i++) {
++      tu_cs_emit_pkt7(cs, CP_MEM_TO_MEM, 7);
++      tu_cs_emit(cs, 0);
++      tu_cs_emit_qw(cs, bounds + 16 + 4 * i);
++      tu_cs_emit_qw(cs, bounds + 4 * i);
++      tu_cs_emit_qw(cs, bounds + 8 + 4 * i);
++   }
++   tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
++   tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
++
++   /* Skip the blit on an empty box (xmin is still 0x3fff). */
++   tu_cs_reserve(cs, 64);
++   tu_cs_emit_pkt7(cs, CP_COND_EXEC, 6);
++   tu_cs_emit_qw(cs, bounds + 24);
++   tu_cs_emit_qw(cs, bounds);
++   tu_cs_emit(cs, 0x3ffe);
++   uint32_t *count = cs->cur;
++   tu_cs_emit(cs, 0);
++   cs->mem_to_reg(GRAS_A2D_SCISSOR_TL(CHIP), bounds + 16, { .cnt = 2 });
++   r2d_run(cmd, cs);
++   *count = cs->cur - count - 1;
++}
++
++template <chip CHIP>
++static void
+ tu_copy_image_to_image(struct tu_cmd_buffer *cmd,
+                        struct tu_image *src_image,
+                        struct tu_image *dst_image,
+-                       const VkImageCopy2 *info)
++                       const VkImageCopy2 *info, uint64_t bounds = 0)
+ {
+    const struct blit_ops *ops = &r2d_ops<CHIP>;
+    struct tu_cs *cs = &cmd->cs;
+@@ -3632,16 +3666,25 @@
+       tu_image_view_copy<CHIP>(&dst, dst_image, dst_format, &info->dstSubresource, dst_offset.z);
+       tu_image_view_copy<CHIP>(&src, src_image, src_format, &info->srcSubresource, src_offset.z);
+
+-      ops->setup(cmd, cs, src_format, dst_format, info->dstSubresource.aspectMask,
+-                 blit_param, false, dst_image->layout[0].ubwc,
+-                 static_cast<VkSampleCountFlagBits>(dst_image->layout[0].nr_samples),
+-                 static_cast<VkSampleCountFlagBits>(dst_image->layout[0].nr_samples));
++      if (bounds) {
++         tu_emit_cache_flush_ccu<CHIP>(cmd, cs, TU_CMD_CCU_SYSMEM);
++         r2d_setup_common<CHIP>(cmd, cs, src_format, dst_format, info->dstSubresource.aspectMask,
++                                blit_param, false, dst_image->layout[0].ubwc, true);
++      } else {
++         ops->setup(cmd, cs, src_format, dst_format, info->dstSubresource.aspectMask,
++                    blit_param, false, dst_image->layout[0].ubwc,
++                    static_cast<VkSampleCountFlagBits>(dst_image->layout[0].nr_samples),
++                    static_cast<VkSampleCountFlagBits>(dst_image->layout[0].nr_samples));
++      }
+       coords(ops, cmd, cs, dst_offset, src_offset, extent);
+
+       for (uint32_t i = 0; i < layers_to_copy; i++) {
+          ops->src(cmd, cs, &src, i, VK_FILTER_NEAREST, dst_format);
+          ops->dst(cs, &dst, i, src_format);
+-         ops->run(cmd, cs);
++         if (bounds)
++            tu_run_feedback_blit<CHIP>(cmd, bounds);
++         else
++            ops->run(cmd, cs);
+       }
+    }
+
+@@ -3656,6 +3699,75 @@
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(tu_image, src_image, pCopyImageInfo->srcImage);
+    VK_FROM_HANDLE(tu_image, dst_image, pCopyImageInfo->dstImage);
++
++   uint32_t *pending = NULL;
++   uint64_t bounds = 0;
++   bool track = false;
++   if (unlikely(cmd->device->instance->drirc.perf.track_feedback_copies)) {
++      auto &fb = cmd->state.feedback;
++      const auto &r = pCopyImageInfo->pRegions[0];
++      track = pCopyImageInfo->regionCount == 1 &&
++              (uint32_t)cmd->device->compiler->dev_id->chip_id == 0x43020100 &&
++              cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
++              (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) &&
++              src_image->vk.format == VK_FORMAT_R8G8B8A8_UNORM &&
++              dst_image->vk.format == src_image->vk.format &&
++              src_image->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
++              dst_image->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
++              !r.pNext && !r.srcOffset.x && !r.srcOffset.y && !r.srcOffset.z &&
++              !r.dstOffset.x && !r.dstOffset.y && !r.dstOffset.z &&
++              r.extent.width >= 512 && r.extent.height >= 512 &&
++              r.extent.width < 0x4000 && r.extent.height < 0x4000 &&
++              src_image->vk.image_type == VK_IMAGE_TYPE_2D &&
++              dst_image->vk.image_type == VK_IMAGE_TYPE_2D &&
++              src_image->vk.create_flags == VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT &&
++              !dst_image->vk.create_flags && dst_image->layout[0].ubwc &&
++              src_image->vk.mip_levels == 1 && dst_image->vk.mip_levels == 1 &&
++              src_image->vk.array_layers == 1 && dst_image->vk.array_layers == 1 &&
++              r.extent.width == src_image->vk.extent.width &&
++              r.extent.height == src_image->vk.extent.height &&
++              r.extent.width == dst_image->vk.extent.width &&
++              r.extent.height == dst_image->vk.extent.height &&
++              r.extent.depth == 1;
++      /* A full copy, one known alpha-only draw, then the same full copy.
++       * At copy N, only commit the optimization for copy N-1. Thus the
++       * final copy, or one followed by any unknown use, always retains
++       * complete RGBA. No application data or GPU counters are read back.
++       */
++      if (track && fb.src == src_image && fb.dst == dst_image &&
++          fb.pass + 1 == cmd->state.total_renderpasses &&
++          fb.cur == cmd->cs.cur && fb.bounds) {
++         if (fb.pending) {
++            fb.pending[0] = 0x3fff;
++            fb.pending[1] = 0;
++            fb.pending[2] = 0x3fff0000;
++            fb.pending[3] = 0;
++         }
++         bounds = fb.bounds;
++         pending = fb.map;
++      }
++      fb = {};
++   }
++
++   /* Reproduce a preceding full clear on the compressed snapshot instead
++    * of reading the uncompressed source back through the texture pipe.
++    */
++   const bool cleared = track && cmd->state.feedback_clear_src == src_image &&
++                        cmd->state.feedback_clear_cursor == cmd->cs.cur;
++   cmd->state.feedback_clear_src = NULL;
++   if (cleared) {
++      auto value = cmd->state.feedback_clear;
++      const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++      tu_CmdClearColorImage<CHIP>(commandBuffer, pCopyImageInfo->dstImage,
++                                   pCopyImageInfo->dstImageLayout, &value, 1, &range);
++      cmd->state.feedback_clear_src = NULL;
++      auto &fb = cmd->state.feedback;
++      fb.src = src_image;
++      fb.dst = dst_image;
++      fb.cur = cmd->cs.cur;
++      fb.pass = cmd->state.total_renderpasses;
++      return;
++   }
+
+    trace_start_copy_image(&cmd->trace, &cmd->cs, cmd, src_image->vk.format,
+                           dst_image->vk.format);
+@@ -3673,7 +3785,7 @@
+       }
+
+       tu_copy_image_to_image<CHIP>(cmd, src_image, dst_image,
+-                             pCopyImageInfo->pRegions + i);
++                             pCopyImageInfo->pRegions + i, bounds);
+    }
+
+    if (dst_image->lrz_layout.lrz_total_size) {
+@@ -3681,6 +3793,14 @@
+    }
+
+    trace_end_copy_image(&cmd->trace, &cmd->cs);
++   if (track) {
++      auto &fb = cmd->state.feedback;
++      fb.src = src_image;
++      fb.dst = dst_image;
++      fb.cur = cmd->cs.cur;
++      fb.pending = pending;
++      fb.pass = cmd->state.total_renderpasses;
++   }
+ }
+ TU_GENX(tu_CmdCopyImage2);
+
+@@ -4521,6 +4641,14 @@
+    }
+
+    trace_end_clear_color_image(&cmd->trace, &cmd->cs);
++   if (cmd->device->instance->drirc.perf.track_feedback_copies) {
++      cmd->state.feedback = {};
++      cmd->state.feedback_clear_src = image->vk.format == VK_FORMAT_R8G8B8A8_UNORM &&
++         rangeCount == 1 && image->vk.mip_levels == 1 && image->vk.array_layers == 1 ?
++         image : NULL;
++      cmd->state.feedback_clear = *pColor;
++      cmd->state.feedback_clear_cursor = cmd->cs.cur;
++   }
+ }
+ TU_GENX(tu_CmdClearColorImage);
+
+@@ -4536,6 +4664,8 @@
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(tu_image, image, image_h);
+
++   const bool cleared = cmd->state.feedback_clear_src &&
++                        cmd->state.feedback_clear_cursor == cmd->cs.cur;
+    trace_start_clear_depth_stencil_image(&cmd->trace, &cmd->cs, cmd,
+                                          image->vk.format);
+
+@@ -4585,6 +4715,8 @@
+    tu_lrz_clear_depth_image<CHIP>(cmd, image, pDepthStencil, rangeCount, pRanges);
+
+    trace_end_clear_depth_stencil_image(&cmd->trace, &cmd->cs);
++   if (cleared)
++      cmd->state.feedback_clear_cursor = cmd->cs.cur;
+ }
+ TU_GENX(tu_CmdClearDepthStencilImage);
+
+@@ -5306,6 +5438,8 @@
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+
++   if (unlikely(cmd->state.feedback.src))
++      cmd->state.feedback = {};
+    for (uint32_t j = 0; j < attachmentCount; j++) {
+       if (pAttachments[j].aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) {
+          tu_lrz_note_stencil_write(cmd);
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -4361,6 +4361,8 @@
+       tu_cmd_render_tiles<CHIP>(cmd_buffer, rp_ctx, fdm_offsets);
+
+    tu_occlusion_query_render_end<CHIP>(cmd_buffer);
++   if (unlikely(cmd_buffer->state.feedback.bounds))
++      cmd_buffer->state.feedback.cur = cmd_buffer->cs.cur;
+ }
+
+ static void tu_reset_render_pass(struct tu_cmd_buffer *cmd_buffer)
+@@ -6997,6 +6999,8 @@
+    VkResult result;
+
+    assert(commandBufferCount > 0);
++   cmd->state.feedback = {};
++   cmd->state.feedback_clear_src = NULL;
+
+    /* Emit any pending flushes. */
+    if (cmd->state.pass) {
+@@ -9023,8 +9027,8 @@
+    tu_cs_emit(cs, fs->fs.sample_shading ?
+               cmd->vk.dynamic_graphics_state.ms.rasterization_samples : 1);
+    tu_cs_emit(cs, cmd->vk.dynamic_graphics_state.ms.alpha_to_coverage_enable);
+-   tu_cs_emit(cs, 0);
+-   tu_cs_emit(cs, 0);
++   STATIC_ASSERT(IR3_DP_FS(feedback_bounds) == IR3_DP_FS_DYNAMIC + 2);
++   tu_cs_emit_qw(cs, fs->fs.tracks_feedback ? cmd->state.feedback.bounds : 0);
+
+    STATIC_ASSERT(IR3_DP_FS(frag_size) == IR3_DP_FS_DYNAMIC + 4);
+    STATIC_ASSERT(IR3_DP_FS(frag_offset) == IR3_DP_FS_DYNAMIC + 6);
+@@ -9181,6 +9185,87 @@
+    }
+ }
+
++static void
++tu_prepare_feedback(struct tu_cmd_buffer *cmd)
++{
++   auto &st = cmd->state;
++   auto &fb = st.feedback;
++   const auto *pass = st.pass;
++   const auto *sp = st.subpass;
++   const auto *fs = st.shaders[MESA_SHADER_FRAGMENT];
++   /* Re-emit the per-draw address, including zero on a fallback draw. */
++   if (fs && fs->fs.tracks_feedback)
++      st.dirty |= TU_CMD_DIRTY_FDM;
++   if (!fb.src)
++      return;
++
++   if (!pass || !fs || !fs->fs.tracks_feedback || st.rp.drawcall_count ||
++       st.total_renderpasses != fb.pass || cmd->cs.cur != fb.cur ||
++       pass->subpass_count != 1 || sp->color_count != 1 ||
++       sp->input_count || sp->resolve_count || sp->multiview_mask ||
++       pass->attachment_count > 2 || !st.attachments) {
++      fb = {};
++      return;
++   }
++
++   const unsigned a = sp->color_attachments[0].attachment;
++   if (a == VK_ATTACHMENT_UNUSED || !st.attachments[a] ||
++       st.attachments[a]->image != fb.src ||
++       st.attachments[a]->vk.format != fb.src->vk.format ||
++       !pass->attachments[a].load || !pass->attachments[a].store ||
++       pass->attachments[a].clear_mask) {
++      fb = {};
++      return;
++   }
++
++   auto *descs = tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
++   auto *set = (descs->valid_sets_mask & BIT(1)) ? descs->sets[1] : NULL;
++   if (!set || !set->mapped_ptr || !set->layout || set->layout->binding_count != 4 ||
++       (set->layout->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT)) {
++      fb = {};
++      return;
++   }
++
++   /* The three regular samplers cannot alias the feedback snapshot. */
++   for (unsigned i = 0; i < 4; ++i) {
++      const auto &binding = set->layout->binding[i];
++      if (binding.type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
++          binding.array_size != 1) {
++         fb = {};
++         return;
++      }
++      const uint32_t *p = set->mapped_ptr + binding.offset / 4;
++      uint64_t va = p[4] | ((uint64_t)(p[5] & 0x1ffff) << 32);
++      const uint32_t alpha = p[0] & A6XX_TEX_MEMOBJ_0_SWIZ_W__MASK;
++      if ((i == 3 && (va != fb.dst->iova + fb.dst->layout[0].slices[0].offset ||
++                      alpha != A6XX_TEX_MEMOBJ_0_SWIZ_W(A6XX_TEX_W))) ||
++          (i != 3 && va - fb.dst->iova < fb.dst->total_size)) {
++         fb = {};
++         return;
++      }
++   }
++
++   struct tu_cs_memory mem;
++   tu_cs_set_writeable(&cmd->sub_cs, true);
++   VkResult result = tu_cs_alloc(&cmd->sub_cs, 1, 16, &mem);
++   tu_cs_set_writeable(&cmd->sub_cs, false);
++   if (result != VK_SUCCESS) {
++      fb = {};
++      vk_command_buffer_set_error(&cmd->vk, result);
++      return;
++   }
++
++   /* Default to a full copy. Narrow it only after the next draw and the
++    * following overwrite have both been seen in this command buffer.
++    */
++   mem.map[0] = mem.map[2] = 0;
++   mem.map[1] = fb.src->vk.extent.width - 1;
++   mem.map[3] = (fb.src->vk.extent.height - 1) << 16;
++   mem.map[6] = 1;
++   fb.map = mem.map;
++   fb.bounds = mem.iova;
++}
++
+ template <chip CHIP>
+ static VkResult
+ tu6_draw_common(struct tu_cmd_buffer *cmd,
+@@ -9191,6 +9276,9 @@
+ {
+    const struct tu_program_state *program = cmd->state.program;
+    struct tu_render_pass_state *rp = &cmd->state.rp;
++
++   if (unlikely(cmd->device->instance->drirc.perf.track_feedback_copies))
++      tu_prepare_feedback(cmd);
+
+    trace_start_draw(
+       &cmd->rp_trace, &cmd->draw_cs, cmd, draw_count,
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -707,6 +707,20 @@
+
+    uint64_t descriptor_buffer_iova[MAX_SETS];
+
++   /* Per-primary-CB feedback state. All scratch allocations and pointers
++    * expire on reset. Never retain client images across command buffers.
++    */
++   struct {
++      uint32_t *pending, *map;
++      const struct tu_image *src, *dst;
++      uint64_t bounds;
++      const uint32_t *cur;
++      uint32_t pass;
++   } feedback;
++   const struct tu_image *feedback_clear_src;
++   const uint32_t *feedback_clear_cursor;
++   VkClearColorValue feedback_clear;
++
+    uint32_t total_renderpasses;
+    uint32_t total_dispatches;
+
+diff --git a/src/freedreno/vulkan/tu_drirc_gen.py b/src/freedreno/vulkan/tu_drirc_gen.py
+--- a/src/freedreno/vulkan/tu_drirc_gen.py
++++ b/src/freedreno/vulkan/tu_drirc_gen.py
+@@ -37,6 +37,9 @@
+         B("tu_sysmem_mrt_reload", False,
+           "Keep wide multi-target passes that reload every attachment in system memory",
+           c_name="sysmem_mrt_reload"),
++        B("tu_track_feedback_copies", False,
++          "Track pixels written between repeated feedback copies",
++          c_name="track_feedback_copies"),
+         S("tu_autotune_algorithm",
+           description="Set the preferred autotune algorithm",
+           c_name="autotune_algo"),
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -1976,6 +1976,26 @@
+    }
+
+    if (builder->state & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT) {
++      /* The feedback shader compares the output alpha with the sampled
++       * value. Only use it when the framebuffer writes that alpha directly.
++       * Keep the choice in the fragment key for both pipeline caches.
++       */
++      const auto &gs = builder->graphics_state;
++      if (unlikely(builder->device->instance->drirc.perf.track_feedback_copies) &&
++          (uint32_t)builder->device->compiler->dev_id->chip_id == 0x43020100 &&
++          stage_infos[MESA_SHADER_FRAGMENT] && gs.cb && gs.ms &&
++          gs.cb->attachment_count == 1 &&
++          !BITSET_TEST(gs.dynamic, MESA_VK_DYNAMIC_CB_LOGIC_OP_ENABLE) &&
++          !BITSET_TEST(gs.dynamic, MESA_VK_DYNAMIC_CB_BLEND_ENABLES) &&
++          !BITSET_TEST(gs.dynamic, MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS) &&
++          !BITSET_TEST(gs.dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE) &&
++          !gs.ms->alpha_to_one_enable && !gs.cb->logic_op_enable) {
++         const auto &b = gs.cb->attachments[0];
++         keys[MESA_SHADER_FRAGMENT].feedback_alpha =
++            !b.blend_enable || (b.alpha_blend_op == VK_BLEND_OP_ADD &&
++                                b.src_alpha_blend_factor == VK_BLEND_FACTOR_ONE &&
++                                b.dst_alpha_blend_factor == VK_BLEND_FACTOR_ZERO);
++      }
+       keys[MESA_SHADER_FRAGMENT].multiview_mask =
+          builder->graphics_state.mv->view_mask;
+       keys[MESA_SHADER_FRAGMENT].fragment_density_map =
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -3500,6 +3500,133 @@
+    return &shader->base;
+ }
+
++/* Citra's MinMax fallback reads a snapshot of the color target at the
++ * fragment's own pixel. Only accept a single alpha fetch and a single
++ * color output. The demoted path contributes undef to the output phi.
++ */
++static bool
++tu_track_feedback_alpha(nir_shader *s)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(s);
++   nir_tex_instr *fetch = NULL;
++   nir_def *color = NULL;
++
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type == nir_instr_type_tex) {
++            nir_tex_instr *tex = nir_instr_as_tex(instr);
++            int i = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
++            if (i < 0)
++               return false;
++            auto *deref = nir_src_as_deref(tex->src[i].src);
++            nir_variable *var = nir_deref_instr_get_variable(deref);
++            if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF)
++               continue;
++            if (!var || var->data.descriptor_set != 1 || var->data.binding > 3)
++               return false;
++            if (var->data.binding != 3)
++               continue;
++            if (fetch || tex->op != nir_texop_txf || tex->is_array ||
++                tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
++                tex->def.num_components != 4 || tex->def.bit_size != 32 ||
++                nir_def_components_read(&tex->def) != 8)
++               return false;
++            fetch = tex;
++         } else if (instr->type == nir_instr_type_intrinsic) {
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (intr->intrinsic != nir_intrinsic_store_output ||
++                nir_intrinsic_io_semantics(intr).location != FRAG_RESULT_DATA0)
++               continue;
++            if (color || nir_intrinsic_component(intr) ||
++                nir_intrinsic_write_mask(intr) != 0xf)
++               return false;
++            color = intr->src[0].ssa;
++         }
++      }
++   }
++   if (!fetch || !color)
++      return false;
++
++   nir_scalar alpha = nir_scalar_resolved(color, 3);
++   if (nir_scalar_is_phi(alpha)) {
++      nir_def *value = NULL;
++      nir_foreach_phi_src(src, nir_def_as_phi(alpha.def)) {
++         if (nir_def_instr(src->src.ssa)->type == nir_instr_type_undef)
++            continue;
++         if (value)
++            return false;
++         value = src->src.ssa;
++      }
++      if (!value)
++         return false;
++      alpha = nir_scalar_resolved(value, alpha.comp);
++   }
++   if (!nir_scalar_is_alu(alpha) || nir_scalar_as_alu(alpha)->op != nir_op_fmax ||
++       alpha.def->num_components != 1 || alpha.def->bit_size != 32 ||
++       nir_def_instr(alpha.def)->block != fetch->instr.block)
++      return false;
++
++   /* Require the destination term in max(src * src, dst * dst).
++    * This also proves the fetch dominates the inserted instructions.
++    */
++   bool reads_dst = false;
++   for (unsigned i = 0; i < 2; ++i) {
++      nir_scalar mul = nir_scalar_chase_alu_src(alpha, i);
++      if (!nir_scalar_is_alu(mul) || nir_scalar_as_alu(mul)->op != nir_op_fmul)
++         return false;
++      nir_scalar a = nir_scalar_chase_alu_src(mul, 0);
++      nir_scalar b = nir_scalar_chase_alu_src(mul, 1);
++      if (a.def != b.def || a.comp != b.comp)
++         return false;
++      reads_dst |= a.def == &fetch->def && a.comp == 3;
++   }
++   if (!reads_dst)
++      return false;
++
++   /* Match texelFetch(snapshot, ivec2(gl_FragCoord.xy), 0). */
++   int c = nir_tex_instr_src_index(fetch, nir_tex_src_coord);
++   int lod = nir_tex_instr_src_index(fetch, nir_tex_src_lod);
++   if (c < 0 || lod < 0 || !nir_src_is_const(fetch->src[lod].src) ||
++       nir_src_as_uint(fetch->src[lod].src) ||
++       nir_tex_instr_src_index(fetch, nir_tex_src_offset) >= 0)
++      return false;
++   for (unsigned i = 0; i < 2; i++) {
++      nir_scalar coord = nir_scalar_resolved(fetch->src[c].src.ssa, i);
++      if (!nir_scalar_is_alu(coord) || nir_scalar_as_alu(coord)->op != nir_op_f2i32)
++         return false;
++      nir_scalar f = nir_scalar_chase_alu_src(coord, 0);
++      if (f.comp != i || !nir_scalar_is_intrinsic(f) ||
++          nir_scalar_as_intrinsic(f)->intrinsic != nir_intrinsic_load_frag_coord)
++         return false;
++   }
++
++   /* Update one bounding box per wave. Keep the existing alpha expression,
++    * including both blend factors, and skip pixels whose value is unchanged.
++    */
++   nir_builder b = nir_builder_at(nir_after_instr(nir_def_instr(alpha.def)));
++   nir_def *bounds = nir_load_feedback_bounds_ir3(&b, 32);
++   nir_def *addr = nir_pack_64_2x32(&b, bounds);
++   nir_def *xy = fetch->src[c].src.ssa;
++   nir_def *x = nir_channel(&b, xy, 0);
++   nir_def *y = nir_ishl_imm(&b, nir_channel(&b, xy, 1), 16);
++   nir_def *changed = nir_fneu(&b, nir_channel(&b, &fetch->def, 3), alpha.def);
++   changed = nir_iand(&b, changed, nir_ine_imm(&b, addr, 0));
++   nir_push_if(&b, nir_iand(&b, changed, nir_inot(&b, nir_is_helper_invocation(&b, 1))));
++   nir_def *x0 = nir_reduce(&b, x, .reduction_op = nir_op_umin);
++   nir_def *x1 = nir_reduce(&b, x, .reduction_op = nir_op_umax);
++   nir_def *y0 = nir_reduce(&b, y, .reduction_op = nir_op_umin);
++   nir_def *y1 = nir_reduce(&b, y, .reduction_op = nir_op_umax);
++   nir_push_if(&b, nir_elect(&b, 1));
++   nir_global_atomic(&b, 32, addr, x0, .atomic_op = nir_atomic_op_umin);
++   nir_global_atomic(&b, 32, nir_iadd_imm(&b, addr, 4), x1, .atomic_op = nir_atomic_op_umax);
++   nir_global_atomic(&b, 32, nir_iadd_imm(&b, addr, 8), y0, .atomic_op = nir_atomic_op_umin);
++   nir_global_atomic(&b, 32, nir_iadd_imm(&b, addr, 12), y1, .atomic_op = nir_atomic_op_umax);
++   nir_pop_if(&b, NULL);
++   nir_pop_if(&b, NULL);
++   nir_progress(true, impl, nir_metadata_none);
++   return true;
++}
++
+ void
+ tu_lower_nir(struct tu_device *dev,
+              nir_shader *nir,
+@@ -3888,6 +4015,13 @@
+    }
+
+    struct ir3_const_allocations const_allocs = {};
++   if (key->feedback_alpha && nir->info.stage == MESA_SHADER_FRAGMENT &&
++       !dev->compiler->info->props.load_shader_consts_via_preamble &&
++       !key->fragment_density_map && layout->num_sets > 1 && layout->set[1].layout &&
++       layout->set[1].layout->binding_count == 4) {
++      shader->fs.tracks_feedback = tu_track_feedback_alpha(nir);
++   }
++
+    NIR_PASS(_, nir, tu_lower_io, dev, shader, ir3_key, layout,
+             key->read_only_input_attachments, key->dynamic_renderpass,
+             &const_allocs);
+diff --git a/src/freedreno/vulkan/tu_shader.h b/src/freedreno/vulkan/tu_shader.h
+--- a/src/freedreno/vulkan/tu_shader.h
++++ b/src/freedreno/vulkan/tu_shader.h
+@@ -110,6 +110,7 @@
+           * VkPipelineMultisampleStateCreateInfo->sampleShadingEnable.
+           */
+          bool sample_shading;
++         bool tracks_feedback;
+          bool has_fdm;
+
+          uint16_t dynamic_input_attachments_used;
+@@ -149,7 +150,8 @@
+    bool custom_resolve : 1;
+    bool emulate_alpha_to_coverage : 1;
+    bool allow_far_plane_pos : 1;
+-   uint32_t padding : 21;
++   bool feedback_alpha : 1;
++   uint32_t padding : 20;
+
+    enum ir3_wavesize_option api_wavesize, real_wavesize;
+

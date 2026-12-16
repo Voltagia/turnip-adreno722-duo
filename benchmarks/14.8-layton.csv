@@ -1,0 +1,8 @@
+app,driver,game frames,time (s),equivalent fps,GPU busy (%),GPU (MHz),upper surface,lower surface,resolution factor
+Azahar,Qualcomm 512.800.73,690,98.133,7.03,94.27,1150,1920x1080,1280x960,3
+Azahar RF,Qualcomm 512.800.73,690,11.467,60.17,99.0,1150,1920x1080,1280x960,3
+Azahar,Duo 14.7,690,92.633,7.45,94.38,1150,1920x1080,1280x960,3
+Azahar RF,Duo 14.7,690,11.267,61.24,99.0,1150,1920x1080,1280x960,3
+Azahar,Duo 14.8,690,14.433,47.81,66.93,1150,1920x1080,1280x960,3
+Azahar RF,Duo 14.8,690,5.4,127.78,94.2,1150,1920x1080,1280x960,3
+Azahar RF,Azahar RF v53,690,11.333,60.88,99.0,1150,1920x1080,1280x960,3

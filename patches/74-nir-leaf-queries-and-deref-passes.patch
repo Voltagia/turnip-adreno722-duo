@@ -1,0 +1,109 @@
+From: Turnip Duo
+Subject: nir: avoid setting up full analyses for leaf queries
+
+Match the existing unsigned bound result for constants and
+unsupported ALU operations directly, after chasing moves. Allocate
+the signed range state on the first signed query. In IR3, skip
+three deref passes only when no deref exists in any function.
+---
+diff --git a/src/compiler/nir/nir_opt_uub.c b/src/compiler/nir/nir_opt_uub.c
+--- a/src/compiler/nir/nir_opt_uub.c
++++ b/src/compiler/nir/nir_opt_uub.c
+@@ -14,6 +14,7 @@
+    struct hash_table uub_ht;
+    struct hash_table num_lsb_zero_ht;
+    nir_signed_range_state *signed_ht;
++   nir_function_impl *impl;
+ } opt_uub_state;
+
+ static uint32_t
+@@ -31,6 +32,8 @@
+ static nir_signed_range
+ signed_range(opt_uub_state *state, nir_scalar s)
+ {
++   if (!state->signed_ht)
++      state->signed_ht = nir_create_signed_analysis_state(state->impl, &state->uub_ht, NULL);
+    return nir_analyze_signed_range(state->signed_ht, s);
+ }
+
+@@ -786,7 +789,7 @@
+       _mesa_pointer_hash_table_init(&state.uub_ht, NULL);
+       _mesa_pointer_hash_table_init(&state.num_lsb_zero_ht, NULL);
+
+-      state.signed_ht = nir_create_signed_analysis_state(impl, &state.uub_ht, NULL);
++      state.impl = impl;
+
+       bool impl_progress = false;
+       nir_builder b = nir_builder_create(impl);
+diff --git a/src/compiler/nir/nir_range_analysis.c b/src/compiler/nir/nir_range_analysis.c
+--- a/src/compiler/nir/nir_range_analysis.c
++++ b/src/compiler/nir/nir_range_analysis.c
+@@ -2308,6 +2308,16 @@
+ nir_unsigned_upper_bound(nir_shader *shader, struct hash_table *range_ht,
+                          nir_scalar scalar)
+ {
++   /* Neither case participates in the range cache. The normal query
++    * would return the same constant or full mask without visiting a
++    * single source. Avoid setting up two stacks for these leaf queries.
++    */
++   scalar = nir_scalar_chase_movs(scalar);
++   if (nir_scalar_is_const(scalar))
++      return nir_scalar_as_uint(scalar);
++   if (nir_scalar_is_alu(scalar) && !unsigned_upper_bound_alu_supported(scalar))
++      return bitmask(scalar.def->bit_size);
++
+    struct scalar_query query_alloc[16];
+    uint32_t result_alloc[16];
+
+@@ -2323,7 +2333,7 @@
+    state.insert = &scalar_insert,
+    state.process_query = &process_uub_query;
+
+-   push_scalar_query(&state, nir_scalar_chase_movs(scalar));
++   push_scalar_query(&state, scalar);
+
+    uint32_t result;
+    perform_analysis(&state, &result);
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -305,6 +305,20 @@
+       this_progress;                                                           \
+    })
+
++static bool
++ir3_has_deref(nir_shader *s)
++{
++   nir_foreach_function_impl(impl, s) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type == nir_instr_type_deref)
++               return true;
++         }
++      }
++   }
++   return false;
++}
++
+ bool
+ ir3_optimize_loop(struct ir3_compiler *compiler,
+                   struct ir3_optimize_options *options, nir_shader *s)
+@@ -329,9 +343,15 @@
+       progress |= OPT(s, nir_opt_dce);
+       progress |= OPT(s, nir_opt_cse);
+
+-      progress |= OPT(s, nir_opt_find_array_copies);
+-      progress |= OPT(s, nir_opt_copy_prop_vars);
+-      progress |= OPT(s, nir_opt_dead_write_vars);
++      /* After I/O and variable lowering there are often no derefs.
++       * The three passes below only rewrite deref loads, stores or
++       * copies. Check once per iteration, after SSA and DCE.
++       */
++      if (ir3_has_deref(s)) {
++         progress |= OPT(s, nir_opt_find_array_copies);
++         progress |= OPT(s, nir_opt_copy_prop_vars);
++         progress |= OPT(s, nir_opt_dead_write_vars);
++      }
+       progress |= OPT(s, nir_split_struct_vars, nir_var_function_temp);
+       progress |= OPT(s, nir_opt_shrink_stores, true);
+       progress |= OPT(s, nir_shrink_vec_array_vars, nir_var_function_temp | nir_var_mem_shared);

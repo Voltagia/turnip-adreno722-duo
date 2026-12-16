@@ -1,0 +1,109 @@
+From: Turnip Duo
+Subject: ir3: build SSA use sets on the first possible move fold
+
+Do not walk all use chains for shaders without a relevant move.
+For shared folding, include every user of shared definitions,
+multi-result instructions and the sources of phis. For conversions,
+check the candidate itself before analyzing all of its siblings.
+No register class change is made until the usual tests pass.
+---
+diff --git a/src/freedreno/ir3/ir3_shared_folding.c b/src/freedreno/ir3/ir3_shared_folding.c
+--- a/src/freedreno/ir3/ir3_shared_folding.c
++++ b/src/freedreno/ir3/ir3_shared_folding.c
+@@ -114,19 +114,42 @@
+    return true;
+ }
+
++static bool
++shared_producer(struct ir3_instruction *use, unsigned n)
++{
++   if (__is_false_dep(use, n))
++      return false;
++   struct ir3_instruction *def = ssa(use->srcs[n]);
++   /* Only shared definitions can be moved to a GPR. Keep all users
++    * for multi-result instructions and the sources of shared phis.
++    */
++   return def->dsts_count != 1 || (def->dsts[0]->flags & IR3_REG_SHARED) ||
++          use->opc == OPC_META_PHI;
++}
++
+ bool
+ ir3_shared_fold(struct ir3 *ir)
+ {
+-   void *mem_ctx = ralloc_context(NULL);
++   void *mem_ctx = NULL;
+    bool progress = false;
+-
+-   ir3_find_ssa_uses(ir, mem_ctx, false);
+
+    /* Folding a phi can push the mov up to its sources, so iterate blocks in
+     * reverse to try and convert an entire phi-web in one go.
+     */
+    foreach_block_rev (block, &ir->block_list) {
+       foreach_instr_safe (instr, &block->instr_list) {
++         if (!mem_ctx) {
++            /* No folding can start without a shared-to-GPR SSA move.
++             * Many passes never encounter one.
++             */
++            if (instr->opc != OPC_MOV ||
++                (instr->dsts[0]->flags & IR3_REG_SHARED) ||
++                !(instr->srcs[0]->flags & IR3_REG_SHARED) ||
++                !ssa(instr->srcs[0]))
++               continue;
++            mem_ctx = ralloc_context(NULL);
++            ir3_find_ssa_uses_for(ir, mem_ctx, shared_producer);
++         }
+          progress |= try_shared_folding(instr, mem_ctx);
+       }
+    }
+diff --git a/src/freedreno/ir3/ir3_cf.c b/src/freedreno/ir3/ir3_cf.c
+--- a/src/freedreno/ir3/ir3_cf.c
++++ b/src/freedreno/ir3/ir3_cf.c
+@@ -156,7 +156,8 @@
+
+ static bool
+ try_conversion_folding(struct ir3_instruction *conv,
+-                       struct ir3_compiler *compiler)
++                       struct ir3_compiler *compiler,
++                       struct ir3 *ir, void **mem_ctx)
+ {
+    struct ir3_instruction *src;
+
+@@ -193,6 +194,20 @@
+    if (src_type != dst_type)
+       return false;
+
++   /* This move is necessarily one of the source's uses. Avoid
++    * building use sets until a candidate survives its local checks.
++    * Only all_uses_safe_conv() may change the producer's opcode.
++    */
++   opc_t op = src->opc;
++   if (src->opc != OPC_MOVS &&
++       !is_safe_conv(conv, src_type, conv->cat1.dst_type, &op, src))
++      return false;
++
++   if (!*mem_ctx) {
++      *mem_ctx = ralloc_context(NULL);
++      ir3_find_ssa_uses(ir, *mem_ctx, false);
++   }
++
+    /* movs supports the same conversions as cov which means that any cov of its
+     * dst can be folded into the movs if all uses of its dst are the same type
+     * of cov.
+@@ -230,14 +245,12 @@
+ bool
+ ir3_cf(struct ir3 *ir, struct ir3_shader_variant *so)
+ {
+-   void *mem_ctx = ralloc_context(NULL);
++   void *mem_ctx = NULL;
+    bool progress = false;
+-
+-   ir3_find_ssa_uses(ir, mem_ctx, false);
+
+    foreach_block (block, &ir->block_list) {
+       foreach_instr (instr, &block->instr_list) {
+-         progress |= try_conversion_folding(instr, so->compiler);
++         progress |= try_conversion_folding(instr, so->compiler, ir, &mem_ctx);
+       }
+    }
+

@@ -1,0 +1,269 @@
+From: Turnip Duo
+Subject: ir3: choose the next post-RA instruction in one pass
+
+Keep the existing priority classes and stable ties. Calculate the
+best possible rank of each instruction once. Recompute sync and
+delay before a candidate can win. Skip nodes which cannot improve
+the current choice. In CSE use an inline set and avoid a second
+instruction walk if no expressions matched.
+---
+diff --git a/src/freedreno/ir3/ir3_cse.c b/src/freedreno/ir3/ir3_cse.c
+--- a/src/freedreno/ir3/ir3_cse.c
++++ b/src/freedreno/ir3/ir3_cse.c
+@@ -128,9 +128,12 @@
+ bool
+ ir3_cse(struct ir3 *ir)
+ {
+-   struct set *instr_set = _mesa_set_create(NULL, hash_instr, cmp_func);
++   struct set instr_set;
++   _mesa_set_init(&instr_set, NULL, hash_instr, cmp_func);
++   bool duplicates = false;
+    foreach_block (block, &ir->block_list) {
+-      _mesa_set_clear(instr_set, NULL);
++      if (instr_set.entries)
++         _mesa_set_clear(&instr_set, NULL);
+
+       foreach_instr (instr, &block->instr_list) {
+          instr->data = NULL;
+@@ -140,11 +143,18 @@
+
+          bool found;
+          struct set_entry *entry =
+-            _mesa_set_search_or_add(instr_set, instr, &found);
+-         if (found)
++            _mesa_set_search_or_add(&instr_set, instr, &found);
++         if (found) {
++            duplicates = true;
+             instr->data = (void *)entry->key;
++         }
+       }
+    }
++
++   /* Sources refer to instructions, not to the temporary table. */
++   _mesa_set_fini(&instr_set, NULL);
++   if (!duplicates)
++      return false;
+
+    bool progress = false;
+    foreach_block (block, &ir->block_list) {
+@@ -160,6 +170,5 @@
+       }
+    }
+
+-   _mesa_set_destroy(instr_set, NULL);
+    return progress;
+ }
+diff --git a/src/freedreno/ir3/ir3_postsched.c b/src/freedreno/ir3/ir3_postsched.c
+--- a/src/freedreno/ir3/ir3_postsched.c
++++ b/src/freedreno/ir3/ir3_postsched.c
+@@ -66,6 +66,7 @@
+    unsigned delay;
+
+    bool has_sy_src, has_ss_src;
++   uint8_t best_rank;
+
+    unsigned max_delay;
+ };
+@@ -197,142 +198,73 @@
+    }
+ }
+
+-/* find instruction to schedule: */
++/* Keep the scheduler's order of preference, including list order on
++ * equal cost. An instruction's best possible rank depends only on its
++ * opcode. Hard and soft readiness still depend on the current cycle.
++ */
++enum head_rank {
++   HEAD_META,
++   HEAD_INPUT,
++   HEAD_KILL,
++   HEAD_EXPENSIVE,
++   HEAD_SOFT,
++   HEAD_LEADER = HEAD_SOFT + 4,
++};
++
++static unsigned
++best_head_rank(struct ir3_instruction *instr)
++{
++   if (is_meta(instr))
++      return HEAD_META;
++   if (is_input(instr))
++      return HEAD_INPUT;
++   if (is_kill_or_demote(instr))
++      return HEAD_KILL;
++   if (is_ss_producer(instr) || is_sy_producer(instr))
++      return HEAD_EXPENSIVE;
++   return HEAD_SOFT;
++}
++
+ static struct ir3_instruction *
+ choose_instr(struct ir3_postsched_ctx *ctx)
+ {
+    struct ir3_postsched_node *chosen = NULL;
+-
+    struct ir3_postsched_block_data *bd = ctx->block->data;
+-
+-   /* Needed sync flags and nop delays potentially change after scheduling an
+-    * instruction. Update them for all schedulable instructions.
+-    */
++   unsigned best = HEAD_LEADER + 1;
++
+    foreach_sched_node (n, &ctx->dag->heads) {
++      unsigned rank = n->best_rank;
++      /* No later node can win a tie. Delay and sync are recomputed
++       * on demand each time a node can compete, including the cycle
++       * on which it is actually scheduled.
++       */
++      if (!SCHED_DEBUG && (rank > best ||
++                           (rank == best && n->max_delay <= chosen->max_delay)))
++         continue;
++
+       enum ir3_instruction_flags sync_flags = ir3_required_sync_flags(
+          &bd->legalize_state, ctx->v->compiler, n->instr);
+       n->instr->flags &= ~(IR3_INSTR_SS | IR3_INSTR_SY);
+       n->instr->flags |= sync_flags;
+       n->delay =
+          ir3_required_delay(&bd->legalize_state, ctx->v->compiler, n->instr);
++
++      if (rank > HEAD_INPUT && !(rank == HEAD_KILL && n->delay == 0)) {
++         unsigned delay = node_delay_soft(ctx, n);
++         if (rank != HEAD_EXPENSIVE || delay)
++            rank = delay <= 3 ? HEAD_SOFT + delay : HEAD_LEADER;
++      }
++
++      if (rank < best || (rank == best && n->max_delay > chosen->max_delay)) {
++         chosen = n;
++         best = rank;
++      }
+    }
+
+    dump_state(ctx);
+-
+-   foreach_sched_node (n, &ctx->dag->heads) {
+-      if (!is_meta(n->instr))
+-         continue;
+-
+-      if (!chosen || (chosen->max_delay < n->max_delay))
+-         chosen = n;
+-   }
+-
+-   if (chosen) {
+-      di(chosen->instr, "prio: chose (meta)");
+-      return chosen->instr;
+-   }
+-
+-   /* Try to schedule inputs with a higher priority, if possible, as
+-    * the last bary.f unlocks varying storage to unblock more VS
+-    * warps.
+-    */
+-   foreach_sched_node (n, &ctx->dag->heads) {
+-      if (!is_input(n->instr))
+-         continue;
+-
+-      if (!chosen || (chosen->max_delay < n->max_delay))
+-         chosen = n;
+-   }
+-
+-   if (chosen) {
+-      di(chosen->instr, "prio: chose (input)");
+-      return chosen->instr;
+-   }
+-
+-   /* Next prioritize discards: */
+-   foreach_sched_node (n, &ctx->dag->heads) {
+-      unsigned d = node_delay(ctx, n);
+-
+-      if (d > 0)
+-         continue;
+-
+-      if (!is_kill_or_demote(n->instr))
+-         continue;
+-
+-      if (!chosen || (chosen->max_delay < n->max_delay))
+-         chosen = n;
+-   }
+-
+-   if (chosen) {
+-      di(chosen->instr, "csp: chose (kill, hard ready)");
+-      return chosen->instr;
+-   }
+-
+-   /* Next prioritize expensive instructions: */
+-   foreach_sched_node (n, &ctx->dag->heads) {
+-      unsigned d = node_delay_soft(ctx, n);
+-
+-      if (d > 0)
+-         continue;
+-
+-      if (!(is_ss_producer(n->instr) || is_sy_producer(n->instr)))
+-         continue;
+-
+-      if (!chosen || (chosen->max_delay < n->max_delay))
+-         chosen = n;
+-   }
+-
+-   if (chosen) {
+-      di(chosen->instr, "csp: chose (sfu/tex, soft ready)");
+-      return chosen->instr;
+-   }
+-
+-   /* Next try to find a ready leader w/ soft delay (ie. including extra
+-    * delay for things like tex fetch which can be synchronized w/ sync
+-    * bit (but we probably do want to schedule some other instructions
+-    * while we wait). We also allow a small amount of nops, to prefer now-nops
+-    * over future-nops up to a point, as that gives better results.
+-    */
+-   unsigned chosen_delay = 0;
+-   foreach_sched_node (n, &ctx->dag->heads) {
+-      unsigned d = node_delay_soft(ctx, n);
+-
+-      if (d > 3)
+-         continue;
+-
+-      if (!chosen || d < chosen_delay) {
+-         chosen = n;
+-         chosen_delay = d;
+-         continue;
+-      }
+-
+-      if (d > chosen_delay)
+-         continue;
+-
+-      if (chosen->max_delay < n->max_delay) {
+-         chosen = n;
+-         chosen_delay = d;
+-      }
+-   }
+-
+-   if (chosen) {
+-      di(chosen->instr, "csp: chose (soft ready)");
+-      return chosen->instr;
+-   }
+-
+-   /* Otherwise choose leader with maximum cost:
+-    */
+-   foreach_sched_node (n, &ctx->dag->heads) {
+-      if (!chosen || chosen->max_delay < n->max_delay)
+-         chosen = n;
+-   }
+-
+-   if (chosen) {
+-      di(chosen->instr, "csp: chose (leader)");
+-      return chosen->instr;
+-   }
+-
+-   return NULL;
++   if (chosen)
++      di(chosen->instr, "prio: chose rank %u", best);
++   return chosen ? chosen->instr : NULL;
+ }
+
+ struct ir3_postsched_deps_state {
+@@ -572,6 +504,7 @@
+    dag_init_node(ctx->dag, &n->dag);
+
+    n->instr = instr;
++   n->best_rank = best_head_rank(instr);
+    instr->data = n;
+ }
+

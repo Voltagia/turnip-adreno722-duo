@@ -1,0 +1,230 @@
+From: Turnip Duo
+Subject: tu/a722: size shader stage caches by resident bytes
+
+Keep the same combined 24 MiB budget for serialized stage data and
+charge entry headers as well. Use independent hash chains and LRU
+eviction so a large set of small stages can survive until pipeline
+library creation. Compress NIR outside the mutex. A lookup either
+returns private bytes or leaves the caller on the normal compile path.
+---
+diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -324,7 +324,7 @@
+
+    struct ir3_compiler *compiler;
+
+-   /* Direct-mapped stage blobs, protected by pipeline_mutex. */
++   /* Serialized stage blobs, protected by pipeline_mutex. */
+    struct tu_stage_cache *stage_cache;
+
+    struct util_queue *compile_queue;
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -11,6 +11,9 @@
+ #include "nir/nir_serialize.h"
+ #include "spirv/nir_spirv.h"
+ #include "util/blob.h"
++extern "C" {
++#include "util/compress.h"
++}
+ #include "util/u_queue.h"
+ #include "util/macros.h"
+ #include "util/mesa-blake3.h"
+@@ -195,30 +198,66 @@
+    ir3_optimize_loop(dev->compiler, &optimize_options, nir);
+ }
+
+-/* Vulkan caches whole pipeline combinations. A new combination may still
+- * use an identical stage. Keep the two expensive, independent compiler
+- * products on the device. Entries never escape the driver or share live
+- * NIR or IR3 objects. Hits do not count as Vulkan pipeline cache hits.
++/* NIR is used again when an application requests library parts after
++ * building monolithic pipelines. Account for actual storage instead of
++ * reserving the worst case for every stage. Both sets are protected by
++ * pipeline_mutex. Only serialized objects cross compiler threads.
+  */
+ struct tu_stage_blob {
++   struct list_head bucket, age;
+    blake3_hash key;
+-   size_t size;
++   uint32_t size;
++   uint32_t raw_size;
+    uint8_t bytes[];
+ };
+
++struct tu_stage_set {
++   struct list_head buckets[2048];
++   struct list_head age;
++   size_t bytes;
++   unsigned count;
++};
++
+ struct tu_stage_cache {
+-   static constexpr unsigned frontend = 256;
+-   static constexpr unsigned backend = 1024;
+-   struct tu_stage_blob *slots[frontend + backend];
++   struct tu_stage_set sets[2];
+ };
++
++static struct list_head *
++tu_stage_bucket(struct tu_stage_set *set, const blake3_hash key)
++{
++   return &set->buckets[(key[0] | (key[1] << 8)) % ARRAY_SIZE(set->buckets)];
++}
++
++static struct tu_stage_blob *
++tu_stage_find(struct tu_stage_set *set, const blake3_hash key)
++{
++   list_for_each_entry(struct tu_stage_blob, entry, tu_stage_bucket(set, key), bucket) {
++      if (!memcmp(entry->key, key, sizeof(entry->key)))
++         return entry;
++   }
++   return NULL;
++}
++
++static void
++tu_stage_evict(struct tu_stage_set *set)
++{
++   auto *old = list_first_entry(&set->age, struct tu_stage_blob, age);
++   list_del(&old->bucket);
++   list_del(&old->age);
++   set->bytes -= sizeof(*old) + old->size;
++   set->count--;
++   free(old);
++}
+
+ void
+ tu_finish_stage_cache(struct tu_device *dev)
+ {
+    if (!dev->stage_cache)
+       return;
+-   for (auto *slot : dev->stage_cache->slots)
+-      free(slot);
++   for (auto &set : dev->stage_cache->sets) {
++      while (!list_is_empty(&set.age))
++         tu_stage_evict(&set);
++   }
+    free(dev->stage_cache);
+ }
+
+@@ -230,24 +269,32 @@
+           !(ir3_shader_debug & IR3_DBG_NOCACHE) && !TU_DEBUG(NIR);
+ }
+
+-static unsigned
+-tu_stage_index(const blake3_hash key, bool backend)
+-{
+-   const unsigned id = key[0] | (key[1] << 8);
+-   return backend ? tu_stage_cache::frontend + id % tu_stage_cache::backend
+-                  : id % tu_stage_cache::frontend;
+-}
+-
+ static bool
+ tu_stage_lookup(struct tu_device *dev, const blake3_hash key,
+                 bool backend, struct blob *out)
+ {
+-   const unsigned index = tu_stage_index(key, backend);
++   struct blob packed;
++   blob_init(&packed);
++   uint32_t raw_size = 0;
+    mtx_lock(&dev->pipeline_mutex);
+-   const auto *entry = dev->stage_cache ? dev->stage_cache->slots[index] : NULL;
+-   if (entry && !memcmp(entry->key, key, sizeof(entry->key)))
+-      blob_write_bytes(out, entry->bytes, entry->size);
++   if (dev->stage_cache) {
++      auto *set = &dev->stage_cache->sets[backend];
++      auto *entry = tu_stage_find(set, key);
++      if (entry) {
++         list_del(&entry->age);
++         list_addtail(&entry->age, &set->age);
++         if (entry->size == entry->raw_size)
++            blob_write_bytes(out, entry->bytes, entry->size);
++         else if (blob_write_bytes(&packed, entry->bytes, entry->size))
++            raw_size = entry->raw_size;
++      }
++   }
+    mtx_unlock(&dev->pipeline_mutex);
++
++   if (raw_size && blob_reserve_bytes(out, raw_size) >= 0 &&
++       !util_compress_inflate(packed.data, packed.size, out->data, raw_size))
++      out->size = 0;
++   blob_finish(&packed);
+    return out->size && !out->out_of_memory;
+ }
+
+@@ -255,25 +302,61 @@
+ tu_stage_insert(struct tu_device *dev, const blake3_hash key,
+                 bool backend, const struct blob *data)
+ {
+-   /* 256 x 32 KiB + 1024 x 16 KiB bounds the payload to 24 MiB. */
+-   if (data->out_of_memory || !data->size || data->size > (backend ? 16u : 32u) * 1024)
++   if (data->out_of_memory || !data->size || data->size > 64 * 1024)
+       return;
+
+-   auto *entry = static_cast<tu_stage_blob *>(malloc(sizeof(tu_stage_blob) + data->size));
++   /* NIR has more cross-pipeline reuse and compresses well. Prepare
++    * the entry outside the mutex and leave backend code uncompressed.
++    */
++   const size_t budget = (backend ? 9u : 15u) * 1024 * 1024;
++   size_t size = data->size;
++   const uint8_t *bytes = data->data;
++   uint8_t *tmp = NULL;
++   if (!backend && size >= 1024) {
++      tmp = static_cast<uint8_t *>(malloc(size));
++      if (tmp) {
++         const size_t packed = util_compress_deflate(bytes, size, tmp, size);
++         if (packed && packed < size) {
++            bytes = tmp;
++            size = packed;
++         }
++      }
++   }
++   const size_t alloc = sizeof(tu_stage_blob) + size;
++   auto *entry = static_cast<tu_stage_blob *>(malloc(alloc));
++   if (entry) {
++      memcpy(entry->key, key, sizeof(entry->key));
++      entry->size = size;
++      entry->raw_size = data->size;
++      memcpy(entry->bytes, bytes, size);
++   }
++   free(tmp);
+    if (!entry)
+       return;
+-   memcpy(entry->key, key, sizeof(entry->key));
+-   entry->size = data->size;
+-   memcpy(entry->bytes, data->data, data->size);
+-
+-   const unsigned index = tu_stage_index(key, backend);
++
+    mtx_lock(&dev->pipeline_mutex);
+-   if (!dev->stage_cache)
++   if (!dev->stage_cache) {
+       dev->stage_cache = static_cast<tu_stage_cache *>(calloc(1, sizeof(tu_stage_cache)));
++      if (dev->stage_cache) {
++         for (auto &set : dev->stage_cache->sets) {
++            list_inithead(&set.age);
++            for (auto &bucket : set.buckets)
++               list_inithead(&bucket);
++         }
++      }
++   }
+    if (dev->stage_cache) {
+-      auto *old = dev->stage_cache->slots[index];
+-      dev->stage_cache->slots[index] = entry;
+-      entry = old;
++      auto *set = &dev->stage_cache->sets[backend];
++      if (!tu_stage_find(set, key)) {
++         while (set->bytes + alloc > budget || set->count >= 8192)
++            tu_stage_evict(set);
++
++         list_add(&entry->bucket, tu_stage_bucket(set, key));
++         list_addtail(&entry->age, &set->age);
++         set->bytes += alloc;
++         set->count++;
++         entry = NULL;
++      }
+    }
+    mtx_unlock(&dev->pipeline_mutex);
+    free(entry);

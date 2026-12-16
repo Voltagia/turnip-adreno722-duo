@@ -1,0 +1,38 @@
+From: Turnip Duo
+Subject: tu: copy matching sRGB and UNORM texels directly
+
+vkCmdCopyImage preserves the encoded bits. Mesa lists each of these
+sRGB/linear pairs in the same fd6_ubwc_compat_mode class. Use the
+linear transfer function for both endpoints. Avoid decompressing into
+a temporary buffer only to read it right back and compress it again.
+Leave filtered blits, resolves and channel-order changes alone.
+
+Link's Awakening copies the sRGB frame into a UNORM texture each
+frame in Mabe Village. Median copy time fell from 814 to 275 us on
+Adreno 722 in the local GPU trace.
+---
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -2237,6 +2237,21 @@
+     * https://gitlab.khronos.org/Tracker/vk-gl-cts/-/issues/2917 for discussion.
+     */
+    format = util_format_snorm_to_unorm(format);
++
++   /* Copies preserve encoded texel bits. These sRGB formats share their
++    * tiling, channel order and UBWC mode with the corresponding UNORM
++    * formats (fd6_ubwc_compat_mode). Avoid gamma conversion and the
++    * intermediate linear image when both endpoints are compressed.
++    * Blits and resolves use their own color conversion paths.
++    */
++   switch (format) {
++   case PIPE_FORMAT_R8G8_SRGB:
++   case PIPE_FORMAT_R8G8B8A8_SRGB:
++   case PIPE_FORMAT_B8G8R8A8_SRGB:
++      return util_format_linear(format);
++   default:
++      break;
++   }
+
+    if (vk_format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32)
+       return PIPE_FORMAT_R32_UINT;

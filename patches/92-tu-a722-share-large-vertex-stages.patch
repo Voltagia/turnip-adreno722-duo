@@ -1,0 +1,141 @@
+From: Turnip Duo
+Subject: tu: reuse large vertex programs across Azahar pipelines on A722
+---
+diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -333,6 +333,8 @@
+    /* Hold a reference to recent device-local GPL shaders. */
+    struct tu_library_stages {
+       int preview_vs, preview_vs_bool, preview_fs, preview_closed;
++      unsigned num_vertex_locks;
++      mtx_t vertex_locks[64];
+       struct tu_shader *buckets[256][32];
+    } *library_stages;
+
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -3375,6 +3375,32 @@
+       }
+    }
+
++   /* Azahar can feed the same large PICA vertex program to several
++    * compilation workers at once. Share the library stage, without
++    * enabling nxnative's speculative module translations or worker.
++    */
++   if (!pAllocator && !device->library_stages &&
++       (uint32_t)device->compiler->dev_id->chip_id == 0x43020100) {
++      const char *name = util_get_process_name();
++      if (name && (!strcmp(name, "org.azahar_emu.azahar") ||
++                   !strcmp(name, "io.github.rfandango.azahar"))) {
++         auto *lib = static_cast<tu_device::tu_library_stages *>(
++            calloc(1, sizeof(tu_device::tu_library_stages)));
++         if (lib) {
++            lib->preview_closed = 1;
++            for (auto &mtx : lib->vertex_locks) {
++               if (mtx_init(&mtx, mtx_plain) != thrd_success)
++                  break;
++               lib->num_vertex_locks++;
++            }
++            if (lib->num_vertex_locks)
++               device->library_stages = lib;
++            else
++               free(lib);
++         }
++      }
++   }
++
+    *pDevice = tu_device_to_handle(device);
+    return VK_SUCCESS;
+
+@@ -3484,7 +3510,10 @@
+          for (auto *shader : bucket)
+             if (shader)
+                vk_pipeline_cache_object_unref(&device->vk, &shader->base);
+-      free(device->library_stages);
++      auto *lib = device->library_stages;
++      for (unsigned i = 0; i < lib->num_vertex_locks; i++)
++         mtx_destroy(&lib->vertex_locks[i]);
++      free(lib);
+    }
+
+    tu_memory_trace_finish(device);
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -19,6 +19,7 @@
+ #include "vk_nir.h"
+ #include "vk_pipeline.h"
+ #include "vk_render_pass.h"
++#include "vk_shader_module.h"
+ #include "vk_util.h"
+
+ #include "common/freedreno_guardband.h"
+@@ -1837,6 +1838,17 @@
+        builder->fragment_density_map)
+       return false;
+
++   if (builder->device->library_stages->num_vertex_locks) {
++      /* Keep ordinary cross-stage optimization for small shaders. Large
++       * hardware vertex programs can be reused with hundreds of unique
++       * lighting shaders. The library key includes the complete interface.
++       */
++      auto *vs = stages[MESA_SHADER_VERTEX];
++      if (!vs || !vs->module ||
++          vk_shader_module_from_handle(vs->module)->size < 64 * 1024)
++         return false;
++   }
++
+    const auto flags = builder->create_flags &
+       ~VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR;
+    const auto vs = VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT;
+@@ -1894,8 +1906,46 @@
+       VkResult result = VK_PIPELINE_COMPILE_REQUIRED;
+       if (!(builder->create_flags &
+             VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR)) {
+-         result = tu_compile_library_stages(dev, stages, keys, &builder->layout,
+-                                            ids, shaders, stage_feedbacks);
++         auto *lib = dev->library_stages;
++         result = VK_SUCCESS;
++         if (missing[0] && lib->num_vertex_locks) {
++            auto compile_stage = [&](mesa_shader_stage stage) {
++               const VkPipelineShaderStageCreateInfo *part[MESA_SHADER_STAGES] = {};
++               part[stage] = stages[stage];
++               return tu_compile_library_stages(dev, part, keys, &builder->layout,
++                                                ids, shaders, stage_feedbacks);
++            };
++
++            /* Serialize only a cold VS miss. Keep the other workers busy
++             * with their FS before waiting. A lock collision never aliases
++             * shaders: recheck the complete key after acquiring the lock.
++             * Cache-only probes above never wait for compilation.
++             */
++            auto *lock = &lib->vertex_locks[ids[0][0] % lib->num_vertex_locks];
++            if (mtx_trylock(lock) != thrd_success) {
++               if (missing[1])
++                  result = compile_stage(MESA_SHADER_FRAGMENT);
++               mtx_lock(lock);
++            }
++            if (result == VK_SUCCESS) {
++               auto *&vs = shaders[MESA_SHADER_VERTEX];
++               vs = tu_find_library_stage(dev, ids[0]);
++               if (vs) {
++                  missing[0] = false;
++               } else {
++                  result = compile_stage(MESA_SHADER_VERTEX);
++                  if (result == VK_SUCCESS)
++                     tu_remember_library_stage(dev, vs);
++               }
++            }
++            mtx_unlock(lock);
++         }
++         if (result == VK_SUCCESS &&
++             ((missing[0] && !shaders[MESA_SHADER_VERTEX]) ||
++              (missing[1] && !shaders[MESA_SHADER_FRAGMENT]))) {
++            result = tu_compile_library_stages(dev, stages, keys, &builder->layout,
++                                               ids, shaders, stage_feedbacks);
++         }
+       }
+       if (result != VK_SUCCESS) {
+          for (auto stage : {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT}) {

@@ -1,0 +1,199 @@
+From: Turnip Duo
+Subject: nir: prune impossible SSA matches and specialize scalar swizzles
+---
+diff --git a/src/compiler/nir/nir_search.c b/src/compiler/nir/nir_search.c
+--- a/src/compiler/nir/nir_search.c
++++ b/src/compiler/nir/nir_search.c
+@@ -212,13 +212,19 @@
+       swizzle = identity_swizzle;
+    }
+
+-   for (unsigned i = 0; i < num_components; ++i)
+-      new_swizzle[i] = instr->src[src].swizzle[swizzle[i]];
+-
+-   /* If the value has a specific bit size and it doesn't match, bail */
++   /* Reject a width mismatch before constructing a new swizzle.
++    * Most operands are scalar after IR3 lowering.
++    */
+    if (value->bit_size > 0 &&
+        nir_src_bit_size(instr->src[src].src) != value->bit_size)
+       return false;
++
++   if (num_components == 1) {
++      new_swizzle[0] = instr->src[src].swizzle[swizzle[0]];
++   } else {
++      for (unsigned i = 0; i < num_components; ++i)
++         new_swizzle[i] = instr->src[src].swizzle[swizzle[i]];
++   }
+
+    switch (value->type) {
+    case nir_search_value_expression:
+@@ -246,15 +252,20 @@
+              state->variables[var->variable].num_components != num_components)
+             return false;
+
+-         return !memcmp(state->variables[var->variable].src.swizzle, new_swizzle, num_components);
++         const uint8_t *prev = state->variables[var->variable].src.swizzle;
++         return num_components == 1 ? prev[0] == new_swizzle[0] :
++                                      !memcmp(prev, new_swizzle, num_components);
+       } else {
+          state->variables_seen |= (1 << var->variable);
+          nir_match_variable *dst = &state->variables[var->variable];
+          dst->num_components = num_components;
+          dst->src.src = instr->src[src].src;
+
+-         memcpy(dst->src.swizzle, new_swizzle, num_components);
+-         memset(dst->src.swizzle + num_components, 0, NIR_MAX_VEC_COMPONENTS - num_components);
++         memset(dst->src.swizzle, 0, sizeof(dst->src.swizzle));
++         if (num_components == 1)
++            dst->src.swizzle[0] = new_swizzle[0];
++         else
++            memcpy(dst->src.swizzle, new_swizzle, num_components);
+
+          return true;
+       }
+@@ -322,9 +333,6 @@
+                  unsigned num_components, const uint8_t *swizzle,
+                  struct match_state *state)
+ {
+-   if (expr->cond_index != -1 && !table->expression_cond[expr->cond_index](instr))
+-      return false;
+-
+    if (!nir_op_matches_search_op(instr->op, expr->opcode))
+       return false;
+
+@@ -333,6 +341,9 @@
+       return false;
+
+    if (expr->fp_math_ctrl_exclude & instr->fp_math_ctrl)
++      return false;
++
++   if (expr->cond_index != -1 && !table->expression_cond[expr->cond_index](instr))
+       return false;
+
+    state->fp_math_ctrl |= instr->fp_math_ctrl;
+@@ -823,6 +834,43 @@
+    }
+ }
+
++static inline bool
++source_contains(const nir_def *src, const nir_def *def)
++{
++   if (!nir_def_is_alu(src))
++      return false;
++   const nir_alu_instr *alu = nir_def_as_alu(src);
++   return alu->src[0].src.ssa == def ||
++          (nir_op_infos[alu->op].num_inputs > 1 && alu->src[1].src.ssa == def);
++}
++
++static inline bool
++matches_sources(const nir_alu_instr *alu, const nir_search_expression *expr)
++{
++   if (!expr->source_test)
++      return true;
++
++   if (!nir_op_matches_search_op(alu->op, expr->opcode))
++      return false;
++   const nir_def *a = alu->src[0].src.ssa;
++   const nir_def *b = alu->src[1].src.ssa;
++   switch (expr->source_test) {
++   case 1: return a == b;
++   case 2: return a == alu->src[2].src.ssa;
++   case 3: return b == alu->src[2].src.ssa;
++   case 4: return source_contains(a, b) || source_contains(b, a);
++   case 5: {
++      if (!nir_def_is_alu(a))
++         return false;
++      const nir_alu_instr *op = nir_def_as_alu(a);
++      return source_contains(b, op->src[0].src.ssa) ||
++             (nir_op_infos[op->op].num_inputs > 1 &&
++              source_contains(b, op->src[1].src.ssa));
++   }
++   default: return true;
++   }
++}
++
+ static bool
+ nir_algebraic_instr(nir_builder *build, nir_instr *instr,
+                     const nir_search_state *state,
+@@ -843,9 +891,14 @@
+    for (const struct transform *xform = &table->transforms[table->transform_offsets[xform_idx]];
+         xform->condition_flag_offset != UINT16_MAX;
+         xform++) {
+-      if (condition_flags[xform->condition_flag_offset] &&
++      if (!condition_flags[xform->condition_flag_offset])
++         continue;
++      const nir_search_expression *expr = &table->values[xform->search].expression;
++      if (!(expr->fp_math_ctrl_exclude & alu->fp_math_ctrl) &&
++          (expr->value.bit_size <= 0 || alu->def.bit_size == expr->value.bit_size) &&
++          matches_sources(alu, expr) &&
+           nir_replace_instr(build, alu, state, states, table, xform->cond_index,
+-                            &table->values[xform->search].expression,
++                            expr,
+                             &table->values[xform->replace].value, worklist, dead_instrs)) {
+          nir_invalidate_fp_analysis_state(state->range_ht);
+          if (state->numlsb_ht->entries)
+diff --git a/src/compiler/nir/nir_search.h b/src/compiler/nir/nir_search.h
+--- a/src/compiler/nir/nir_search.h
++++ b/src/compiler/nir/nir_search.h
+@@ -159,6 +159,9 @@
+     * the expression is used, and whether its used by an if.
+     */
+    int16_t cond_index;
++
++   /* Necessary SSA equality at this node (see Expression.source_test). */
++   uint8_t source_test;
+ } nir_search_expression;
+
+ struct per_src_filter {
+diff --git a/src/compiler/nir/nir_algebraic.py b/src/compiler/nir/nir_algebraic.py
+--- a/src/compiler/nir/nir_algebraic.py
++++ b/src/compiler/nir/nir_algebraic.py
+@@ -216,6 +216,7 @@
+       ${val.comm_expr_idx}, ${val.comm_exprs},
+       { ${', '.join(src.array_index for src in val.sources)} },
+       ${val.cond_index},
++      ${val.source_test()},
+ % endif
+    } },
+ """)
+@@ -469,6 +470,39 @@
+         """Return whether the first two sources of the expression can be swapped
+         """
+         return is_2src_commutative(self.opcode, len(self.sources))
++
++    def source_test(self):
++        """Detect repeated variables visible at the root or one level down.
++
++        Swapping inputs 0 and 1 is legal at either binary node. A nested
++        variable can therefore come from either input of that child. Test
++        set intersection only, and leave the direction and swizzle to the
++        regular recursive matcher.
++        """
++        def direct(v):
++            return {v.index} if isinstance(v, Variable) else set()
++
++        def nested(v):
++            if isinstance(v, Expression) and len(v.sources) <= 2:
++                return set().union(*(direct(src) for src in v.sources))
++            return set()
++
++        if len(self.sources) < 2:
++            return 0
++        a, b = self.sources[:2]
++        if direct(a) & direct(b):
++            return 1
++        if len(self.sources) >= 3 and not self.is_2src_commutative():
++            c = self.sources[2]
++            if direct(a) & direct(c):
++                return 2
++            if direct(b) & direct(c):
++                return 3
++        if direct(a) & nested(b) or direct(b) & nested(a):
++            return 4
++        if nested(a) & nested(b):
++            return 5
++        return 0
+
+     def __index_comm_exprs(self, base_idx):
+         """Recursively count and index commutative expressions

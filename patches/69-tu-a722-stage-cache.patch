@@ -1,0 +1,272 @@
+From: Turnip Duo
+Subject: tu/a722: reuse graphics stages across Vulkan pipeline misses
+
+On a missing graphics pipeline, reuse serialized vertex and fragment
+stages with matching inputs. Keep pipeline accounting and final linking
+unchanged. Retain neither live NIR nor shared variant pointers.
+Only requests that miss the normal pipeline cache enter this code.
+The direct-mapped in-memory entries have a fixed aggregate size limit
+and are released with their VkDevice.
+---
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -2863,6 +2863,7 @@
+ tu_device_destroy_mutexes(struct tu_device *device)
+ {
+    mtx_destroy(&device->bo_mutex);
++   tu_finish_stage_cache(device);
+    mtx_destroy(&device->pipeline_mutex);
+    mtx_destroy(&device->kgsl_profiling_mutex);
+    mtx_destroy(&device->event_mutex);
+diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -324,6 +324,9 @@
+
+    struct ir3_compiler *compiler;
+
++   /* Direct-mapped stage blobs, protected by pipeline_mutex. */
++   struct tu_stage_cache *stage_cache;
++
+    /* Backup in-memory cache to be used if the app doesn't provide one */
+    struct vk_pipeline_cache *mem_cache;
+
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -8,6 +8,7 @@
+ #include <initializer_list>
+
+ #include "nir/nir_xfb_info.h"
++#include "nir/nir_serialize.h"
+ #include "spirv/nir_spirv.h"
+ #include "util/blob.h"
+ #include "util/macros.h"
+@@ -193,6 +194,90 @@
+    ir3_optimize_loop(dev->compiler, &optimize_options, nir);
+ }
+
++/* Vulkan caches whole pipeline combinations. A new combination may still
++ * use an identical stage. Keep the two expensive, independent compiler
++ * products on the device. Entries never escape the driver or share live
++ * NIR or IR3 objects. Hits do not count as Vulkan pipeline cache hits.
++ */
++struct tu_stage_blob {
++   blake3_hash key;
++   size_t size;
++   uint8_t bytes[];
++};
++
++struct tu_stage_cache {
++   static constexpr unsigned frontend = 256;
++   static constexpr unsigned backend = 1024;
++   struct tu_stage_blob *slots[frontend + backend];
++};
++
++void
++tu_finish_stage_cache(struct tu_device *dev)
++{
++   if (!dev->stage_cache)
++      return;
++   for (auto *slot : dev->stage_cache->slots)
++      free(slot);
++   free(dev->stage_cache);
++}
++
++static bool
++tu_cache_stage(const struct tu_device *dev, mesa_shader_stage stage)
++{
++   return (stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_FRAGMENT) &&
++          (uint32_t)dev->compiler->dev_id->chip_id == 0x43020100 &&
++          !(ir3_shader_debug & IR3_DBG_NOCACHE) && !TU_DEBUG(NIR);
++}
++
++static unsigned
++tu_stage_index(const blake3_hash key, bool backend)
++{
++   const unsigned id = key[0] | (key[1] << 8);
++   return backend ? tu_stage_cache::frontend + id % tu_stage_cache::backend
++                  : id % tu_stage_cache::frontend;
++}
++
++static bool
++tu_stage_lookup(struct tu_device *dev, const blake3_hash key,
++                bool backend, struct blob *out)
++{
++   const unsigned index = tu_stage_index(key, backend);
++   mtx_lock(&dev->pipeline_mutex);
++   const auto *entry = dev->stage_cache ? dev->stage_cache->slots[index] : NULL;
++   if (entry && !memcmp(entry->key, key, sizeof(entry->key)))
++      blob_write_bytes(out, entry->bytes, entry->size);
++   mtx_unlock(&dev->pipeline_mutex);
++   return out->size && !out->out_of_memory;
++}
++
++static void
++tu_stage_insert(struct tu_device *dev, const blake3_hash key,
++                bool backend, const struct blob *data)
++{
++   /* 256 x 32 KiB + 1024 x 16 KiB bounds the payload to 24 MiB. */
++   if (data->out_of_memory || !data->size || data->size > (backend ? 16u : 32u) * 1024)
++      return;
++
++   auto *entry = static_cast<tu_stage_blob *>(malloc(sizeof(tu_stage_blob) + data->size));
++   if (!entry)
++      return;
++   memcpy(entry->key, key, sizeof(entry->key));
++   entry->size = data->size;
++   memcpy(entry->bytes, data->data, data->size);
++
++   const unsigned index = tu_stage_index(key, backend);
++   mtx_lock(&dev->pipeline_mutex);
++   if (!dev->stage_cache)
++      dev->stage_cache = static_cast<tu_stage_cache *>(calloc(1, sizeof(tu_stage_cache)));
++   if (dev->stage_cache) {
++      auto *old = dev->stage_cache->slots[index];
++      dev->stage_cache->slots[index] = entry;
++      entry = old;
++   }
++   mtx_unlock(&dev->pipeline_mutex);
++   free(entry);
++}
++
+ nir_shader *
+ tu_spirv_to_nir(struct tu_device *dev,
+                 void *mem_ctx,
+@@ -298,6 +383,44 @@
+       tu_nir_lower_softfloat64(dev, nir);
+    }
+
++   return nir;
++}
++
++static nir_shader *
++tu_graphics_stage_nir(struct tu_device *dev, void *mem_ctx,
++                      VkPipelineCreateFlags2KHR pipeline_flags,
++                      const VkPipelineShaderStageCreateInfo *stage_info,
++                      const struct tu_shader_key *key, mesa_shader_stage stage,
++                      bool executable_info)
++{
++   if (executable_info || !tu_cache_stage(dev, stage))
++      return tu_spirv_to_nir(dev, mem_ctx, pipeline_flags, stage_info, key, stage);
++
++   blake3_hash digest, stage_hash;
++   vk_pipeline_hash_shader_stage(pipeline_flags, stage_info, NULL, stage_hash);
++   blake3_hasher ctx;
++   _mesa_blake3_init(&ctx);
++   _mesa_blake3_update(&ctx, stage_hash, sizeof(stage_hash));
++   /* The other key fields first affect tu_lower_nir and the back end. */
++   const bool remap = key->lower_view_index_to_device_index;
++   _mesa_blake3_update(&ctx, &remap, sizeof(remap));
++   _mesa_blake3_final(&ctx, digest);
++
++   struct blob data;
++   blob_init(&data);
++   nir_shader *nir;
++   if (tu_stage_lookup(dev, digest, false, &data)) {
++      struct blob_reader reader;
++      blob_reader_init(&reader, data.data, data.size);
++      nir = nir_deserialize(mem_ctx, ir3_get_compiler_options(dev->compiler), &reader);
++   } else {
++      nir = tu_spirv_to_nir(dev, mem_ctx, pipeline_flags, stage_info, key, stage);
++      if (nir && !data.out_of_memory) {
++         nir_serialize(&data, nir, false);
++         tu_stage_insert(dev, digest, false, &data);
++      }
++   }
++   blob_finish(&data);
+    return nir;
+ }
+
+@@ -3976,6 +4099,56 @@
+    return nir_progress(true, impl, nir_metadata_control_flow);
+ }
+
++static const struct ir3_shader_variant *
++tu_graphics_variant(struct tu_device *dev, struct ir3_shader *ir,
++                    const struct ir3_shader_key *key, bool executable_info)
++{
++   if (executable_info || ir->nir->xfb_info || !tu_cache_stage(dev, ir->type))
++      return ir3_shader_create_variant(ir, key, executable_info);
++
++   /* Hash after linking, descriptor lowering and shader finalization. Use
++    * the full IR3 options including push constants and constant allocations.
++    * The combined pipeline's constlen check and safe variant remain separate.
++    */
++   struct blob src;
++   blob_init(&src);
++   nir_serialize(&src, ir->nir, true);
++   /* The final bool has tail padding. Hash every named field without
++    * depending on the calling thread's uninitialized padding bytes.
++    */
++   const size_t options_size = offsetof(struct ir3_shader_options, fragdata_dynamic_remap) +
++                               sizeof(ir->options.fragdata_dynamic_remap);
++   static_assert(sizeof(ir->options) == ((options_size + 3u) & ~3u));
++   blob_write_bytes(&src, &ir->options, options_size);
++   blob_write_bytes(&src, key, sizeof(*key));
++   if (src.out_of_memory) {
++      blob_finish(&src);
++      return ir3_shader_create_variant(ir, key, false);
++   }
++   blake3_hash digest;
++   _mesa_blake3_compute(src.data, src.size, digest);
++   blob_finish(&src);
++
++   struct blob data;
++   blob_init(&data);
++   const struct ir3_shader_variant *variant = NULL;
++   if (tu_stage_lookup(dev, digest, true, &data)) {
++      struct blob_reader blob;
++      blob_reader_init(&blob, data.data, data.size);
++      ir3_blob_read reader { &blob, dev->compiler };
++      reader.variant(variant);
++   } else {
++      variant = ir3_shader_create_variant(ir, key, false);
++      if (variant && !data.out_of_memory) {
++         ir3_blob_write writer { &data };
++         writer.variant(variant);
++         tu_stage_insert(dev, digest, true, &data);
++      }
++   }
++   blob_finish(&data);
++   return variant;
++}
++
+ static VkResult
+ tu_shader_create_internal(struct tu_device *dev,
+                           struct tu_shader **shader_out,
+@@ -4086,7 +4259,7 @@
+       ir3_shader_from_nir(dev->compiler, nir, &options);
+
+    shader->variant =
+-      ir3_shader_create_variant(ir3_shader, ir3_key, executable_info);
++      tu_graphics_variant(dev, ir3_shader, ir3_key, executable_info);
+
+    if (deferred_ir3_out) {
+       *deferred_ir3_out = ir3_shader;
+@@ -4292,8 +4465,9 @@
+
+       int64_t stage_start = os_time_get_nano();
+
+-      nir[stage] = tu_spirv_to_nir(device, mem_ctx, pipeline_flags,
+-                                   stage_info, &keys[stage], stage);
++      nir[stage] = tu_graphics_stage_nir(device, mem_ctx, pipeline_flags,
++                                         stage_info, &keys[stage], stage,
++                                         !!nir_initial_disasm);
+       if (!nir[stage]) {
+          result = VK_ERROR_OUT_OF_HOST_MEMORY;
+          goto fail;
+diff --git a/src/freedreno/vulkan/tu_shader.h b/src/freedreno/vulkan/tu_shader.h
+--- a/src/freedreno/vulkan/tu_shader.h
++++ b/src/freedreno/vulkan/tu_shader.h
+@@ -167,6 +167,9 @@
+ };
+
+ extern const struct vk_pipeline_cache_object_ops tu_shader_ops;
++
++void
++tu_finish_stage_cache(struct tu_device *dev);
+
+ void
+ tu_destroy_softfloat(struct tu_device *device);

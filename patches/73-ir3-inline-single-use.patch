@@ -1,0 +1,208 @@
+From: Turnip Duo
+Subject: ir3: keep the common single consumer inline
+
+The IR3 passes rebuild SSA use sets repeatedly. Store one consumer
+directly and upgrade to a normal Mesa set on the second distinct
+use. Preserve de-duplication, set ordering, and the mutable sets
+used when moving shared phis. Defer the first use scan in shared
+phi lowering until a phi actually needs the transform.
+---
+diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
+--- a/src/freedreno/ir3/ir3.c
++++ b/src/freedreno/ir3/ir3.c
+@@ -1023,6 +1023,7 @@
+    new_instr->dsts = dsts;
+    new_instr->srcs = srcs;
+    new_instr->uses = NULL;
++   new_instr->sole_use = NULL;
+    new_instr->rpt_prev = NULL;
+    new_instr->rpt_next = NULL;
+
+@@ -1543,17 +1544,23 @@
+     * (In particular after ir3_group pass, but maybe other places.)
+     */
+    foreach_block (block, &ir->block_list)
+-      foreach_instr (instr, &block->instr_list)
++      foreach_instr (instr, &block->instr_list) {
+          instr->uses = NULL;
++         instr->sole_use = NULL;
++      }
+
+    foreach_block (block, &ir->block_list) {
+       foreach_instr (instr, &block->instr_list) {
+          foreach_ssa_src_n (src, n, instr) {
+             if (!filter(instr, n))
+                continue;
+-            if (!src->uses)
+-               src->uses = _mesa_pointer_set_create(mem_ctx);
+-            _mesa_set_add(src->uses, instr);
++            if (src->uses) {
++               _mesa_set_add(src->uses, instr);
++            } else if (!src->sole_use) {
++               src->sole_use = instr;
++            } else if (src->sole_use != instr) {
++               _mesa_set_add(ir3_mutable_uses(src, mem_ctx), instr);
++            }
+          }
+       }
+    }
+diff --git a/src/freedreno/ir3/ir3.h b/src/freedreno/ir3/ir3.h
+--- a/src/freedreno/ir3/ir3.h
++++ b/src/freedreno/ir3/ir3.h
+@@ -565,6 +565,7 @@
+     * Valid if pass calls ir3_find_ssa_uses().. see foreach_ssa_use()
+     */
+    struct set *uses;
++   struct ir3_instruction *sole_use;
+
+    int use_count; /* currently just updated/used by cp */
+
+@@ -1221,10 +1222,43 @@
+ bool ir3_supports_rpt(struct ir3_compiler *compiler, unsigned opc);
+
+ #include "util/set.h"
++/* Most values have a single consumer. Keep that edge inline until a
++ * different instruction uses the same value. Multiple operands of the
++ * same consumer still count as just one use.
++ */
++static inline unsigned
++ir3_use_count(const struct ir3_instruction *instr)
++{
++   return instr->uses ? instr->uses->entries : !!instr->sole_use;
++}
++
++static inline struct set *
++ir3_mutable_uses(struct ir3_instruction *instr, void *mem_ctx)
++{
++   if (!instr->uses) {
++      instr->uses = _mesa_pointer_set_create(mem_ctx);
++      if (instr->sole_use) {
++         _mesa_set_add(instr->uses, instr->sole_use);
++         instr->sole_use = NULL;
++      }
++   }
++   return instr->uses;
++}
++
++static inline struct set_entry *
++ir3_first_use(const struct ir3_instruction *instr, struct set_entry *first)
++{
++   if (instr->uses)
++      return _mesa_set_next_entry(instr->uses, NULL);
++   first->key = instr->sole_use;
++   return first->key ? first : NULL;
++}
++
+ #define foreach_ssa_use(__use, __instr)                                        \
+-   for (struct ir3_instruction *__use = (void *)~0; __use && (__instr)->uses;  \
+-        __use = NULL)                                                          \
+-      set_foreach ((__instr)->uses, __entry)                                   \
++   for (struct ir3_instruction *__use = (void *)~0; __use; __use = NULL)       \
++      for (struct set_entry __one, *__entry = ir3_first_use(__instr, &__one);  \
++           __entry; __entry = __entry == &__one ? NULL :                       \
++              _mesa_set_next_entry((__instr)->uses, __entry))                 \
+          if ((__use = (void *)__entry->key))
+
+ static inline uint32_t
+diff --git a/src/freedreno/ir3/ir3_lower_shared_phi.c b/src/freedreno/ir3/ir3_lower_shared_phi.c
+--- a/src/freedreno/ir3/ir3_lower_shared_phi.c
++++ b/src/freedreno/ir3/ir3_lower_shared_phi.c
+@@ -52,8 +52,9 @@
+          pred_mov->cat1.src_type = pred_mov->cat1.dst_type =
+             (src_flags & IR3_REG_HALF) ? TYPE_U16 : TYPE_U32;
+
+-         _mesa_set_remove_key(phi->srcs[i]->def->instr->uses, phi);
+-         _mesa_set_add(phi->srcs[i]->def->instr->uses, pred_mov);
++         struct set *uses = ir3_mutable_uses(phi->srcs[i]->def->instr, ctx);
++         _mesa_set_remove_key(uses, phi);
++         _mesa_set_add(uses, pred_mov);
+          phi->srcs[i]->def = pred_mov->dsts[0];
+       }
+       phi->srcs[i]->flags &= ~IR3_REG_SHARED;
+@@ -78,10 +79,8 @@
+ bool
+ ir3_lower_shared_phis(struct ir3 *ir)
+ {
+-   void *mem_ctx = ralloc_context(NULL);
++   void *mem_ctx = NULL;
+    bool progress = false;
+-
+-   ir3_find_ssa_uses(ir, mem_ctx, false);
+
+    foreach_block (block, &ir->block_list) {
+       bool pred_physical_edge = false;
+@@ -105,6 +104,11 @@
+          if (!(phi->dsts[0]->flags & IR3_REG_SHARED))
+             continue;
+
++         /* Irregular physical edges with a shared phi are rare. */
++         if (!mem_ctx) {
++            mem_ctx = ralloc_context(NULL);
++            ir3_find_ssa_uses(ir, mem_ctx, false);
++         }
+          lower_phi(mem_ctx, phi);
+          progress = true;
+       }
+diff --git a/src/freedreno/ir3/ir3_sched.c b/src/freedreno/ir3/ir3_sched.c
+--- a/src/freedreno/ir3/ir3_sched.c
++++ b/src/freedreno/ir3/ir3_sched.c
+@@ -347,7 +347,7 @@
+          ctx->addr0_uses = 0;
+       } else {
+          ctx->addr0 = instr;
+-         ctx->addr0_uses = instr->uses->entries;
++         ctx->addr0_uses = ir3_use_count(instr);
+       }
+
+       ctx->addr0_scheduled_uses = 0;
+@@ -365,7 +365,7 @@
+          ctx->addr1_uses = 0;
+       } else {
+          ctx->addr1 = instr;
+-         ctx->addr1_uses = instr->uses->entries;
++         ctx->addr1_uses = ir3_use_count(instr);
+       }
+
+       ctx->addr1_scheduled_uses = 0;
+@@ -541,7 +541,7 @@
+     * make sure there is at least one instruction that uses the
+     * addr value which is otherwise ready.
+     */
+-   if (writes_addr0(instr) && instr->uses) {
++   if (writes_addr0(instr) && ir3_use_count(instr)) {
+       struct ir3 *ir = ctx->ir;
+       bool ready = false;
+       bool has_users = false;
+@@ -562,7 +562,7 @@
+          return false;
+    }
+
+-   if (writes_addr1(instr) && instr->uses) {
++   if (writes_addr1(instr) && ir3_use_count(instr)) {
+       struct ir3 *ir = ctx->ir;
+       bool ready = false;
+       bool has_users = false;
+@@ -678,7 +678,7 @@
+ {
+    struct ir3_sched_node *n = instr->data;
+    int new_live =
+-      (n->partially_live || !instr->uses || instr->uses->entries == 0)
++      (n->partially_live || ir3_use_count(instr) == 0)
+          ? 0
+          : new_regs(instr);
+    int freed_live = 0;
+diff --git a/src/freedreno/ir3/ir3_shared_folding.c b/src/freedreno/ir3/ir3_shared_folding.c
+--- a/src/freedreno/ir3/ir3_shared_folding.c
++++ b/src/freedreno/ir3/ir3_shared_folding.c
+@@ -56,8 +56,9 @@
+             pred_mov->cat1.src_type = pred_mov->cat1.dst_type =
+                (src_flags & IR3_REG_HALF) ? TYPE_U16 : TYPE_U32;
+
+-            _mesa_set_remove_key(src->srcs[i]->def->instr->uses, src);
+-            _mesa_set_add(src->srcs[i]->def->instr->uses, pred_mov);
++            struct set *uses = ir3_mutable_uses(src->srcs[i]->def->instr, mem_ctx);
++            _mesa_set_remove_key(uses, src);
++            _mesa_set_add(uses, pred_mov);
+             src->srcs[i]->def = pred_mov->dsts[0];
+          }
+          src->srcs[i]->flags &= ~IR3_REG_SHARED;

@@ -1,0 +1,20 @@
+From: Turnip Duo
+Subject: tu: report an application cache hit only for a complete match
+
+A missing shader broke the lookup loop with application_cache_hit
+still true. Preserve independent internal stage reuse and report a
+hit only when every required stage and retained NIR were found.
+---
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -2086,7 +2086,8 @@
+          cache_hit &= !!nir_shaders;
+       }
+
+-      if (application_cache_hit && builder->cache != builder->device->mem_cache) {
++      if (cache_hit && application_cache_hit &&
++          builder->cache != builder->device->mem_cache) {
+          pipeline_feedback.flags |=
+             VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT;
+       }

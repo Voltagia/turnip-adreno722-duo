@@ -1,0 +1,178 @@
+From: Turnip Duo
+Subject: tu/a722: prepare varyings before joining independent stages
+
+Split NIR's bulk linker after its independent per-stage work.
+For eligible vertex/fragment pairs perform the initial scalarization
+and optimization on the existing stage workers. Wait for both before
+moving any code across stages. Keep inter-stage linking, final cleanup
+and interpolation linking shared with the serial path.
+
+Decline parallel preparation when retained library NIR supplies
+geometry or tessellation. Such a stage can exist without a corresponding
+stage create info, and can affect vertex lowering.
+---
+diff --git a/src/compiler/nir/nir.h b/src/compiler/nir/nir.h
+--- a/src/compiler/nir/nir.h
++++ b/src/compiler/nir/nir.h
+@@ -5862,6 +5862,16 @@
+ nir_varying_var_mask(nir_shader *nir);
+
+ void
++nir_opt_varyings_prepare_shader(nir_shader *nir);
++
++void
++nir_opt_varyings_link(nir_shader **shaders, uint32_t num_shaders, bool spirv,
++                      unsigned max_uniform_comps, unsigned max_ubos,
++                      void (*optimize)(nir_shader *, void *),
++                      void *optimize_data,
++                      nir_opt_varyings_progress *pair_progress);
++
++void
+ nir_opt_varyings_bulk(nir_shader **shaders, uint32_t num_shaders, bool spirv,
+                       unsigned max_uniform_comps, unsigned max_ubos,
+                       void (*optimize)(nir_shader *, void *),
+diff --git a/src/compiler/nir/nir_opt_varyings.c b/src/compiler/nir/nir_opt_varyings.c
+--- a/src/compiler/nir/nir_opt_varyings.c
++++ b/src/compiler/nir/nir_opt_varyings.c
+@@ -6229,6 +6229,33 @@
+    return progress;
+ }
+
++/* This part only touches the stage being prepared. Drivers with
++ * concurrent front ends can run it before joining their workers.
++ */
++void
++nir_opt_varyings_prepare_shader(nir_shader *nir)
++{
++   /* Inter-shader code motion in nir_opt_varyings requires that each input
++    * load is loaded only once when possible, so move all input loads
++    * to the entry block, so that CSE can deduplicate them.
++    *
++    * We only do that for FS. Moving input loads to the beginning could
++    * increase register usage for other shaders too much.
++    */
++   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
++      NIR_PASS(_, nir, nir_opt_move_to_top,
++               nir_move_to_entry_block_only |
++                  nir_move_to_top_input_loads_simple);
++   }
++
++   /* nir_opt_varyings requires scalar IO. Scalarize all varyings (not just
++    * the ones we optimize) because we want to re-vectorize everything to
++    * get better vectorization and other goodies from nir_opt_vectorize_io.
++    */
++   NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_varying_var_mask(nir),
++            NULL, NULL);
++}
++
+ /*
+  * Full service varying optimizer. This takes a list of shaders to link in order
+  * of stage and a driver-specific optimization callback for a single stage. It
+@@ -6270,31 +6297,25 @@
+    }
+
+    for (unsigned i = 0; i < num_shaders; i++) {
+-      nir_shader *nir = shaders[i];
+-
+-      /* Inter-shader code motion in nir_opt_varyings requires that each input
+-       * load is loaded only once when possible, so move all input loads
+-       * to the entry block, so that CSE can deduplicate them.
+-       *
+-       * We only do that for FS. Moving input loads to the beginning could
+-       * increase register usage for other shaders too much.
+-       */
+-      if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+-         NIR_PASS(_, nir, nir_opt_move_to_top,
+-                  nir_move_to_entry_block_only |
+-                     nir_move_to_top_input_loads_simple);
+-      }
+-
+-      /* nir_opt_varyings requires scalar IO. Scalarize all varyings (not just
+-       * the ones we optimize) because we want to re-vectorize everything to
+-       * get better vectorization and other goodies from nir_opt_vectorize_io.
+-       */
+-      NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_varying_var_mask(nir),
+-               NULL, NULL);
+-
+-      /* nir_opt_varyings requires shaders to be optimized. */
+-      optimize(nir, optimize_data);
+-   }
++      nir_opt_varyings_prepare_shader(shaders[i]);
++      optimize(shaders[i], optimize_data);
++   }
++
++   nir_opt_varyings_link(shaders, num_shaders, spirv, max_uniform_comps,
++                         max_ubos, optimize, optimize_data, pair_progress);
++}
++
++/* Link at least two prepared, optimized stages. pair_progress, if
++ * provided, must be zeroed by the caller.
++ */
++void
++nir_opt_varyings_link(nir_shader **shaders, uint32_t num_shaders, bool spirv,
++                      unsigned max_uniform_comps, unsigned max_ubos,
++                      void (*optimize)(nir_shader *, void *),
++                      void *optimize_data,
++                      nir_opt_varyings_progress *pair_progress)
++{
++   assert(num_shaders >= 2);
+
+    /* Optimize varyings from the first shader to the last shader first, and
+     * then in the opposite order from the last changed producer.
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -4465,7 +4465,7 @@
+ static void
+ tu_link_shaders(struct tu_device *dev,
+                 nir_shader **shaders,
+-                unsigned shaders_count)
++                unsigned shaders_count, bool prepared)
+ {
+    nir_shader *link_shaders[MESA_SHADER_STAGES] = {};
+    assert(shaders_count <= ARRAY_SIZE(link_shaders));
+@@ -4476,6 +4476,13 @@
+       if (shaders[i]) {
+          link_shaders[link_shaders_count++] = shaders[i];
+       }
++   }
++
++   if (prepared) {
++      assert(link_shaders_count == 2);
++      nir_opt_varyings_link(link_shaders, link_shaders_count, true, UINT32_MAX,
++                            UINT32_MAX, link_opts, dev->compiler, NULL);
++      return;
+    }
+
+    nir_opt_varyings_bulk(link_shaders, link_shaders_count, true, UINT32_MAX,
+@@ -4588,7 +4595,9 @@
+                      device->physical_device->info->props.has_hw_multiview &&
+                      stage_infos[MESA_SHADER_VERTEX] && stage_infos[MESA_SHADER_FRAGMENT] &&
+                      !stage_infos[MESA_SHADER_TESS_CTRL] && !stage_infos[MESA_SHADER_TESS_EVAL] &&
+-                     !stage_infos[MESA_SHADER_GEOMETRY] && !TU_DEBUG(NIR);
++                     !stage_infos[MESA_SHADER_GEOMETRY] && !TU_DEBUG(NIR) &&
++                     !nir[MESA_SHADER_TESS_CTRL] && !nir[MESA_SHADER_TESS_EVAL] &&
++                     !nir[MESA_SHADER_GEOMETRY];
+    /* ralloc mutates the parent's child list. Allocate the worker's parent
+     * on this thread first so the two front ends never modify the same list.
+     */
+@@ -4613,6 +4622,10 @@
+
+       stage_feedbacks[stage].flags = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+       stage_feedbacks[stage].duration += os_time_get_nano() - stage_start;
++      if (fs_ctx) {
++         nir_opt_varyings_prepare_shader(nir[stage]);
++         link_opts(nir[stage], device->compiler);
++      }
+       return VK_SUCCESS;
+    });
+    if (result != VK_SUCCESS)
+@@ -4661,7 +4674,7 @@
+       stage_feedbacks[stage].duration += os_time_get_nano() - stage_start;
+    }
+
+-   tu_link_shaders(device, nir, MESA_SHADER_STAGES);
++   tu_link_shaders(device, nir, MESA_SHADER_STAGES, fs_ctx != NULL);
+
+    if (nir_out) {
+       for (mesa_shader_stage stage = MESA_SHADER_VERTEX;

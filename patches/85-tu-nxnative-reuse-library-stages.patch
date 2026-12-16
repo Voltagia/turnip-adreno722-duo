@@ -1,0 +1,294 @@
+From: Turnip Duo
+Subject: tu: share independently compiled graphics library stages on A722 nxnative
+---
+diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -330,6 +330,11 @@
+    struct util_queue *compile_queue;
+    int compile_busy;
+
++   /* Hold a reference to recent device-local GPL shaders. */
++   struct tu_library_stages {
++      struct tu_shader *buckets[256][32];
++   } *library_stages;
++
+    /* Backup in-memory cache to be used if the app doesn't provide one */
+    struct vk_pipeline_cache *mem_cache;
+
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -3367,6 +3367,9 @@
+             device->compile_queue = queue;
+          else
+             free(queue);
++         /* Keep cache sharing independent of worker availability. */
++         device->library_stages = static_cast<tu_device::tu_library_stages *>(
++            calloc(1, sizeof(*device->library_stages)));
+       }
+    }
+
+@@ -3439,6 +3442,14 @@
+       free(device->compile_queue);
+    }
+
++   if (device->library_stages) {
++      for (auto &bucket : device->library_stages->buckets)
++         for (auto *shader : bucket)
++            if (shader)
++               vk_pipeline_cache_object_unref(&device->vk, &shader->base);
++      free(device->library_stages);
++   }
++
+    tu_memory_trace_finish(device);
+
+    if (FD_RD_DUMP(ENABLE))
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -1610,6 +1610,63 @@
+    _mesa_blake3_final(&ctx, hash);
+ }
+
++/* An application may compile GPL parts in a worker's VkPipelineCache
++ * and request the same stages on another thread with a different cache.
++ * Keep a small, bounded set of references to fully built library stages.
++ * Do not read the worker's cache, which can be externally synchronized.
++ */
++static void
++tu_remember_library_stage(struct tu_device *dev, struct tu_shader *shader)
++{
++   auto *obj = &shader->base;
++   if (obj->key_size != BLAKE3_KEY_LEN + 1)
++      return;
++
++   auto &buckets = dev->library_stages->buckets;
++   const uint8_t *key = static_cast<const uint8_t *>(obj->key_data);
++   STATIC_ASSERT(ARRAY_SIZE(buckets) == 256);
++   auto &bucket = buckets[key[0]];
++   mtx_lock(&dev->pipeline_mutex);
++   for (auto *entry : bucket) {
++      if (!entry)
++         break;
++      if (entry == shader || !memcmp(entry->base.key_data, key, obj->key_size)) {
++         mtx_unlock(&dev->pipeline_mutex);
++         return;
++      }
++   }
++   auto *old = bucket[ARRAY_SIZE(bucket) - 1];
++   memmove(bucket + 1, bucket, sizeof(bucket) - sizeof(bucket[0]));
++   vk_pipeline_cache_object_ref(obj);
++   bucket[0] = shader;
++   mtx_unlock(&dev->pipeline_mutex);
++
++   /* Destroying the last reference can take pipeline_mutex. */
++   if (old)
++      vk_pipeline_cache_object_unref(&dev->vk, &old->base);
++}
++
++static struct tu_shader *
++tu_find_library_stage(struct tu_device *dev, const uint8_t *key)
++{
++   auto &buckets = dev->library_stages->buckets;
++   STATIC_ASSERT(ARRAY_SIZE(buckets) == 256);
++   auto &bucket = buckets[key[0]];
++   struct tu_shader *found = NULL;
++   mtx_lock(&dev->pipeline_mutex);
++   for (auto *entry : bucket) {
++      if (!entry)
++         break;
++      if (!memcmp(entry->base.key_data, key, BLAKE3_KEY_LEN + 1)) {
++         vk_pipeline_cache_object_ref(&entry->base);
++         found = entry;
++         break;
++      }
++   }
++   mtx_unlock(&dev->pipeline_mutex);
++   return found;
++}
++
+ static void
+ tu_hash_compute(unsigned char *hash,
+                 VkPipelineCreateFlags2KHR pipeline_flags,
+@@ -1766,6 +1823,102 @@
+    struct vk_pipeline_cache_object *object =
+       vk_pipeline_cache_add_object(cache, &shaders->base);
+    return container_of(object, struct tu_nir_shaders, base);
++}
++
++/* An independent VS and FS can be assembled by the existing GPL
++ * program path. Keep whole-pipeline compilation for LTO, cross-stage
++ * inputs, retained NIR, executable capture and other stage combinations.
++ */
++static bool
++tu_use_library_stages(const struct tu_pipeline_builder *builder,
++                      const VkPipelineShaderStageCreateInfo *const *stages)
++{
++   if (!builder->device->library_stages || builder->num_libraries ||
++       builder->fragment_density_map)
++      return false;
++
++   const auto flags = builder->create_flags &
++      ~VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR;
++   const auto vs = VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT;
++   const auto fs = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT;
++   if (flags == VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR)
++      return builder->create_info->stageCount == 1 &&
++             ((builder->state == vs && stages[MESA_SHADER_VERTEX]) ||
++              (builder->state == fs && stages[MESA_SHADER_FRAGMENT]));
++
++   return !flags && builder->create_info->stageCount == 2 &&
++          stages[MESA_SHADER_VERTEX] && stages[MESA_SHADER_FRAGMENT] &&
++          builder->state == (vs | fs |
++             VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT |
++             VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT);
++}
++
++static VkResult
++tu_get_library_stages(struct tu_pipeline_builder *builder,
++                      const VkPipelineShaderStageCreateInfo *const *stages,
++                      const struct tu_shader_key *keys,
++                      struct tu_shader **shaders,
++                      VkPipelineCreationFeedback *pipeline_feedback,
++                      VkPipelineCreationFeedback *stage_feedbacks)
++{
++   auto *dev = builder->device;
++   uint8_t ids[2][BLAKE3_KEY_LEN + 1];
++   bool missing[2] = {};
++   bool app_hit = builder->cache != dev->mem_cache;
++
++   /* Use exactly the library key, including layout, specialization and
++    * dynamic-state dependencies. Never split a previously linked pair.
++    */
++   for (unsigned i = 0; i < 2; ++i) {
++      const auto stage = i ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX;
++      if (!stages[stage])
++         continue;
++      const auto bits = i ? VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT :
++                            VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT;
++      const VkPipelineShaderStageCreateInfo *single[MESA_SHADER_STAGES] = {};
++      const nir_shader *nir[MESA_SHADER_STAGES] = {};
++      single[stage] = stages[stage];
++      tu_hash_shaders(ids[i], builder->create_flags, single, nir, NULL,
++                      &builder->layout, keys, bits);
++      ids[i][BLAKE3_KEY_LEN] = stage;
++      bool from_app = false;
++      shaders[stage] = tu_pipeline_cache_lookup(builder->cache, ids[i],
++                                               sizeof(ids[i]), &from_app);
++      app_hit &= shaders[stage] && from_app;
++      if (!shaders[stage])
++         shaders[stage] = tu_find_library_stage(dev, ids[i]);
++      missing[i] = !shaders[stage];
++   }
++
++   if (missing[0] || missing[1]) {
++      VkResult result = VK_PIPELINE_COMPILE_REQUIRED;
++      if (!(builder->create_flags &
++            VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR)) {
++         result = tu_compile_library_stages(dev, stages, keys, &builder->layout,
++                                            ids, shaders, stage_feedbacks);
++      }
++      if (result != VK_SUCCESS) {
++         for (auto stage : {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT}) {
++            if (shaders[stage])
++               vk_pipeline_cache_object_unref(&dev->vk, &shaders[stage]->base);
++         }
++         return result;
++      }
++   }
++
++   for (unsigned i = 0; i < 2; ++i) {
++      const auto stage = i ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX;
++      if (!stages[stage])
++         continue;
++      if (missing[i])
++         shaders[stage] = tu_pipeline_cache_insert(builder->cache, shaders[stage]);
++      tu_remember_library_stage(dev, shaders[stage]);
++   }
++   if (app_hit) {
++      pipeline_feedback->flags |=
++         VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT;
++   }
++   return VK_SUCCESS;
+ }
+
+ static VkResult
+@@ -2034,6 +2187,14 @@
+          sample_shading &&
+          (debug_get_option_tu_force_sample_interp() ||
+           !builder->device->physical_device->instance->drirc.misc.no_force_sample_interp);
++   }
++
++   if (tu_use_library_stages(builder, stage_infos)) {
++      result = tu_get_library_stages(builder, stage_infos, keys, shaders,
++                                     &pipeline_feedback, stage_feedbacks);
++      if (result != VK_SUCCESS)
++         goto fail;
++      goto done;
+    }
+
+    unsigned char pipeline_blake3[BLAKE3_KEY_LEN];
+diff --git a/src/freedreno/vulkan/tu_shader.h b/src/freedreno/vulkan/tu_shader.h
+--- a/src/freedreno/vulkan/tu_shader.h
++++ b/src/freedreno/vulkan/tu_shader.h
+@@ -263,6 +263,15 @@
+ void
+ tu_shader_key_robustness(struct tu_shader_key *key,
+                          const struct vk_pipeline_robustness_state *rs);
++
++VkResult
++tu_compile_library_stages(struct tu_device *dev,
++                          const VkPipelineShaderStageCreateInfo *const *stages,
++                          const struct tu_shader_key *keys,
++                          struct tu_pipeline_layout *layout,
++                          const uint8_t ids[][BLAKE3_KEY_LEN + 1],
++                          struct tu_shader **out,
++                          VkPipelineCreationFeedback *feedback);
+
+ VkResult
+ tu_compile_shaders(struct tu_device *device,
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -4563,6 +4563,40 @@
+ }
+
+ VkResult
++tu_compile_library_stages(struct tu_device *dev,
++                          const VkPipelineShaderStageCreateInfo *const *stages,
++                          const struct tu_shader_key *keys,
++                          struct tu_pipeline_layout *layout,
++                          const uint8_t ids[][BLAKE3_KEY_LEN + 1],
++                          struct tu_shader **out,
++                          VkPipelineCreationFeedback *feedback)
++{
++   /* Compile only missing stages, with independent storage and the
++    * regular library constant variants. Both jobs join before return.
++    */
++   const bool parallel = dev->compile_queue && stages[MESA_SHADER_VERTEX] &&
++                         stages[MESA_SHADER_FRAGMENT] &&
++                         !out[MESA_SHADER_VERTEX] && !out[MESA_SHADER_FRAGMENT];
++   return tu_run_stages(dev, parallel, [&](mesa_shader_stage stage) {
++      if ((stage != MESA_SHADER_VERTEX && stage != MESA_SHADER_FRAGMENT) ||
++          !stages[stage] || out[stage])
++         return VK_SUCCESS;
++      const VkPipelineShaderStageCreateInfo *single[MESA_SHADER_STAGES] = {};
++      single[stage] = stages[stage];
++      struct tu_shader *parts[MESA_SHADER_STAGES] = {};
++      nir_shader *nir[MESA_SHADER_STAGES] = {};
++      VkResult result =
++         tu_compile_shaders(dev, VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR,
++                            false, single, nir, keys, layout,
++                            ids[stage == MESA_SHADER_FRAGMENT], parts,
++                            NULL, NULL, NULL, feedback);
++      if (result == VK_SUCCESS)
++         out[stage] = parts[stage];
++      return result;
++   });
++}
++
++VkResult
+ tu_compile_shaders(struct tu_device *device,
+                    VkPipelineCreateFlags2KHR pipeline_flags,
+                    bool fragment_density_map,

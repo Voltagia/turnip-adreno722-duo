@@ -1,0 +1,72 @@
+From: Turnip Duo
+Subject: nir: evaluate a bound directly when all ALU inputs are known
+
+Collect up to four operands in the original order. Use the same
+upper-bound calculation as the recursive path and fall back on
+unknown children or wide inputs. Only the per-pass cache enables
+this shortcut.
+---
+diff --git a/src/compiler/nir/nir_range_analysis.c b/src/compiler/nir/nir_range_analysis.c
+--- a/src/compiler/nir/nir_range_analysis.c
++++ b/src/compiler/nir/nir_range_analysis.c
+@@ -2344,6 +2344,43 @@
+    return nir_cached_unsigned_upper_bound(shader, &cache, scalar);
+ }
+
++/* A forward walk over SSA often has bounds for all sources before
++ * visiting the instruction itself. Resolve those cases without pushing
++ * queries or allocating stacks. A cold child or phi still goes through
++ * the regular analysis including cycle handling.
++ */
++static bool
++cached_alu_uub(nir_uub_cache *cache, struct scalar_query query,
++               uint32_t *result)
++{
++   const nir_op op = nir_scalar_alu_op(query.scalar);
++   uint32_t args[4];
++   const unsigned count = nir_op_infos[op].num_inputs;
++   if (!count || count > ARRAY_SIZE(args))
++      return false;
++
++   for (unsigned i = 0; i < count; ++i) {
++      nir_scalar s = nir_scalar_chase_alu_src(query.scalar, i);
++      if (s.def->bit_size > 32)
++         return false;
++      if (nir_scalar_is_const(s)) {
++         args[i] = nir_scalar_as_uint(s);
++      } else if (nir_scalar_is_alu(s) && !unsigned_upper_bound_alu_supported(s)) {
++         args[i] = bitmask(s.def->bit_size);
++      } else {
++         struct scalar_query q = { .scalar = s };
++         uint32_t key = get_scalar_key(&q.head);
++         if (key == UINT32_MAX || !uub_lookup(cache, key, &args[i]))
++            return false;
++      }
++   }
++
++   query.head.pushed_queries = count;
++   *result = bitmask(query.scalar.def->bit_size);
++   get_alu_uub(NULL, query, result, args);
++   return true;
++}
++
+ uint32_t
+ nir_cached_unsigned_upper_bound(nir_shader *shader, nir_uub_cache *cache,
+                                 nir_scalar scalar)
+@@ -2362,8 +2399,14 @@
+       struct scalar_query query = { .scalar = scalar };
+       uint32_t key = get_scalar_key(&query.head);
+       uint32_t value;
+-      if (key != UINT32_MAX && uub_lookup(cache, key, &value))
+-         return value;
++      if (key != UINT32_MAX) {
++         if (uub_lookup(cache, key, &value))
++            return value;
++         if (nir_scalar_is_alu(scalar) && cached_alu_uub(cache, query, &value)) {
++            uub_insert(cache, key, &value);
++            return value;
++         }
++      }
+    }
+
+    struct scalar_query query_alloc[16];

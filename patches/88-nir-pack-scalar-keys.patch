@@ -1,0 +1,61 @@
+From: Turnip Duo
+Subject: nir: hash common scalar expressions in one operation
+---
+diff --git a/src/compiler/nir/nir_instr_set.c b/src/compiler/nir/nir_instr_set.c
+--- a/src/compiler/nir/nir_instr_set.c
++++ b/src/compiler/nir/nir_instr_set.c
+@@ -110,6 +110,17 @@
+    return hash_src(hash, &src->src);
+ }
+
++/* Pack the SSA identity and the swizzle in a single word for
++ * scalar operations. All inputs are read from aligned nir_def
++ * pointers. Hash collisions still require full nir_instrs_equal().
++ */
++static inline uint32_t
++scalar_key(const nir_alu_src *src)
++{
++   return (uint32_t)((uintptr_t)src->src.ssa >> 2) ^
++          (uint32_t)src->swizzle[0] * 0x9e3779b9u;
++}
++
+ static uint32_t
+ hash_alu(uint32_t hash, const nir_alu_instr *instr)
+ {
+@@ -119,6 +130,26 @@
+    const uint32_t v = flags | ((uint32_t)instr->def.num_components << 2) |
+                       ((uint32_t)instr->def.bit_size << 8) |
+                       ((uint32_t)instr->op << 16);
++   /* Hash a short, canonical tuple once. Include only the
++    * swizzles a scalar source uses and retain third-operand order.
++    */
++   const nir_op_info *info = &nir_op_infos[instr->op];
++   if (instr->def.num_components == 1 && info->num_inputs >= 1 &&
++       info->num_inputs <= 3 && info->input_sizes[0] <= 1 &&
++       info->input_sizes[1] <= 1 && info->input_sizes[2] <= 1) {
++      uint32_t a = scalar_key(&instr->src[0]);
++      uint32_t b = info->num_inputs >= 2 ? scalar_key(&instr->src[1]) : 0;
++      if ((info->algebraic_properties & NIR_OP_IS_2SRC_COMMUTATIVE) && a > b) {
++         uint32_t t = a;
++         a = b;
++         b = t;
++      }
++      const uint32_t keys[4] = {
++         v, a, b, info->num_inputs == 3 ? scalar_key(&instr->src[2]) : 0
++      };
++      return XXH32(keys, sizeof(keys), hash);
++   }
++
+    hash = HASH(hash, v);
+
+    if (nir_op_infos[instr->op].algebraic_properties & NIR_OP_IS_2SRC_COMMUTATIVE) {
+@@ -845,7 +876,8 @@
+    if (!instr_can_rewrite(instr, allow_additional_intrin, intrin_data))
+       return NULL;
+
+-   struct set_entry *e = _mesa_set_search_or_add(instr_set, instr, NULL);
++   struct set_entry *e = _mesa_set_search_or_add_pre_hashed(instr_set, hash_instr(instr),
++                                                            instr, NULL);
+    nir_instr *match = (nir_instr *)e->key;
+    if (match == instr)
+       return NULL;

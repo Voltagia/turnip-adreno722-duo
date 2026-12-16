@@ -1,0 +1,503 @@
+From: Turnip Duo
+Subject: tu/a722: compress large color and feedback targets in regular Azahar
+
+The ordinary Citra renderer sets MUTABLE_FORMAT on screen-sized RGBA8
+targets to allow R32_UINT shadow views. This disables UBWC even on
+images used only for color. Restrict the optimization to the observed
+single-sample target class, device, renderer and application.
+
+Use linear storage for alternate views. Allocate it at view creation
+and synchronize only the graphics passes actually binding those views.
+Copy both ways for attachment-free storage passes and into the linear
+image only for sampled reads. Never interpret RGBA8 compression metadata
+as R32_UINT. Ordinary images and non-Citra applications keep the Mesa
+format-list checks.
+---
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -2703,6 +2703,43 @@
+    tu_image_view_copy_blit<CHIP>(iview, image, format, subres, layer, false);
+ }
+
++/* Both directions copy the four bytes of each pixel using the original
++ * color format. Only an uncompressed linear view is ever reinterpreted.
++ */
++template <chip CHIP>
++void
++tu_blit_citra_shadow(struct tu_cmd_buffer *cmd,
++                     const struct tu_citra_shadow *shadow, bool write_back)
++{
++   auto *cs = &cmd->cs;
++   const auto *image = shadow->image;
++   const enum pipe_format format = PIPE_FORMAT_R8G8B8A8_UNORM;
++   const VkImageSubresourceLayers layer = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
++   struct fdl6_view color, linear;
++   tu_image_view_copy<CHIP>(&color, shadow->image, format, &layer, 0);
++   const struct fdl_layout *layout = &shadow->layout;
++   const struct fdl_view_args args = {
++      .iova = shadow->bo->iova,
++      .level_count = 1,
++      .layer_count = 1,
++      .swiz = {
++         PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W
++      },
++      .format = format,
++      .type = FDL_VIEW_TYPE_2D,
++   };
++   fdl6_view_init<CHIP>(&linear, &layout, &args, false);
++
++   r2d_setup_common<CHIP>(cmd, cs, format, format, VK_IMAGE_ASPECT_COLOR_BIT,
++                          0, false, write_back, false);
++   r2d_coords<CHIP>(cmd, cs, {0, 0}, {0, 0},
++                    {image->vk.extent.width, image->vk.extent.height});
++   r2d_src<CHIP>(cmd, cs, write_back ? &linear : &color, 0, VK_FILTER_NEAREST, format);
++   r2d_dst<CHIP>(cs, write_back ? &color : &linear, 0, format);
++   r2d_run(cmd, cs);
++}
++TU_GENX(tu_blit_citra_shadow);
++
+ template<chip CHIP>
+ static void
+ tu_image_view_blit(struct fdl6_view *iview,
+diff --git a/src/freedreno/vulkan/tu_clear_blit.h b/src/freedreno/vulkan/tu_clear_blit.h
+--- a/src/freedreno/vulkan/tu_clear_blit.h
++++ b/src/freedreno/vulkan/tu_clear_blit.h
+@@ -17,6 +17,12 @@
+ #include "common/fd_hw_common.h"
+
+ struct tu_rect2d_float;
++
++struct tu_citra_shadow;
++
++template <chip CHIP>
++void tu_blit_citra_shadow(struct tu_cmd_buffer *cmd,
++                          const struct tu_citra_shadow *shadow, bool write_back);
+
+ void tu_init_clear_blit_shaders(struct tu_device *dev);
+
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -4342,6 +4342,107 @@
+    tu_trace_end_render_pass<CHIP>(cmd, false, NULL);
+ }
+
++struct tu_citra_shadow_ref {
++   struct tu_citra_shadow *shadow;
++   bool write;
++};
++
++static void
++tu_citra_reference(struct tu_cmd_buffer *cmd, struct tu_citra_shadow *shadow,
++                   bool write)
++{
++   util_dynarray_foreach (&cmd->citra_shadow_views, tu_citra_shadow_ref, ref) {
++      if (ref->shadow == shadow) {
++         ref->write |= write;
++         return;
++      }
++   }
++
++   auto *ref = static_cast<tu_citra_shadow_ref *>(
++      util_dynarray_grow(&cmd->citra_shadow_views, tu_citra_shadow_ref, 1));
++   if (!ref) {
++      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
++      return;
++   }
++   *ref = { shadow, write };
++}
++
++/* Azahar's PICA shadow passes use texture set 1 and utility set 2.
++ * Shadow writes use a storage image in an attachment-free graphics pass.
++ * The application writes ordinary descriptor sets before recording draws.
++ */
++static void
++tu_citra_collect_shadows(struct tu_cmd_buffer *cmd)
++{
++   auto *device = cmd->device;
++   auto *sets = tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
++   const auto *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
++   if (!fs)
++      return;
++
++   mtx_lock(&device->mutex);
++   for (unsigned s = 1; s <= 2; s++) {
++      if (!(sets->valid_sets_mask & fs->active_desc_sets & BIT(s)))
++         continue;
++      const auto *set = sets->sets[s];
++      if (!set || !set->layout || !set->mapped_ptr)
++         continue;
++
++      for (unsigned b = 0; b < set->layout->binding_count; b++) {
++         const auto &binding = set->layout->binding[b];
++         const bool storage = binding.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
++         if ((!storage && binding.type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
++              binding.type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) ||
++             binding.size < FDL6_TEX_CONST_DWORDS * 4)
++            continue;
++         for (unsigned i = 0; i < binding.array_size; i++) {
++            const uint64_t off = binding.offset + (uint64_t)i * binding.size;
++            if (off + FDL6_TEX_CONST_DWORDS * 4 > set->size)
++               break;
++            const uint32_t *p = set->mapped_ptr + off / 4;
++            const uint64_t va = p[4] | ((uint64_t)(p[5] & 0x1ffff) << 32);
++            for (auto *alt = device->citra_shadows; alt; alt = alt->next) {
++               if (alt->bo->iova == va) {
++                  tu_citra_reference(cmd, alt, storage && !cmd->state.subpass->color_count);
++                  break;
++               }
++            }
++         }
++      }
++   }
++   mtx_unlock(&device->mutex);
++}
++
++template <chip CHIP>
++static void
++tu_citra_copy_shadows(struct tu_cmd_buffer *cmd, bool write_back)
++{
++   /* Synchronize the 2D color path with storage and texture accesses.
++    * Only passes actually using a reinterpreted view enter this path.
++    */
++   const auto sync = [cmd]() {
++      cmd->state.cache.flush_bits |= TU_CMD_FLAG_CCU_CLEAN_COLOR |
++                                     TU_CMD_FLAG_CCU_INVALIDATE_COLOR |
++                                     TU_CMD_FLAG_CACHE_CLEAN |
++                                     TU_CMD_FLAG_CACHE_INVALIDATE |
++                                     TU_CMD_FLAG_WAIT_FOR_IDLE;
++      tu_emit_cache_flush_ccu<CHIP>(cmd, &cmd->cs, TU_CMD_CCU_SYSMEM);
++   };
++   bool copied = false;
++   util_dynarray_foreach (&cmd->citra_shadow_views, tu_citra_shadow_ref, ref) {
++      if (write_back && !ref->write)
++         continue;
++      if (!copied)
++         sync();
++      tu_blit_citra_shadow<CHIP>(cmd, ref->shadow, write_back);
++      copied = true;
++   }
++   if (copied)
++      sync();
++   if (write_back)
++      util_dynarray_clear(&cmd->citra_shadow_views);
++}
++
+ template <chip CHIP>
+ void
+ tu_cmd_render(struct tu_cmd_buffer *cmd_buffer,
+@@ -4351,6 +4452,11 @@
+       tu6_lazy_emit_tessfactor_addr<CHIP>(cmd_buffer);
+
+    tu_autotune::rp_key_opt rp_key = cmd_buffer->device->autotune->emit_preempt_latency_tracking_rp_hash(cmd_buffer);
++
++   if (unlikely(cmd_buffer->citra_shadow_views.size)) {
++      cmd_buffer->state.feedback = {};
++      tu_citra_copy_shadows<CHIP>(cmd_buffer, false);
++   }
+
+    tu_occlusion_query_render_begin<CHIP>(cmd_buffer);
+
+@@ -4361,6 +4467,8 @@
+       tu_cmd_render_tiles<CHIP>(cmd_buffer, rp_ctx, fdm_offsets);
+
+    tu_occlusion_query_render_end<CHIP>(cmd_buffer);
++   if (unlikely(cmd_buffer->citra_shadow_views.size))
++      tu_citra_copy_shadows<CHIP>(cmd_buffer, true);
+    if (unlikely(cmd_buffer->state.feedback.bounds))
+       cmd_buffer->state.feedback.cur = cmd_buffer->cs.cur;
+ }
+@@ -4515,6 +4623,7 @@
+    ralloc_free(cmd_buffer->pre_chain.patchpoints_ctx);
+    util_dynarray_fini(&cmd_buffer->fdm_bin_patchpoints);
+    util_dynarray_fini(&cmd_buffer->pre_chain.fdm_bin_patchpoints);
++   util_dynarray_fini(&cmd_buffer->citra_shadow_views);
+    util_dynarray_fini(&cmd_buffer->vis_stream_patchpoints);
+    util_dynarray_fini(&cmd_buffer->cb_control_points);
+
+@@ -4627,6 +4736,7 @@
+    cmd_buffer->pre_chain.patchpoints_ctx = NULL;
+    util_dynarray_clear(&cmd_buffer->fdm_bin_patchpoints);
+    util_dynarray_clear(&cmd_buffer->pre_chain.fdm_bin_patchpoints);
++   util_dynarray_clear(&cmd_buffer->citra_shadow_views);
+    util_dynarray_clear(&cmd_buffer->vis_stream_patchpoints);
+    util_dynarray_clear(&cmd_buffer->cb_control_points);
+
+@@ -9205,6 +9315,9 @@
+    const auto *pass = st.pass;
+    const auto *sp = st.subpass;
+    const auto *fs = st.shaders[MESA_SHADER_FRAGMENT];
++   if (unlikely(__atomic_load_n(&cmd->device->citra_shadow_count, __ATOMIC_RELAXED)))
++      tu_citra_collect_shadows(cmd);
++
+    /* Re-emit the per-draw address, including zero on a fallback draw. */
+    if (fs && fs->fs.tracks_feedback)
+       st.dirty |= TU_CMD_DIRTY_FDM;
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -769,6 +769,7 @@
+    struct util_dynarray vis_stream_bos;
+    struct util_dynarray vis_stream_cs_bos;
+
++   struct util_dynarray citra_shadow_views;
+    struct util_dynarray cb_control_points;
+
+    VkCommandBufferUsageFlags usage_flags;
+diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -503,6 +503,12 @@
+    uint32_t submit_count;
+    uint32_t sparse_aliased_count;
+
++   /* Alternate linear views, protected by mutex. Avoid walking descriptor
++    * sets when there are no alternate views on the device.
++    */
++   struct tu_citra_shadow *citra_shadows;
++   uint32_t citra_shadow_count;
++
+    /* Address space and global fault count for this local_fd with DRM backend */
+    uint64_t fault_count;
+
+diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -14,6 +14,7 @@
+ #include "util/format/u_format.h"
+ #include "util/u_atomic.h"
+ #include "util/u_debug.h"
++#include "util/u_process.h"
+ #include "vk_android.h"
+ #include "vk_debug_utils.h"
+ #include "vk_util.h"
+@@ -173,6 +174,12 @@
+    tu_cs_emit(cs, iview->FLAG_BUFFER_PITCH);
+ }
+
++static bool
++tu_citra_alt_view(const struct tu_image *image, VkFormat format)
++{
++   return image->citra_ubwc && format != image->vk.format;
++}
++
+ void
+ tu_image_view_init(struct tu_device *device,
+                    struct tu_image_view *iview,
+@@ -228,6 +235,10 @@
+
+    struct fdl_view_args args = {};
+    args.iova = image->iova;
++   if (unlikely(tu_citra_alt_view(image, iview->vk.format))) {
++      layouts[0] = &image->citra_shadow->layout;
++      args.iova = image->citra_shadow->bo->iova;
++   }
+    args.base_array_layer = range->baseArrayLayer;
+    args.base_miplevel = range->baseMipLevel;
+    args.layer_count = vk_image_subresource_layer_count(&image->vk, range);
+@@ -548,6 +559,42 @@
+    return max_size;
+ }
+
++/* Regular Azahar marks even its large screen and feedback surfaces
++ * mutable. The base image lists RGBA8 and R32_UINT, while scaled images
++ * omit the list. Only shadow-map shaders bind the alternate view.
++ */
++static bool
++tu_citra_color_target(const struct tu_device *device,
++                       const VkImageCreateInfo *info)
++{
++   const VkImageUsageFlags usage =
++      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
++      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
++      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++   if (!device->instance->drirc.perf.track_feedback_copies ||
++       (uint32_t)device->compiler->dev_id->chip_id != 0x43020100 ||
++       info->flags != VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT ||
++       info->format != VK_FORMAT_R8G8B8A8_UNORM || info->usage != usage ||
++       info->samples != VK_SAMPLE_COUNT_1_BIT || info->mipLevels != 1 ||
++       info->arrayLayers != 1 || info->imageType != VK_IMAGE_TYPE_2D ||
++       info->tiling != VK_IMAGE_TILING_OPTIMAL ||
++       info->extent.width < 512 || info->extent.height <= info->extent.width)
++      return false;
++
++   const char *name = util_get_process_name();
++   if (!name || strcmp(name, "org.azahar_emu.azahar"))
++      return false;
++
++   if (!info->pNext)
++      return true;
++   const VkImageFormatListCreateInfo *list =
++      vk_find_struct_const(info->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
++   return list && info->pNext == list && !list->pNext &&
++          list->viewFormatCount == 2 &&
++          list->pViewFormats[0] == VK_FORMAT_R8G8B8A8_UNORM &&
++          list->pViewFormats[1] == VK_FORMAT_R32_UINT;
++}
++
+ template <chip CHIP>
+ VkResult
+ tu_image_init(struct tu_device *device, struct tu_image *image,
+@@ -620,6 +667,11 @@
+                       device->physical_device->info, pCreateInfo->samples,
+                       pCreateInfo->mipLevels, device->use_z24uint_s8uint))
+       ubwc_enabled = false;
++
++   image->citra_shadow = NULL;
++   image->citra_ubwc = ubwc_enabled && !force_linear_tile && !plane_layouts &&
++                       modifier == DRM_FORMAT_MOD_INVALID &&
++                       tu_citra_color_target(device, pCreateInfo);
+
+    /* Mutable images can be reinterpreted as any other compatible format.
+     * This is a problem with UBWC (compression for different formats is different),
+@@ -633,7 +685,7 @@
+     *   tiling is still possible
+     */
+    if ((pCreateInfo->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
+-       !vk_format_is_depth_or_stencil(image->vk.format)) {
++       !vk_format_is_depth_or_stencil(image->vk.format) && !image->citra_ubwc) {
+       const VkImageFormatListCreateInfo *fmt_list =
+          vk_find_struct_const(pCreateInfo->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
+       if (!tu6_mutable_format_list_ubwc_compatible(device->physical_device->info,
+@@ -855,6 +907,7 @@
+       image->total_size = MAX2(image->total_size, layout->size);
+    }
+
++   image->citra_ubwc &= image->layout[0].ubwc;
+    image->max_tile_w_constraint_fdm = ~0;
+    image->max_tile_h_constraint_fdm = ~0;
+
+@@ -1113,6 +1166,13 @@
+    return result;
+ }
+
++static void
++tu_free_citra_shadow(struct tu_device *device, struct tu_citra_shadow *shadow)
++{
++   tu_bo_finish(device, shadow->bo);
++   vk_free(&device->vk.alloc, shadow);
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ tu_DestroyImage(VkDevice _device,
+                 VkImage _image,
+@@ -1126,6 +1186,17 @@
+       return;
+
+    TU_RMV(image_destroy, device, image);
++
++   if (unlikely(image->citra_shadow)) {
++      mtx_lock(&device->mutex);
++      auto **p = &device->citra_shadows;
++      while (*p != image->citra_shadow)
++         p = &(*p)->next;
++      *p = image->citra_shadow->next;
++      p_atomic_dec(&device->citra_shadow_count);
++      mtx_unlock(&device->mutex);
++      tu_free_citra_shadow(device, image->citra_shadow);
++   }
+
+ #ifdef HAVE_PERFETTO
+    tu_perfetto_log_destroy_image(device, image);
+@@ -1576,6 +1647,56 @@
+    tu_get_image_subresource_layout(&image, pInfo->pSubresource, pLayout);
+ }
+
++static VkResult
++tu_ensure_citra_shadow(struct tu_device *device, struct tu_image *image)
++{
++   if (__atomic_load_n(&image->citra_shadow, __ATOMIC_ACQUIRE))
++      return VK_SUCCESS;
++
++   auto *shadow = static_cast<struct tu_citra_shadow *>(
++      vk_zalloc(&device->vk.alloc, sizeof(struct tu_citra_shadow), 8,
++                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT));
++   if (!shadow)
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   const struct fdl_image_params params = {
++      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
++      .nr_samples = 1,
++      .width0 = image->vk.extent.width,
++      .height0 = image->vk.extent.height,
++      .depth0 = 1, .mip_levels = 1, .array_size = 1,
++      .tile_mode = TILE6_LINEAR,
++   };
++   if (!fdl6_layout_image(&shadow->layout, &device->physical_device->dev_info,
++                          &params, NULL)) {
++      vk_free(&device->vk.alloc, shadow);
++      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++   }
++   VkResult result = tu_bo_init_new(device, NULL, &shadow->bo, shadow->layout.size,
++                                    TU_BO_ALLOC_INTERNAL_RESOURCE, "citra shadow");
++   if (result != VK_SUCCESS) {
++      vk_free(&device->vk.alloc, shadow);
++      return result;
++   }
++
++   /* Image views can be created concurrently. Share one backing across
++    * all alternate views and free it with the original image.
++    */
++   mtx_lock(&device->mutex);
++   if (!image->citra_shadow) {
++      shadow->image = image;
++      shadow->next = device->citra_shadows;
++      device->citra_shadows = shadow;
++      p_atomic_inc(&device->citra_shadow_count);
++      __atomic_store_n(&image->citra_shadow, shadow, __ATOMIC_RELEASE);
++      shadow = NULL;
++   }
++   mtx_unlock(&device->mutex);
++   if (shadow)
++      tu_free_citra_shadow(device, shadow);
++   return VK_SUCCESS;
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ tu_CreateImageView(VkDevice _device,
+                    const VkImageViewCreateInfo *pCreateInfo,
+@@ -1584,6 +1705,13 @@
+ {
+    VK_FROM_HANDLE(tu_device, device, _device);
+    struct tu_image_view *view;
++
++   VK_FROM_HANDLE(tu_image, image, pCreateInfo->image);
++   if (unlikely(tu_citra_alt_view(image, pCreateInfo->format))) {
++      VkResult result = tu_ensure_citra_shadow(device, image);
++      if (result != VK_SUCCESS)
++         return result;
++   }
+
+    view = static_cast<struct tu_image_view *>(vk_object_alloc(
+       &device->vk, pAllocator, sizeof(*view), VK_OBJECT_TYPE_IMAGE_VIEW));
+diff --git a/src/freedreno/vulkan/tu_image.h b/src/freedreno/vulkan/tu_image.h
+--- a/src/freedreno/vulkan/tu_image.h
++++ b/src/freedreno/vulkan/tu_image.h
+@@ -16,6 +16,17 @@
+ #include "tu_knl.h"
+
+ #define TU_MAX_PLANE_COUNT 3
++
++/* Citra uses a UINT reinterpretation of its RGBA8 surfaces for 3DS
++ * shadow maps. A722 cannot interpret RGBA8 UBWC metadata as R32_UINT.
++ * Create the linear backing only for images which request that view.
++ */
++struct tu_citra_shadow {
++   struct tu_image *image;
++   struct tu_citra_shadow *next;
++   struct tu_bo *bo;
++   struct fdl_layout layout;
++};
+
+ struct tu_image
+ {
+@@ -49,6 +60,8 @@
+     * appear on an image that reaches a render pass.
+     */
+    uint64_t id;
++   bool citra_ubwc;
++   struct tu_citra_shadow *citra_shadow;
+ };
+ VK_DEFINE_NONDISP_HANDLE_CASTS(tu_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
+

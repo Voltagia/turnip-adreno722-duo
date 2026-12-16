@@ -1,0 +1,80 @@
+From: Turnip Duo
+Subject: ir3: check for derefs, nonboolean phis and undef before full passes
+
+Test for a deref once after SSA and copy propagation. Elimination
+passes cannot introduce derefs. Check block phi prefixes before
+propagating boolean types and avoid a pair of instruction walks when
+there is no undefined source for the undef pass to replace.
+---
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -306,12 +306,26 @@
+    })
+
+ static bool
+-ir3_has_deref(nir_shader *s)
++ir3_has_instr_type(nir_shader *s, nir_instr_type type)
+ {
+    nir_foreach_function_impl(impl, s) {
+       nir_foreach_block(block, impl) {
+          nir_foreach_instr(instr, block) {
+-            if (instr->type == nir_instr_type_deref)
++            if (instr->type == type)
++               return true;
++         }
++      }
++   }
++   return false;
++}
++
++static bool
++ir3_has_wide_phi(nir_shader *s)
++{
++   nir_foreach_function_impl(impl, s) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_phi(phi, block) {
++            if (phi->def.bit_size != 1)
+                return true;
+          }
+       }
+@@ -339,15 +353,16 @@
+       progress |= OPT(s, nir_lower_phis_to_scalar, NULL, NULL);
+
+       progress |= OPT(s, nir_opt_copy_prop);
+-      progress |= OPT(s, nir_opt_deref);
++      /* After I/O and variable lowering there are often no derefs.
++       * DCE and CSE cannot introduce one. Test once per iteration.
++       */
++      const bool derefs = ir3_has_instr_type(s, nir_instr_type_deref);
++      if (derefs)
++         progress |= OPT(s, nir_opt_deref);
+       progress |= OPT(s, nir_opt_dce);
+       progress |= OPT(s, nir_opt_cse);
+
+-      /* After I/O and variable lowering there are often no derefs.
+-       * The three passes below only rewrite deref loads, stores or
+-       * copies. Check once per iteration, after SSA and DCE.
+-       */
+-      if (ir3_has_deref(s)) {
++      if (derefs) {
+          progress |= OPT(s, nir_opt_find_array_copies);
+          progress |= OPT(s, nir_opt_copy_prop_vars);
+          progress |= OPT(s, nir_opt_dead_write_vars);
+@@ -429,9 +444,14 @@
+       }
+       progress |= OPT(s, nir_opt_if, nir_opt_if_optimize_phi_true_false);
+       progress |= OPT(s, nir_opt_loop_unroll);
+-      progress |= OPT(s, nir_opt_phi_to_bool);
++      /* The bool pass only rewrites non-boolean phis. Check the phi
++       * prefixes before propagating types over every instruction.
++       */
++      if (ir3_has_wide_phi(s))
++         progress |= OPT(s, nir_opt_phi_to_bool);
+       progress |= OPT(s, nir_opt_remove_phis);
+-      progress |= OPT(s, nir_opt_undef);
++      if (ir3_has_instr_type(s, nir_instr_type_undef))
++         progress |= OPT(s, nir_opt_undef);
+       did_progress |= progress;
+    } while (progress);
+

@@ -1,0 +1,54 @@
+From: Turnip Duo
+Subject: nir: omit algebraic permutations with no new direction choices
+
+Remember the union of commutative choices seen across attempts.
+Once the next permutation is greater than this mask, every remaining
+permutation agrees with an already tested one at every decision on
+its path. No operand is reordered relative to the original search.
+---
+diff --git a/src/compiler/nir/nir_search.c b/src/compiler/nir/nir_search.c
+--- a/src/compiler/nir/nir_search.c
++++ b/src/compiler/nir/nir_search.c
+@@ -34,6 +34,7 @@
+ struct match_state {
+    unsigned fp_math_ctrl;
+    uint8_t comm_op_direction;
++   uint8_t comm_visited;
+    unsigned variables_seen;
+
+    /* Used for running the automaton on newly-constructed instructions. */
+@@ -361,11 +362,12 @@
+     * up its direction for the current search operation.  We'll use that value
+     * to possibly flip the sources for the match.
+     */
+-   unsigned comm_op_flip =
+-      (expr->comm_expr_idx >= 0 &&
+-       expr->comm_expr_idx < NIR_SEARCH_MAX_COMM_OPS)
+-         ? ((state->comm_op_direction >> expr->comm_expr_idx) & 1)
+-         : 0;
++   unsigned comm_op_flip = 0;
++   if ((unsigned)expr->comm_expr_idx < NIR_SEARCH_MAX_COMM_OPS) {
++      unsigned bit = 1u << expr->comm_expr_idx;
++      state->comm_visited |= bit;
++      comm_op_flip = !!(state->comm_op_direction & bit);
++   }
+
+    bool matched = true;
+    for (unsigned i = 0; i < nir_op_infos[instr->op].num_inputs; i++) {
+@@ -662,8 +664,15 @@
+    unsigned comm_expr_combinations =
+       1 << MIN2(search->comm_exprs, NIR_SEARCH_MAX_COMM_OPS);
+
++   /* Keep the same permutation order, but stop when every observed
++    * choice has already been tried. Any later permutation agrees on
++    * all visited bits with (comb & comm_visited), an earlier failed
++    * permutation, so it must follow exactly the same search path.
++    */
++   state.comm_visited = 0;
+    bool found = false;
+-   for (unsigned comb = 0; comb < comm_expr_combinations; comb++) {
++   for (unsigned comb = 0; comb < comm_expr_combinations &&
++                           comb <= state.comm_visited; comb++) {
+       /* The bitfield of directions is just the current iteration.  Hooray for
+        * binary.
+        */

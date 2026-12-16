@@ -1,0 +1,78 @@
+From: Turnip Duo
+Subject: ir3: prune detached DCE sources during the split mask pass
+
+Removal detaches nodes without freeing their SSA storage. Sweep surviving
+users before the next iteration, including false dependencies. Check the
+list node as well as UNUSED because some control instructions must stay.
+Clear marks in the existing initialization sweep.
+---
+diff --git a/src/freedreno/ir3/ir3_dce.c b/src/freedreno/ir3/ir3_dce.c
+--- a/src/freedreno/ir3/ir3_dce.c
++++ b/src/freedreno/ir3/ir3_dce.c
+@@ -86,12 +86,6 @@
+                src->dsts[0]->wrmask &= ~(1 << instr->split.off);
+             }
+          }
+-
+-         /* prune false-deps, etc: */
+-         foreach_ssa_use (use, instr)
+-            foreach_ssa_srcp_n (srcp, n, use)
+-               if (*srcp == instr)
+-                  *srcp = NULL;
+
+          ir3_instr_remove(instr);
+          progress = true;
+@@ -141,13 +135,12 @@
+    unsigned i;
+    bool progress = false;
+
+-   ir3_clear_mark(ir);
+-
+    /* initially mark everything as unused, we'll clear the flag as we
+     * visit the instructions:
+     */
+    foreach_block (block, &ir->block_list) {
+       foreach_instr (instr, &block->instr_list) {
++         instr->flags &= ~IR3_INSTR_MARK;
+          if (instr->opc == OPC_META_INPUT) {
+             /* Without GS header geometry shader is never invoked. */
+             if (instr->input.sysval == SYSTEM_VALUE_GS_HEADER_IR3)
+@@ -199,6 +192,20 @@
+     */
+    foreach_block (block, &ir->block_list) {
+       foreach_instr (instr, &block->instr_list) {
++         /* Removing an instruction detaches its node but does not free
++          * it. Prune references to those instructions before the next
++          * mark phase. This includes false dependencies and avoids
++          * building a reverse use set for every value on every call.
++          * Some special instructions survive with UNUSED set.
++          */
++         if (progress) {
++            foreach_ssa_srcp (src, instr) {
++               if (*src && ((*src)->flags & IR3_INSTR_UNUSED) &&
++                   list_is_empty(&(*src)->node))
++                  *src = NULL;
++            }
++         }
++
+          if (instr->opc != OPC_META_SPLIT)
+             continue;
+
+@@ -233,17 +240,12 @@
+ bool
+ ir3_dce(struct ir3 *ir, struct ir3_shader_variant *so)
+ {
+-   void *mem_ctx = ralloc_context(NULL);
+    bool progress, made_progress = false;
+-
+-   ir3_find_ssa_uses(ir, mem_ctx, true);
+
+    do {
+       progress = find_and_remove_unused(ir, so);
+       made_progress |= progress;
+    } while (progress);
+
+-   ralloc_free(mem_ctx);
+-
+    return made_progress;
+ }

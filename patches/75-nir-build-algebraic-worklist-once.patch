@@ -1,0 +1,85 @@
+From: Turnip Duo
+Subject: nir: collect candidate transforms in the automaton pass
+
+Collect matching ALU candidates while computing each initial state
+in definition order. Visit them in reverse as before. After a
+replacement, the existing worklist still propagates changes and
+checks newly eligible instructions in FIFO order. Avoid allocating
+range analysis state when no transform is possible.
+---
+diff --git a/src/compiler/nir/nir_search.c b/src/compiler/nir/nir_search.c
+--- a/src/compiler/nir/nir_search.c
++++ b/src/compiler/nir/nir_search.c
+@@ -867,6 +867,31 @@
+    }
+    memset(states.data, 0, states.size);
+
++   /* The automaton runs in definition order. Collect work at the same
++    * time, then pop in reverse to preserve the original matching order.
++    * A state without a transform cannot match. A later change of state
++    * queues its users in nir_algebraic_update_automaton as usual.
++    */
++   struct util_dynarray initial = { 0 };
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         instr->pass_flags = 0;
++         nir_algebraic_automaton(instr, &states, table->pass_op_table);
++         if (instr->type != nir_instr_type_alu)
++            continue;
++         unsigned index = nir_instr_as_alu(instr)->def.index;
++         uint16_t x = *util_dynarray_element(&states, uint16_t, index);
++         unsigned offset = table->transform_offsets[x];
++         if (table->transforms[offset].condition_flag_offset != UINT16_MAX)
++            util_dynarray_append(&initial, instr);
++      }
++   }
++
++   if (!initial.size) {
++      util_dynarray_fini(&states);
++      return nir_no_progress(impl);
++   }
++
+    nir_fp_analysis_state range_ht = nir_create_fp_analysis_state(impl);
+
+    struct hash_table numlsb_ht;
+@@ -882,30 +907,12 @@
+    nir_instr_worklist worklist;
+    nir_instr_worklist_init(&worklist);
+
+-   /* Walk top-to-bottom setting up the automaton state. */
+-   nir_foreach_block(block, impl) {
+-      nir_foreach_instr(instr, block) {
+-         nir_algebraic_automaton(instr, &states, table->pass_op_table);
+-      }
+-   }
+-
+-   /* Put our instrs in the worklist such that we're popping the last instr
+-    * first.  This will encourage us to match the biggest source patterns when
+-    * possible.
+-    */
+-   nir_foreach_block_reverse(block, impl) {
+-      nir_foreach_instr_reverse(instr, block) {
+-         instr->pass_flags = 0;
+-         if (instr->type == nir_instr_type_alu)
+-            nir_instr_worklist_push_tail(&worklist, instr);
+-      }
+-   }
+-
+    struct exec_list dead_instrs;
+    exec_list_make_empty(&dead_instrs);
+
+    nir_instr *instr;
+-   while ((instr = nir_instr_worklist_pop_head(&worklist))) {
++   while ((instr = initial.size ? util_dynarray_pop(&initial, nir_instr *)
++                                : nir_instr_worklist_pop_head(&worklist))) {
+       /* The worklist can have an instr pushed to it multiple times if it was
+        * the src of multiple instrs that also got optimized, so make sure that
+        * we don't try to re-optimize an instr we already handled.
+@@ -920,6 +927,7 @@
+
+    nir_instr_free_list(&dead_instrs);
+
++   util_dynarray_fini(&initial);
+    nir_instr_worklist_fini(&worklist);
+    _mesa_hash_table_fini(&numlsb_ht, NULL);
+    nir_free_fp_analysis_state(&range_ht);

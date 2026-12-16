@@ -1,0 +1,55 @@
+From: Turnip Duo
+Subject: ir3/a722: upload only the vec4s covered by vertex UBO reads
+
+Keep the ldc.k upload path without rounding reads up to a CP load unit
+on A722. This prevents UCHE BR_SP read faults in the open world outside
+Oman Au while retaining early preambles and descriptor prefetch. Other
+stages, global loads and uploads via the command processor keep their
+existing alignment.
+---
+diff --git a/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c b/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c
+--- a/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c
++++ b/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c
+@@ -546,6 +546,24 @@
+              : compiler->const_upload_unit;
+ }
+
++/* On A722 a vertex ldc.k can fault when the 64-byte upload rounding
++ * crosses the bound UBO range (e.g. 32-byte and 480-byte descriptors in
++ * nxnative). The preamble copies vec4s, not CP_LOAD_STATE blocks. Use
++ * that granularity for both the upload plan and the replacement loads.
++ * The binning VS must use the same plan as the full VS.
++ */
++static uint32_t
++ubo_align_vec4(const struct ir3_shader_variant *v)
++{
++   struct ir3_compiler *compiler = v->compiler;
++   if (v->type == MESA_SHADER_VERTEX &&
++       compiler->options.push_ubo_with_preamble &&
++       (uint32_t)compiler->dev_id->chip_id == 0x43020100)
++      return 1;
++
++   return const_align_vec4(compiler);
++}
++
+ /* Lowering to ldg to ldg.k + const uses the same infrastructure as lowering UBO
+  * loads, but must be done separately because the analysis and transform must be
+  * done in the same pass and we cannot reuse the main variant analysis for the
+@@ -643,7 +661,7 @@
+                               ptrs_vec4, 1);
+    }
+
+-   uint32_t align_vec4 = const_align_vec4(compiler);
++   uint32_t align_vec4 = ubo_align_vec4(v);
+
+    /* Limit our uploads to the amount of constant buffer space available in
+     * the hardware, minus what the shader compiler may need for various
+@@ -695,7 +713,7 @@
+    const struct ir3_const_state *const_state = ir3_const_state(v);
+    const struct ir3_ubo_analysis_state *state = &const_state->ubo_state;
+
+-   uint32_t align_vec4 = const_align_vec4(compiler);
++   uint32_t align_vec4 = ubo_align_vec4(v);
+
+    int num_ubos = 0;
+    bool progress = false;

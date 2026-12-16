@@ -1,0 +1,154 @@
+From: Turnip Duo
+Subject: tu/a722: track alpha changes with one mask per snapshot
+
+Let one lane publish the first changed cell. Other lanes only
+contribute if they changed a different cell in the same wave.
+Test the mask in the command processor, scissoring blits to the
+intersection of touched cells and the requested copy. Only a
+confirmed intermediate copy can shrink. Saturate the last column
+and row to cover any larger target.
+---
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -3475,36 +3475,36 @@
+
+ template <chip CHIP>
+ static void
+-tu_run_feedback_blit(struct tu_cmd_buffer *cmd, uint64_t bounds)
++tu_run_feedback_blit(struct tu_cmd_buffer *cmd, uint64_t bounds, const VkImageCopy2 *info)
+ {
+    auto *cs = &cmd->cs;
+    tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_CLEAN);
+    tu_cs_emit_wfi(cs);
+    tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+-   /* The shader stores X and Y independently. Y already occupies bits
+-    * 16..29. Sum the non-overlapping fields into the two A2D registers.
+-    */
+-   for (unsigned i = 0; i < 2; i++) {
+-      tu_cs_emit_pkt7(cs, CP_MEM_TO_MEM, 7);
+-      tu_cs_emit(cs, 0);
+-      tu_cs_emit_qw(cs, bounds + 16 + 4 * i);
+-      tu_cs_emit_qw(cs, bounds + 4 * i);
+-      tu_cs_emit_qw(cs, bounds + 8 + 4 * i);
+-   }
+-   tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
++   const auto reg = tu_scratch_reg<CHIP>(0);
++   cs->mem_to_reg(reg, bounds, { .cnt = 1 });
+    tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+
+-   /* Skip the blit on an empty box (xmin is still 0x3fff). */
+-   tu_cs_reserve(cs, 64);
+-   tu_cs_emit_pkt7(cs, CP_COND_EXEC, 6);
+-   tu_cs_emit_qw(cs, bounds + 24);
+-   tu_cs_emit_qw(cs, bounds);
+-   tu_cs_emit(cs, 0x3ffe);
+-   uint32_t *count = cs->cur;
+-   tu_cs_emit(cs, 0);
+-   cs->mem_to_reg(GRAS_A2D_SCISSOR_TL(CHIP), bounds + 16, { .cnt = 2 });
+-   r2d_run(cmd, cs);
+-   *count = cs->cur - count - 1;
++   const unsigned x0 = info->dstOffset.x, y0 = info->dstOffset.y;
++   const unsigned x1 = x0 + info->extent.width, y1 = y0 + info->extent.height;
++   for (unsigned j = MIN2(y0 >> 9, 7u); j <= MIN2((y1 - 1) >> 9, 7u); j++) {
++      for (unsigned i = MIN2(x0 >> 9, 3u); i <= MIN2((x1 - 1) >> 9, 3u); i++) {
++         const unsigned l = MAX2(i << 9, x0);
++         const unsigned t = MAX2(j << 9, y0);
++         const unsigned r = i == 3 ? x1 : MIN2(x1, (i + 1) << 9);
++         const unsigned b = j == 7 ? y1 : MIN2(y1, (j + 1) << 9);
++         tu_cs_emit_pkt7(cs, CP_REG_TEST, 1);
++         tu_cs_emit(cs, A6XX_CP_REG_TEST_0_REG(reg.reg) |
++                        A6XX_CP_REG_TEST_0_BIT(j * 4 + i) |
++                        A6XX_CP_REG_TEST_0_SKIP_WAIT_FOR_ME);
++         tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(PRED_TEST));
++         tu_cs_emit_regs(cs,
++                         GRAS_A2D_SCISSOR_TL(CHIP, .x = l, .y = t,),
++                         GRAS_A2D_SCISSOR_BR(CHIP, .x = r - 1, .y = b - 1,));
++         r2d_run(cmd, cs);
++         tu_cond_exec_end(cs);
++      }
++   }
+ }
+
+ template <chip CHIP>
+@@ -3734,7 +3734,7 @@
+          ops->src(cmd, cs, &src, i, VK_FILTER_NEAREST, dst_format);
+          ops->dst(cs, &dst, i, src_format);
+          if (bounds)
+-            tu_run_feedback_blit<CHIP>(cmd, bounds);
++            tu_run_feedback_blit<CHIP>(cmd, bounds, info);
+          else
+             ops->run(cmd, cs);
+       }
+@@ -3799,10 +3799,7 @@
+           fb.rect.extent.width == rect.extent.width &&
+           fb.rect.extent.height == rect.extent.height) {
+          if (fb.pending) {
+-            fb.pending[0] = 0x3fff;
+-            fb.pending[1] = 0;
+-            fb.pending[2] = 0x3fff0000;
+-            fb.pending[3] = 0;
++            fb.pending[0] = 0;
+          }
+          bounds = fb.bounds;
+          pending = fb.map;
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -9393,11 +9393,7 @@
+    /* Default to the requested rectangle. Only a later overwrite of the
+     * same rectangle can commit the reduced bounds for this copy.
+     */
+-   mem.map[0] = fb.rect.offset.x;
+-   mem.map[1] = fb.rect.offset.x + fb.rect.extent.width - 1;
+-   mem.map[2] = (uint32_t)fb.rect.offset.y << 16;
+-   mem.map[3] = (fb.rect.offset.y + fb.rect.extent.height - 1) << 16;
+-   mem.map[6] = 1;
++   mem.map[0] = ~0u;
+    fb.map = mem.map;
+    fb.bounds = mem.iova;
+ }
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -3600,27 +3600,27 @@
+          return false;
+    }
+
+-   /* Update one bounding box per wave. Keep the existing alpha expression,
+-    * including both blend factors, and skip pixels whose value is unchanged.
++   /* One bit for each 512 x 512 cell. The final row and column
++    * also cover larger targets. Most waves fit inside one cell. Let
++    * one lane mark the first active cell and include the remaining
++    * lanes only if they changed a different cell.
+     */
+    nir_builder b = nir_builder_at(nir_after_instr(nir_def_instr(alpha.def)));
+    nir_def *bounds = nir_load_feedback_bounds_ir3(&b, 32);
+    nir_def *addr = nir_pack_64_2x32(&b, bounds);
+    nir_def *xy = fetch->src[c].src.ssa;
+-   nir_def *x = nir_channel(&b, xy, 0);
+-   nir_def *y = nir_ishl_imm(&b, nir_channel(&b, xy, 1), 16);
+    nir_def *changed = nir_fneu(&b, nir_channel(&b, &fetch->def, 3), alpha.def);
+    changed = nir_iand(&b, changed, nir_ine_imm(&b, addr, 0));
+    nir_push_if(&b, nir_iand(&b, changed, nir_inot(&b, nir_is_helper_invocation(&b, 1))));
+-   nir_def *x0 = nir_reduce(&b, x, .reduction_op = nir_op_umin);
+-   nir_def *x1 = nir_reduce(&b, x, .reduction_op = nir_op_umax);
+-   nir_def *y0 = nir_reduce(&b, y, .reduction_op = nir_op_umin);
+-   nir_def *y1 = nir_reduce(&b, y, .reduction_op = nir_op_umax);
+-   nir_push_if(&b, nir_elect(&b, 1));
+-   nir_global_atomic(&b, 32, addr, x0, .atomic_op = nir_atomic_op_umin);
+-   nir_global_atomic(&b, 32, nir_iadd_imm(&b, addr, 4), x1, .atomic_op = nir_atomic_op_umax);
+-   nir_global_atomic(&b, 32, nir_iadd_imm(&b, addr, 8), y0, .atomic_op = nir_atomic_op_umin);
+-   nir_global_atomic(&b, 32, nir_iadd_imm(&b, addr, 12), y1, .atomic_op = nir_atomic_op_umax);
++   nir_def *x = nir_umin(&b, nir_ushr_imm(&b, nir_channel(&b, xy, 0), 9), nir_imm_int(&b, 3));
++   nir_def *y = nir_umin(&b, nir_ushr_imm(&b, nir_channel(&b, xy, 1), 9), nir_imm_int(&b, 7));
++   nir_def *index = nir_ior(&b, x, nir_ishl_imm(&b, y, 2));
++   nir_def *bits = nir_ishl(&b, nir_imm_int(&b, 1), index);
++   nir_def *first = nir_read_first_invocation(&b, bits);
++   nir_def *crossing = nir_ine(&b, bits, first);
++   nir_push_if(&b, nir_ior(&b, nir_elect(&b, 1), crossing));
++   nir_global_atomic(&b, 32, addr, nir_ior(&b, bits, first),
++                     .atomic_op = nir_atomic_op_ior);
+    nir_pop_if(&b, NULL);
+    nir_pop_if(&b, NULL);
+    nir_progress(true, impl, nir_metadata_none);

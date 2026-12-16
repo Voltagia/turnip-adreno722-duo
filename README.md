@@ -1,45 +1,182 @@
-# Turnip Vulkan Driver for Retroid Pocket Duo (Adreno 722)
+# Turnip Duo v14.8
 
-Experimental Mesa Freedreno (Turnip) Vulkan driver fork tuned for the **Retroid Pocket Duo (Qualcomm Adreno 722, Android 16)**, building on upstream Mesa and earlier work by `vauzi`, `WinNative-Emu`, and `sherft2607`.
+**Vulkan driver for the Retroid Pocket Duo · Adreno 722 · Android 16**
 
-> **AI Collaboration & Experimental Notice:** Maintained by `chendo24`. Patches 20–61 (excluding Patch 56, inherited from `sherft2607/turnip-adreno722-duo`), builds, and hardware tests were created with **Gemini Neon**; 7 rounds of independent code/binary auditing and the 5-round on-device benchmark re-check were performed by **Claude Mythos 5.2**. Unofficial experimental build — do **not** report issues from this fork to upstream Mesa.
+[**Download Turnip-Duo-v14.8.zip**](https://github.com/chendo24/turnip-adreno722-duo/releases/download/14.8/Turnip-Duo-v14.8.zip) · [Release notes](release_notes/14.8.md) · [Game tests](#game-tests) · [Benchmarks](#benchmarks) · [Known limits](#known-limits) · [Build from source](#technical-reference)
 
-**Quick Links:** [Download & Install](#download--install) · [What This Driver Does](#what-this-driver-does--whats-new-in-v147) · [Benchmarks](#benchmarks-synthetic-retroid-pocket-duo) · [Sky-High Sundae Fix](#visual-fix-mario-kart-8-deluxe--sky-high-sundae) · [Recommended Settings](#recommended-retroid-pocket-duo-settings) · [Technical Details](#technical-reference) · [Credits](#credits--licenses)
-
----
+Turnip Duo is an unofficial build of Mesa’s open-source Vulkan driver for the Adreno 722. Version 14.8 targets three things players can see on the Duo — smoother 3DS scenes in Azahar, shorter waits for Switch shaders and correct water and depth rendering in *Breath of the Wild*.
 
 ## Download & Install
 
-* **Latest Release:** [**Turnip Duo v14.7 (`Turnip-Duo-v14.7.zip`)**](https://github.com/chendo24/turnip-adreno722-duo/releases/tag/14.7) — Mesa `27.0.0-devel` (`dbfb907dbf0d`), **Vulkan `1.4.370`**, Android 16 (`16 KB` aligned, `minApi 30`), Full LTO + on-device PGO, `libzstd` disk shader cache
-* **Full Release Notes:** [release_notes/14.7.md](release_notes/14.7.md)
+1. Download the [14.8 driver ZIP](https://github.com/chendo24/turnip-adreno722-duo/releases/download/14.8/Turnip-Duo-v14.8.zip). Leave it zipped.
+2. Open the GPU driver manager in an emulator with AdrenoTools support. Import the file and select **Turnip Duo v14.8**. Check any per-game driver selection.
+3. Restart the game. The first launch may need to prepare shaders. Your saves and existing shader caches can stay in place.
 
-1. Download **`Turnip-Duo-v14.7.zip`** from [Releases](https://github.com/chendo24/turnip-adreno722-duo/releases/tag/14.7).
-2. Open your emulator (**Peanuts Native**, **Eden**, **Citron**, **Kenji-NX**, **Azahar**, **Cemu**).
-3. Import the `.zip` in the GPU Driver Manager and select **Turnip Duo v14.7**.
+No root access or custom driver properties are needed. To roll back, select your old driver or install [Turnip Duo v14.7](https://github.com/chendo24/turnip-adreno722-duo/releases/tag/14.7) and restart the game.
 
----
+| Build | Details |
+| --- | --- |
+| Driver | Mesa 27.0.0-devel · Vulkan 1.4.370 · arm64-v8a |
+| Package | AdrenoTools · Android API 30 minimum · 16 KB aligned · tested on Android 16 |
+| ZIP SHA-256 | `4f7fe2b68b03395895408098f97a566e7b309498ce3f0a2ebc7d1b6b27e3d6a2` |
 
-## What This Driver Does & What's New in v14.7
+## What changed since 14.7
 
-Turnip Duo focuses on the specific bottlenecks and quirks of the **Adreno 722 (`1 MiB` GMEM, Android 16, dual screen)**:
+- **Azahar and Azahar RF** — The GPU tracks which alpha values changed between framebuffer copies. Compatible copies touch smaller regions, and more render targets can stay compressed. In the 3D prologue of *Professor Layton and the Miracle Mask*, standard Azahar rose from **7–8 to 29–30 fps** at 3× resolution.
+- **Breath of the Wild** — Vertex uniform uploads stay within the vectors requested by the shader. We recorded **zero new GPU read faults** around the pond at Oman Au on 14.8, down from more than 200 per pass on 14.7. A separate change keeps the foreground of the shrine elevator visible after the loading screen.
+- **Shader preparation** — The driver reuses matching shader stages across pipelines. Peanuts Native can prepare more shaders in parallel before the first frame. Preparing the same shaders across five games took **61.2% less time**. Azahar can share large vertex programs across different lighting effects.
+- **Rendering fixes** — Depth culling accounts for later stencil writes and fragment shaders that read attachments. Compatible sRGB and UNORM copies preserve the encoded color values. A compiler fix keeps values used only in shader branches.
 
-* **Responsive second screen & Android UI *(fixed in v14.7)*:** Reverted a `v12.0`–`v14.6` GPU priority regression (`TU_KGSL_PRIORITY=2` → `-1`), restoring normal Vulkan queue priorities (`LOW`/`MEDIUM`/`HIGH`) so overlays and second-screen menus no longer freeze under heavy GPU load (`0.2 FPS` → `25.8–93.4 FPS` in contention tests).
-* **Smarter Adreno 722 (`1 MiB` GMEM) autotuning *(improved in v14.7)*:** Picks `GMEM` (tiled) vs `SYSMEM` (direct) per render pass with zero mode oscillation (`0/200` switches across all 60 sweep points), eliminates 1080p frame-pacing spikes (`p95 -63.8%`), removes the `64`/`128` tile cutoffs (`-69.5%` on 1440p MRT4, `-50.8%` on 4K MRT1), and fixes low-fill 1440p geometry passes.
-* **Lower CPU & shader-compile overhead:** Fast Vulkan draw/push-descriptor/pipeline dedup paths, 2 MiB SMMU superpages + IO-coherent LLC flags, on-device PGO + Full LTO, and an Android `libzstd` disk shader cache enabled by default.
-* **Emulator & Android 16 compatibility *(hardened in v14.7)*:** Android 16 `IMapper5` gralloc with bounds checks, bit-exact `NV12` / `NV21` / `P010` video/overlay formats, UBWC swapchain hygiene, bounded deferred release-fence waits, per-draw stencil LRZ (3DS), Switch-emulator driconf scoping (`Eden`/`yuzu`/`Peanuts Native`), and the *Mario Kart 8 Deluxe* Sky-High Sundae far-plane fix (`S4` PASS).
-* **Stability & safety fixes *(new in v14.7)*:** Fixed A7xx preemption (`BIN_PREAMBLE` BV overwrite + cross-context `0x88f0` / `0x88db` resets — `28,098` live hardware preemptions in a 52-second soak with `0` faults), zero-initialized GPU BO recycling (`C1`), shader cache key UUID (`C2`) + race-free cache wipes, and a C++ strict-aliasing bug in `tu6_emit_vpc` verified via a mandatory dual-build parity guard (`67/67` binary checks, `34/34` hardware correctness checks, bit-identical reproducible builds).
+The driver now waits for a coverage measurement before assuming a pass draws very few pixels. A change in the number of vertices can update the cost of tiling without discarding the measured coverage.
 
-> **Known limits & experimental status:**
-> * **Live gameplay (*Breath of the Wild*):** On an earlier `v14.7` candidate (`26f5f314`), *Mario Kart 8 Deluxe* (Sky-High Sundae) and *Link's Awakening* ran without issues, while *Breath of the Wild* hung once (with kernel page-fault lines; root cause not determined). On the final `15d33111` binary, preventive preemption/chunk hardening was added and all synthetic/silicon/soak gates passed with zero faults, but a multi-start live *Breath of the Wild* comparison against `v14.6` has not yet been completed (published by owner decision as an experimental build).
-> * **Autotuner & CPU trade-offs:** Indirect draws are not yet counted in the autotuner's vertex term, and first frames / `>25%` vertex-count shifts can momentarily trigger resets (tracked for a future release). Pure CPU command recording is ~`2–6%` slower than `v14.6` in six synthetic rows due to the added correctness guards; GPU totals stay within ~`1.5%`.
+The second-screen priority fix and Sky-High Sundae skybox correction from previous releases are included. See the [patch index](patches/README.md) for the individual changes.
 
----
+## Game tests
 
-## Benchmarks (Synthetic, Retroid Pocket Duo)
+### Switch shader preparation
 
-### 1. Second-Screen / UI Responsiveness Under ~99% GPU Load (G7 Contention, 5 Rounds)
+**207.7 s → 80.6 s across five games.** The same set of shaders took **127.1 seconds less** to prepare on 14.8. The size of the gain depends on the game and how much work is already cached.
 
-Higher UI FPS = smoother second-screen menu and Android UI while a heavy game saturates the GPU.
+| Peanuts Native 0.2.1 | Pipeline keys | 14.7 | 14.8 | Time saved |
+| --- | ---: | ---: | ---: | ---: |
+| Mario Kart 8 Deluxe | 7,290 | 77.8 s | 27.4 s | 50.4 s (65%) |
+| Breath of the Wild | 1,262 | 32.2 s | 13.3 s | 18.9 s (59%) |
+| Link’s Awakening | 454 | 20.7 s | 6.8 s | 13.9 s (67%) |
+| Super Mario Odyssey | 2,122 | 46.5 s | 19.9 s | 26.6 s (57%) |
+| Super Mario Bros. Wonder | 849 | 30.5 s | 13.2 s | 17.3 s (57%) |
+| **Five games** | **11,977** | **207.7 s** | **80.6 s** | **127.1 s (61.2%)** |
+
+Each row adds the two preparation phases reported by Peanuts Native. A full launch also includes loading the game. With a populated cache the emulator may have much less to do.
+
+<details>
+<summary>How the shader comparison was run</summary>
+
+One run per game and driver on the same Duo. Each run started with an empty driver pipeline cache, the Mesa disk cache disabled and the same two history files for that game. The emulator used four workers with Background pipelines enabled. The histories contained 11,977 pipeline keys and 3,347 shader programs. Each driver built 11,946 pipelines and skipped the same 31 stale Mario Kart entries. A separate cache name isolated the stock 14.7 library where needed. The library bytes were verified against the published ZIP.
+
+[Per-phase times, counts and input hashes](benchmarks/14.8-shaders.csv)
+
+</details>
+
+### Professor Layton on 3DS
+
+Standard Azahar went from **7–8 fps at 25–27% game speed** on 14.7 to **29–30 fps at 99–100%** on 14.8. Both runs used the same saved scene. Azahar RF also reached 29–30 fps with 14.8. These readings come from the overlay with the normal speed limit enabled. VSync was off in standard Azahar and on in RF for these capped runs.
+
+| Prologue in Professor Layton and the Miracle Mask | 14.7 uncapped | 14.8 uncapped | Throughput |
+| --- | ---: | ---: | ---: |
+| Azahar 2127.1.1 | 7.45 fps | 47.81 fps | 6.42× |
+| Azahar RF 333d9c782 | 61.24 fps | 127.78 fps | 2.09× |
+
+For the uncapped comparison above, we timed the same 690 game frames at 3× internal resolution. Both apps used a 1920 × 1080 upper surface, a 1600 × 960 game image with integer scaling and a 1280 × 960 lower surface. Hardware shaders, duplicate-frame skipping and VSync were off. Values above 30 fps measure available processing speed. The game normally targets 30 fps. RF remains faster in this scene. Its bundled v53 driver reached 60.88 fps in the same uncapped test. [Timing data](benchmarks/14.8-layton.csv)
+
+### Switch gameplay
+
+| Game | Route | 14.7 | 14.8 | Runs per build |
+| --- | --- | ---: | ---: | ---: |
+| Link’s Awakening | Mabe Village | 57.3 fps | 57.3 fps | 2 |
+| Super Mario Odyssey | Cascade Kingdom | 59.9 fps | 60.0 fps | 2 |
+| Super Mario Bros. Wonder | Welcome to the Flower Kingdom | 60.0 fps | 60.0 fps | 2 |
+| Mario Kart 8 Deluxe | Sky-High Sundae | 59.9 fps | 59.9 fps | 1 |
+
+Across these routes the average frame rate changed little. The biggest gains in the Switch tests came before gameplay, while preparing shaders. The table uses existing pipeline histories and the same route sections with video capture off. [Individual runs, frame times and drops](benchmarks/14.8-gameplay.csv) give the average of each run’s five-second fps reports. Frame-time and drop figures use only complete presentation intervals within the route. The p95 column averages the reported 95th percentiles. The emulator reported Android thermal status 3 for both drivers across these gameplay samples. The CSV includes the sampled GPU clocks and load.
+
+In the recorded Sky-High Sundae transition with track history, both versions showed the ice cream cone as soon as the track appeared. Neither skipped a draw during that transition. Later in the race Peanuts Native reported 9 dropped frames out of 1,500 on 14.8 and 0 out of 1,500 on 14.7. The 14.8 run requested three more pipelines and skipped 18 draws while waiting. A single race per driver gives too little data to establish a consistent difference.
+
+### Breath of the Wild
+
+At the Oman Au pond, the water stayed visible throughout a 31-second walk and swim on 14.8. The GPU reported **zero new read faults**. The counters rose by 212 and 210 between the first and last samples on two shorter 14.7 passes. The elevator’s front panel disappeared briefly on 14.7. It stayed visible in two indoor reloads and one descent from the entrance on 14.8. A separate 25-second run without video capture averaged 30.0 fps near the water, with no drops in the 600 frames covered by complete presentation reports.
+
+<details>
+<summary>GPU page faults during the pond test</summary>
+
+| Driver | Time between samples | New read faults between samples | New read faults across the entire capture |
+| --- | ---: | ---: | ---: |
+| 14.7, pass 1 | 15.5 s | 212 | 213 |
+| 14.7, pass 2 | 12.4 s | 210 | 230 |
+| 14.8 | 30.4 s | 0 | 0 |
+
+These are changes in the KGSL counters for the Peanuts game process. The entire capture includes the time immediately before the first sample and after the last. The two versions were tested on the same route for different lengths of time.
+
+</details>
+
+## Known limits
+
+- **Mario Kart 8 Deluxe** — With Background pipelines on in Peanuts Native 0.2.1, the title demo or a new track can briefly show incomplete scenery. On Sky-High Sundae, median preparation fell from 7.4 to 4.2 s, and the large ice cream cone appeared 0.18 s after the fade instead of 0.40 s. The first texture-heavy frame took **423 ms on 14.8 vs 351 ms on 14.7** (three first visits per version). The game still skipped draws while waiting for shaders. The earlier skybox fix addresses a separate depth issue. [Three first visits per driver](benchmarks/14.8-sky-high.csv)
+- **Luigi’s Mansion 2** — With hardware shaders off at 3×, walking outside Gloomy Manor remained slow. Standard Azahar ran at a median of 6 fps and 11% game speed. Azahar RF reached 14 fps and 23% through the game menu. Loading a temporary RF save state froze the scene on both 14.8 and RF’s bundled v53. We excluded the frozen runs from speed comparisons.
+- **Scope** — These results cover specific scenes on one Android 16 Duo. Other games, devices and emulator versions can behave differently. If you contact the maintainer, include the game, emulator version and steps to reproduce. Please keep reports about this unofficial build out of upstream Mesa.
+
+## Benchmarks
+
+These are **Vulkan microbenchmarks** on one Retroid Pocket Duo. Both drivers ran the same test executables from the earlier README comparison. The table shows the median of five alternating runs per driver, with the screen off. The order reverses each round. The main suite uses `taskset 80` and the original frame counts. The game tests above time actual emulators.
+
+A positive change means more fps or more time spent, depending on the unit. Small changes can fall within the run-to-run spread. [All five rounds and medians](benchmarks/14.8-vs-14.7.csv) include slower results too.
+
+### Second-screen responsiveness
+
+G7 simulates the second screen by running a UI workload on the system driver alongside a heavy Vulkan workload on Turnip. Higher UI fps is better. The 120 Hz test uses high queue priority and the 60 Hz test uses medium priority. The measurements describe what the UI can render under contention. Actual output can fall well below the requested refresh rate.
+
+| G7 contention | 14.7 UI fps | 14.8 UI fps | Change | GPU busy on 14.8 |
+| --- | ---: | ---: | ---: | ---: |
+| Full saturation · 120 Hz | 93.4 | 93.5 | +0.1% | 98.7% |
+| Full saturation · 60 Hz | 11.7 | 11.6 | -0.9% | 99.0% |
+| Game-like load · 120 Hz | 51.9 | 51.8 | -0.2% | 98.8% |
+| Game-like load · 60 Hz | 27.3 | 28.3 | +3.7% | 98.8% |
+
+At full saturation with a 120 Hz target, the median UI submission took 10.70 ms on both drivers. See [UI timings per run](benchmarks/14.8-second-screen.csv) for p50, p90, p99 and the share of submissions that exceeded the frame budget. These times cover queue submission and waiting for the fence. They exclude input and display latency. The harness leaves percentiles blank for a run with fewer than 20 samples.
+
+### Same workloads as 14.7
+
+| Workload | Unit | 14.7 | 14.8 | Change |
+| --- | ---: | ---: | ---: | ---: |
+| Switch 1080p docked (SW3) | fps ↑ | 102.2 | 101.8 | -0.4% |
+| Switch 3K draws (SW2) | fps ↑ | 142.9 | 142.5 | -0.3% |
+| Cold shader compilation (T1) | ms ↓ | 120.360 | 74.054 | -38.5% |
+| 4K draws, CPU (T3) | ms ↓ | 0.628 | 0.672 | +7.0% |
+| 64 MiB SMMU/LLC (T5) | ms ↓ | 43.613 | 43.621 | 0.0% |
+| Peanuts MK8D frame (PN1) | ms ↓ | 71.079 | 70.957 | -0.2% |
+| Peanuts encode, CPU (PN2) | ms ↓ | 1.617 | 1.640 | +1.4% |
+| 3DS dual screen at 4× (N3DS2) | fps ↑ | 28.3 | 28.4 | +0.4% |
+| 3DS 2K batches (N3DS3) | fps ↑ | 223.2 | 221.8 | -0.6% |
+| MSAA 4× 1080p (MD1) | fps ↑ | 526.2 | 521.9 | -0.8% |
+| Deferred 1080p (MD2) | fps ↑ | 480.3 | 480.7 | +0.1% |
+| Four-thread recording (AF2) | fps ↑ | 504.5 | 502.0 | -0.5% |
+| BOTW recording, CPU (BOTW D) | ms ↓ | 0.608 | 0.597 | -1.8% |
+
+**Cold shader compilation took 38.5% less time.** T1 finished faster in all five pairs. The 4,000-draw CPU test went the other way in every pair, from 0.628 to 0.672 ms (+0.044 ms, 7.0%). BOTW command recording took 1.8% less CPU time. All seven throughput medians changed by less than 1%. SW2 varied considerably from run to run. The five 14.7 results ranged from 136.8 to 162.0 fps and the 14.8 results from 132.5 to 152.8 fps.
+
+The 14.7 column is a fresh baseline. The [original comparison with Qualcomm, 14.6 and seven community drivers](https://github.com/chendo24/turnip-adreno722-duo/blob/50cfe486240a8ab7fd06c7c9e023a46b960fddfc/README.md#benchmarks-synthetic-retroid-pocket-duo) remains available with its original conditions and sample counts. The 14.7 compiler profile included the T, SW, PN, N3DS and MD workloads. The 14.8 compiler profile uses captures from games in Azahar, Azahar RF and Peanuts Native.
+
+<details>
+<summary>High-resolution render passes and compiler profile tests</summary>
+
+The autotuner test uses the same five render passes as the previous ledger. Both drivers ran these passes without a disk shader cache because the shell cache directory was read-only. Times are medians across five runs. Each run skips the first 40 frames and measures the next 80. A spike is a frame longer than 1.5 times the median for that run. Each spike count is the median of five counts.
+
+| Render pass | 14.7 median | 14.8 median | 14.7 p95 | 14.8 p95 | Spikes, 14.7 → 14.8 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `1080p_mrt4_rp_qs035` | 2.08 ms | 2.09 ms | 2.17 ms | 2.17 ms | 0 → 0 |
+| `1080p_mrt4_dyn_qs035` | 2.08 ms | 2.10 ms | 2.18 ms | 2.17 ms | 0 → 0 |
+| `1440p_mrt4_rp_qs035` | 3.13 ms | 3.15 ms | 3.22 ms | 3.27 ms | 0 → 0 |
+| `4k_mrt1_rp_qs025` | 3.46 ms | 3.47 ms | 3.52 ms | 3.56 ms | 0 → 0 |
+| `1440p_geom_rp` | 0.70 ms | 0.69 ms | 1.13 ms | 1.16 ms | 16 → 32 |
+
+The 1440p geometry test had more spikes on 14.8. In [20 additional alternating runs per driver](benchmarks/14.8-geometry-repeat.csv) with the disk cache explicitly disabled, 538 of 1,600 frames on 14.8 crossed the relative threshold, compared with 325 on 14.7. The lower median on 14.8 also lowers the threshold. In absolute time the median of the per-run p95 values rose from 1.13 to 1.14 ms.
+
+Each profile-guided optimization (PGO) test compares a driver with a separate build of the same version compiled without its profile. Negative numbers mean less CPU or frame time. These isolated runs use a separate sequence from the complete suite. [PGO samples](benchmarks/14.8-pgo.csv)
+
+| Workload | 14.7 with PGO vs without | 14.8 with PGO vs without |
+| --- | ---: | ---: |
+| BOTW C record | -25.0% | -21.1% |
+| BOTW D record | -11.7% | -14.3% |
+| BOTW D submit CPU | -5.0% | -10.2% |
+| BOTW D total | -0.8% | -1.0% |
+
+Both [14.7](profiles/parity-guard-v14.7.log) and [14.8](profiles/parity-guard-v14.8.log) passed the S1 through S4 hardware checks. [S12 and S12-FDM](benchmarks/14.8-constant-limit.md) needed a different pattern of reads to reach the original 512-vector boundary on 14.8.
+
+</details>
+
+<details>
+<summary>Previous results with Qualcomm and community drivers</summary>
+
+These are the original 14.7 tables. They preserve the comparison with 14.6, Qualcomm and the seven community builds. The new 14.8 comparison above uses a fresh 14.7 baseline. For the original measurements, the three main columns used five rounds. Each community build ran once. Different sample counts and test dates limit direct comparisons.
 
 | Contention Mode | `v14.6` UI FPS | **`v14.7` UI FPS** | Qualcomm OEM (`1.3.284`) |
 | :--- | :---: | :---: | :---: |
@@ -47,12 +184,6 @@ Higher UI FPS = smoother second-screen menu and Android UI while a heavy game sa
 | **Full Saturation · 60 Hz UI** | `0.2 FPS` *(starved)* | **`11.0 FPS`** *(2/10 rounds ~6 FPS)* | `10.6 FPS` |
 | **Realistic Load · 120 Hz UI** | `0.2 FPS` *(starved)* | **`49.4 FPS`** | `46.9 FPS` |
 | **Realistic Load · 60 Hz UI** | `0.2 FPS` *(starved)* | **`25.8 FPS`** | `26.9 FPS` |
-
-### 2. Turnip Duo `v14.7` vs Qualcomm OEM & Community Turnip Drivers
-
-> **Method & fair disclosure:** Synthetic Vulkan microbenchmarks on one Retroid Pocket Duo (`Adreno 722`, `taskset 80`, screen off, `20–60` frames/test, `0` KGSL GPU faults). This is this fork's own suite: `T*`, `SW*`, `PN*`, `N3DS*`, and `MD*` are in `v14.7`'s PGO training set, while `AF2` and `BOTW D` are held out. **`v14.7`, `v14.6`, and Qualcomm OEM** are 5-round interleaved medians independently re-checked by **Claude Mythos 5.2** (0 kernel page faults); the 7 community builds are 1 run each from the same-day sweep. **Synthetic only — not real-game FPS.**
-
-*(↑ = higher FPS is better · ↓ = lower ms is better)*
 
 | Synthetic Workload | **`v14.7`** *(5-rd)* | `v14.6` *(5-rd)* | Qualcomm OEM *(5-rd)* | `faux123` v1.3.1 | `StevenMXZ` R4-patch | `Banner` 1215-r2 (710) | `MrPurple` T31v2 | `Vauzi` v4.8-unif | `sherft` v5.1 | `whitebelyash` V32 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -70,27 +201,9 @@ Higher UI FPS = smoother second-screen menu and Android UI while a heavy game sa
 | **4-Thread Record (`AF2`, ↑, *held-out*)** | **507.2** | 507.1 | 419.2 | 415.7 | 447.4 | 436.4 | 431.6 | 440.8 | 453.3 | 438.5 |
 | **BOTW Record CPU (`BOTW D`, ms ↓, *held-out*)** | **0.62** | 0.60 | *n/a*² | 1.22 | 1.52 | 1.50 | 2.25 | 1.18 | 1.25 | 2.36 |
 
-*¹ Qualcomm OEM runs `PN1`/`PN2` on a fallback path (9/11 readiness: `placed=0`, `gpl=0`). ² `test_v145_botw` requires Turnip's `HMI` symbol and does not run on Qualcomm OEM.*
-
-**What this comparison actually shows:**
-* **`v14.7` vs `v14.6`:** Equally fast in this suite (`v14.7` compiles ~1% faster, `v14.6` records ~2% faster in `PN2`), while `v14.7` fixes the `S4` far-plane check (which `v14.6` fails), the second-screen priority starvation, preemption/RB2 resets, autotuner spikes/1440p/4K, and memory/cache/WSI bugs.
-* **`v14.7` vs Qualcomm OEM (`1.3.284`):** Same GPU throughput (`SW3`, `N3DS2`, `MD1`, `MD2`), ~`1.4–1.5×` faster in draw-heavy tests (`1.8–4×` less CPU recording), `2–2.4×` faster cold shader compilation, and `3.3×` faster on the 64 MiB compute/SMMU test.
-* **`v14.7` vs community Turnip builds:** The large `2–20×` gaps come from **render-mode choice per pass** (`v14.7` picks the faster `GMEM`/`SYSMEM` mode per pass where several builds end up in the slower one — confirmed by forcing `TU_DEBUG=sysmem` on `v14.7`, which drops `MD1`/`MD2`/`SW3` to the same range). Separately, `v14.7` uses **`1.6–4×` less CPU time in command recording** (including on held-out `AF2` and `BOTW D`) and enables Android's disk shader cache by default (upstream Mesa leaves it off by default).
-
-<details>
-<summary><strong>More Synthetic Results: High-Res Autotuner & Held-Out PGO</strong> — click to expand</summary>
-
-* **Autotuner ledger (`v14.6` → `v14.7`, 5 interleaved rounds):**
-  * `1080p_mrt4_rp_qs035`: `28/80` oscillation spikes → **`0/80` spikes** (`mean -39.2%`, `p95 -63.8%`)
-  * `1440p_mrt4_rp_qs035`: `11.01` → **`3.36 ms` (`-69.5%`)**
-  * `4k_mrt1_rp_qs025`: `7.43` → **`3.66 ms` (`-50.8%`)**
-  * `1440p_geom_rp` (4,096 tiny triangles): `1.34` → **`1.34 ms`** (former `+148%` regression eliminated; `60/60` awake and `56/60` asleep G4 PASS, `0/200` switches)
-* **Held-out PGO A/B (`14.7-nopgo` → `v14.7`):** `BOTW_C_DYNRP_REC` **`-24.5%`**, `BOTW_D_FRAME_REC` **`-17.8%`**, `BOTW_D_SUBMIT_CPU` **`-17.8%`**, `BOTW_D_FRAME_TOTAL` **`-15.3%`**, zero rows slower by `>1%`.
-* **Silicon check (`S1`–`S4`):** `v14.7` passes `S1`–`S4`; `v14.6` passes `S1`–`S3` and fails `S4`; Qualcomm OEM passes `S2` and `S4`.
+¹ The Qualcomm driver used a fallback path for PN1 and PN2 because placed memory and graphics pipeline libraries were unavailable. ² The BOTW recording test requires the Turnip HMI symbol.
 
 </details>
-
----
 
 ## Visual Fix (Mario Kart 8 Deluxe — Sky-High Sundae)
 
@@ -114,9 +227,9 @@ Higher UI FPS = smoother second-screen menu and Android UI while a heavy game sa
 | **`85 °C`** | **95–100%** | 80–85% | 70% |
 | **`105 °C`** | **100%** | 100% | 100% |
 
-* **Peanuts Native:** Driver **`Turnip Duo v14.7`**, default memory mode (no `TU_DEBUG` override), **`Upscaler: SGSR1`**, **`Background pipelines: On`**.
+* **Peanuts Native** — Driver **`Turnip Duo v14.8`**, default memory mode (no `TU_DEBUG` override), **`Upscaler: SGSR1`**, **`Background pipelines: On`**.
 * **Eden / Citron / Sudachi:** Graphics Accuracy `Normal`, VSync `Mailbox` / `FIFO Relaxed`, Filter `Bilinear`.
-* **Azahar (3DS) / Cemu (Wii U) / DXVK:** Default settings work out of the box (DXVK/vkd3d stay on upstream `prefer_sysmem`).
+* **Azahar** — Select the Vulkan renderer to use a custom driver. The resolution and emulator version can affect game speed.
 
 ---
 
@@ -137,10 +250,11 @@ Higher UI FPS = smoother second-screen menu and Android UI while a heavy game sa
 </details>
 
 <details>
-<summary><strong>Release History (`v10.0` → `v14.7`)</strong> — click to expand</summary>
+<summary><strong>Release History (`v10.0` → `v14.8`)</strong> — click to expand</summary>
 
 | Version | Highlights | Notes |
 | :---: | :--- | :--- |
+| **[v14.8](release_notes/14.8.md)** | BOTW water and shrine rendering, Azahar framebuffer copies, shader reuse, parallel shader preparation and a new game-based compiler profile | [14.8.md](release_notes/14.8.md) |
 | **[v14.7](release_notes/14.7.md)** | Second-screen priority fix, A7xx preemption & `0x88f0`/`0x88db` resets, autotuner oscillation/1440p/4K/geometry fixes, zero-init BO + cache UUID/wipe/EACCES + WSI bounds/NV21/P010 + release-fence + `tu6_emit_vpc` UB fix & parity guard | [14.7.md](release_notes/14.7.md) |
 | **[v14.6](release_notes/14.6.md)** | Per-draw read-only stencil LRZ (Patch 48), skip unneeded `safe_const_variant` (Patch 49), static-state ping-pong & push-template dedup (Patch 50) *(historical)* | [14.6.md](release_notes/14.6.md) |
 | **[v14.5](release_notes/14.5.md)** | Lazy sparse-aliasing L2 barriers (Patch 46), dynamic-RP GMEM cache & KGSL submit pool (Patch 47) *(historical)* | [14.5.md](release_notes/14.5.md) |
@@ -151,35 +265,38 @@ Higher UI FPS = smoother second-screen menu and Android UI while a heavy game sa
 </details>
 
 <details>
-<summary><strong>Binary Verification, 40-Patch Stack & Runtime Overrides</strong> — click to expand</summary>
+<summary><strong>Release verification and source build</strong></summary>
 
-* **Binary gates (`v14.7`):** `67/67` `verify-driver.sh` PASS (`22/22` negative tests rejected) · bit-identical `.so` (`15d33111...`, `10.4 MB`) and `.zip` (`99517ed0...`, `3.37 MB`) across clean & `CCACHE_DISABLE=1` builds · `34/34` Gate G1 hardware tests PASS · strict vs `-fno-strict-aliasing` parity guard PASS (`profiles/parity-guard-v14.7.log`) · `0` SVE, `16 KB` `PT_LOAD`, `minApi 30`, `0 0 0 0 0 0 0 0` KGSL GPU faults.
-* **Patches (`patches/` — 39 applied + 1 read-only guard, zero fuzz):** See [patches/README.md](patches/README.md) for the complete index of all 40 patches.
-* **Key runtime overrides** (none required for normal use): `TU_AUTOTUNE_ALGO` / `debug.mesa.tu.autotune.algo` (`bandwidth` / `prefer_sysmem` / `prefer_gmem`), `TU_AUTOTUNE_TRACE=1`, `TU_AUTOTUNE_STATS=1`, `TU_KGSL_PRIORITY` (default `-1`), `MESA_VK_ANB_DEFERRED_WAIT_MS` (default `2000`), `MESA_SHADER_CACHE_DISABLE=true`, `IR3_VS_PREAMBLE`, `IR3_NO_UBO_PREFETCH_PRIO`, `IR3_TRIG_WA`, `IR3_NO_NATIVE_MULHI` (all four `ir3` switches hashed into cache UUID).
-
-</details>
-
-<details>
-<summary><strong>Building From Source & Publishing</strong> — click to expand</summary>
-
-All release pins (`MESA_REF`, NDK r29 clang/lld checksums, `ANDROID_MIN_API=30`, tracked `profiles/pgo_v147.profdata`, and gated `.so`/parity-guard hashes) live in [`release-defaults.env`](release-defaults.env).
+The [build defaults](release-defaults.env) pin Mesa `dbfb907dbf0dcc32f49434c7d4d1ba81876ad280`, Android NDK r29 and the [Duo compiler profile](profiles/pgo_v148.profdata). The Android package uses full LTO, static libzstd 1.5.7 and 16 game captures. The [patch directory](patches/README.md) contains 70 applied changes and one hardware check.
 
 ```bash
-# Check zero-fuzz patch application
-BUILD_VERSION=14.7 PATCH_ONLY=1 bash turnip_builder.sh
+# Check that the patches apply to the pinned source
+BUILD_VERSION=14.8 PATCH_ONLY=1 bash turnip_builder.sh
 
-# Build release Android AdrenoTools ZIP (pinned Mesa, NDK r29, Full LTO, static libzstd 1.5.7, tracked PGO)
-BUILD_VERSION=14.7 bash turnip_builder.sh
+# Build the Android package
+BUILD_VERSION=14.8 bash turnip_builder.sh
 ```
 
-CI (`.github/workflows/turnip_builder.yml`) enforces the pinned PGO, `PATCHES_SHA256`, parity-guard, and gated `.so` hashes. For manual release publishing from a local build directory (with no other `*.zip` in `<build_dir>`), verify `.zip` (`99517ed0...`) and inner `.so` (`15d33111...`), run `verify-driver.sh 14.7`, commit & push to `fork` (`chendo24/turnip-adreno722-duo`), generate notes via `OUT_DIR=<build_dir> python3 release_notes.py > RELEASE_NOTES.md`, publish with `gh release create 14.7 ... --repo chendo24/turnip-adreno722-duo --target <commit>`, and download the asset back to confirm its SHA-256.
+The output is `out/Turnip-Duo-v14.8.zip`. Two independent clean builds produced identical ZIP files, including one built with the compiler cache disabled. The release passed 67 binary and packaging checks without overrides. With the original test shaders both builds passed 32 of 34 suites. Two shaders used too few constants to reach the intended limit after the vertex upload change. With contiguous reads exercising the exact 508 + 4 limit, both builds passed all 34 suites. No GPU faults occurred during either suite. [Both logs, shader sources and checksums](benchmarks/14.8-constant-limit.md) document the change in test input. The [hardware test log](profiles/parity-guard-v14.8.log) compares the release with a separate build using `-fno-strict-aliasing`. In that comparison build LLVM discarded the profile for `ir3_legalize` after the control flow changed. Neither clean release build reported this mismatch.
+
+| Component | SHA-256 |
+| --- | --- |
+| `libvulkan_freedreno.so` | `d2cec2f161b490fb8e6423fdfd4241026fd3f8bfc3e831a6c10d6353ad4eaad2` |
+| PGO data | `c5466a587bb58979883d308a8bdaf9e89d77597af22cfeffe74c26a07cd8b7c1` |
+| Patch set | `103d12a877e712f8d4957f23e60ade64e84da533b333f08136a15dab7eb81499` |
+
+For everyday use, leave the memory mode on automatic. Forcing GMEM caused a GPU timeout during a 14.7 diagnostic run of Breath of the Wild. The 14.8 game results above use automatic memory selection.
+
+The [release workflow](.github/workflows/turnip_builder.yml) checks the expected driver, patch and PGO hashes and the two compiler builds in the parity log. The [14.7 technical reference](https://github.com/chendo24/turnip-adreno722-duo/blob/50cfe486240a8ab7fd06c7c9e023a46b960fddfc/README.md#technical-reference) lists the earlier runtime switches.
 
 </details>
 
 ---
 
+
 ## Credits & Licenses
 
+* **v14.8** — Maintained by `chendo24` with OpenAI Codex. The linked backports retain their upstream authorship.
 * **Mesa Freedreno Project:** Mesa graphics development team (MIT License).
 * **Base Patch Set:** `vauzi` (`sw` branch) and `WinNative-Emu` (IMapper5 / UBWC swapchain).
 * **Adreno 722 Hardware Profiling, Patch 56 Magic Regs & Earlier Duo Releases:** `sherft2607`.

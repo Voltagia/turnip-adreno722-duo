@@ -1,0 +1,235 @@
+From: Turnip Duo
+Subject: tu/a722: build independent nxnative graphics stages together
+
+Use one worker when a monolithic vertex and fragment pair misses
+the Vulkan pipeline cache. Front ends and final variants have their
+own outputs and allocation contexts. Join before linking varyings or
+checking combined constant limits. Other callers continue locally if
+the queue is busy. Keep library linking, non-default device allocators,
+tessellation, geometry and executable inspection on the serial path.
+---
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -24,6 +24,7 @@
+ /* for fd_get_driver/device_uuid() */
+ #include "util/cache_ops.h"
+ #include "util/disk_cache.h"
++#include "util/u_queue.h"
+ #include "util/driconf.h"
+ #include "util/hex.h"
+ #include "util/os_misc.h"
+@@ -3354,6 +3355,21 @@
+
+    device->vis_stream_count = 0;
+
++   /* nxnative serializes full pipelines behind a compile gate. Use one
++    * additional worker for independent stages with the default allocator.
++    */
++   {
++      const char *engine = device->instance->vk.app_info.engine_name;
++      if (!pAllocator && engine && !strcmp(engine, "nxnative") &&
++          (uint32_t)device->compiler->dev_id->chip_id == 0x43020100) {
++         auto *queue = static_cast<struct util_queue *>(calloc(1, sizeof(struct util_queue)));
++         if (queue && util_queue_init(queue, "tu-stage", 1, 1, 0, NULL))
++            device->compile_queue = queue;
++         else
++            free(queue);
++      }
++   }
++
+    *pDevice = tu_device_to_handle(device);
+    return VK_SUCCESS;
+
+@@ -3418,6 +3434,11 @@
+    if (!device)
+       return;
+
++   if (device->compile_queue) {
++      util_queue_destroy(device->compile_queue);
++      free(device->compile_queue);
++   }
++
+    tu_memory_trace_finish(device);
+
+    if (FD_RD_DUMP(ENABLE))
+diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -327,6 +327,9 @@
+    /* Direct-mapped stage blobs, protected by pipeline_mutex. */
+    struct tu_stage_cache *stage_cache;
+
++   struct util_queue *compile_queue;
++   int compile_busy;
++
+    /* Backup in-memory cache to be used if the app doesn't provide one */
+    struct vk_pipeline_cache *mem_cache;
+
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -11,6 +11,7 @@
+ #include "nir/nir_serialize.h"
+ #include "spirv/nir_spirv.h"
+ #include "util/blob.h"
++#include "util/u_queue.h"
+ #include "util/macros.h"
+ #include "util/mesa-blake3.h"
+ #include "vk_nir.h"
+@@ -4427,6 +4428,50 @@
+    }
+ }
+
++/* Let one caller run its vertex and fragment stages in parallel. Other
++ * callers keep compiling locally rather than waiting on a busy queue.
++ * Always join the worker before linking, trimming constants or cleanup.
++ */
++template <typename F>
++static VkResult
++tu_run_stages(struct tu_device *dev, bool pair, const F &run)
++{
++   struct stage_job {
++      const F *run;
++      VkResult result;
++   } job = { &run, VK_SUCCESS };
++   struct util_queue_fence fence;
++   const bool split = pair && p_atomic_cmpxchg(&dev->compile_busy, 0, 1) == 0;
++
++   if (split) {
++      util_queue_fence_init(&fence);
++      auto work = [](void *p, void *, int) {
++         auto *job = static_cast<stage_job *>(p);
++         job->result = (*job->run)(MESA_SHADER_FRAGMENT);
++      };
++      util_queue_add_job(dev->compile_queue, &job, &fence, work, NULL, 0);
++   }
++
++   VkResult result = VK_SUCCESS;
++   for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
++        stage = static_cast<mesa_shader_stage>(stage + 1)) {
++      if (split && stage == MESA_SHADER_FRAGMENT)
++         continue;
++      result = run(stage);
++      if (result != VK_SUCCESS)
++         break;
++   }
++
++   if (split) {
++      util_queue_fence_wait(&fence);
++      util_queue_fence_destroy(&fence);
++      p_atomic_set(&dev->compile_busy, 0);
++      if (result == VK_SUCCESS)
++         result = job.result;
++   }
++   return result;
++}
++
+ VkResult
+ tu_compile_shaders(struct tu_device *device,
+                    VkPipelineCreateFlags2KHR pipeline_flags,
+@@ -4456,26 +4501,39 @@
+       !(pipeline_flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR);
+    struct ir3_shader *deferred_ir3[MESA_SHADER_STAGES] = {};
+
+-
+-   for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
+-        stage = static_cast<mesa_shader_stage>(stage + 1)) {
+-      const VkPipelineShaderStageCreateInfo *stage_info = stage_infos[stage];
++   const bool pair = device->compile_queue && monolithic && !nir_initial_disasm &&
++                     device->physical_device->info->props.has_hw_multiview &&
++                     stage_infos[MESA_SHADER_VERTEX] && stage_infos[MESA_SHADER_FRAGMENT] &&
++                     !stage_infos[MESA_SHADER_TESS_CTRL] && !stage_infos[MESA_SHADER_TESS_EVAL] &&
++                     !stage_infos[MESA_SHADER_GEOMETRY] && !TU_DEBUG(NIR);
++   /* ralloc mutates the parent's child list. Allocate the worker's parent
++    * on this thread first so the two front ends never modify the same list.
++    */
++   void *fs_ctx = pair ? ralloc_context(mem_ctx) : NULL;
++   result = tu_run_stages(device, fs_ctx != NULL, [&](mesa_shader_stage stage) {
++      const auto *stage_info = stage_infos[stage];
+       if (!stage_info)
+-         continue;
++         return VK_SUCCESS;
+
+       int64_t stage_start = os_time_get_nano();
+-
+-      nir[stage] = tu_graphics_stage_nir(device, mem_ctx, pipeline_flags,
+-                                         stage_info, &keys[stage], stage,
+-                                         !!nir_initial_disasm);
+-      if (!nir[stage]) {
+-         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+-         goto fail;
+-      }
++      void *ctx = fs_ctx && stage == MESA_SHADER_FRAGMENT ? fs_ctx : mem_ctx;
++      nir[stage] = tu_graphics_stage_nir(device, ctx, pipeline_flags, stage_info,
++                                         &keys[stage], stage, !!nir_initial_disasm);
++      if (!nir[stage])
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++      /* For this pair the geometry, tessellation and SW multiview
++       * flags are known to be zero. Lower before joining the worker.
++       */
++      if (fs_ctx)
++         tu_lower_nir(device, nir[stage], &keys[stage], &ir3_key, &info[stage]);
+
+       stage_feedbacks[stage].flags = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+       stage_feedbacks[stage].duration += os_time_get_nano() - stage_start;
+-   }
++      return VK_SUCCESS;
++   });
++   if (result != VK_SUCCESS)
++      goto fail;
+
+    if (nir[MESA_SHADER_GEOMETRY])
+       ir3_key.has_gs = true;
+@@ -4510,7 +4568,7 @@
+
+    for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
+         stage = static_cast<mesa_shader_stage>(stage + 1)) {
+-      if (!nir[stage])
++      if (!nir[stage] || (fs_ctx && stage_infos[stage]))
+          continue;
+
+       int64_t stage_start = os_time_get_nano();
+@@ -4582,10 +4640,9 @@
+    if (nir[MESA_SHADER_TESS_CTRL] && !nir[MESA_SHADER_FRAGMENT])
+       ir3_key.tcs_store_primid = true;
+
+-   for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
+-        stage = static_cast<mesa_shader_stage>(stage + 1)) {
++   result = tu_run_stages(device, fs_ctx != NULL, [&](mesa_shader_stage stage) {
+       if (!nir[stage] || shaders[stage])
+-         continue;
++         return VK_SUCCESS;
+
+       int64_t stage_start = os_time_get_nano();
+
+@@ -4593,18 +4650,17 @@
+       memcpy(shader_blake3, pipeline_blake3, BLAKE3_KEY_LEN);
+       shader_blake3[BLAKE3_KEY_LEN] = static_cast<unsigned char>(stage);
+
+-      result = tu_shader_create_internal(device,
+-                                         &shaders[stage], nir[stage], &keys[stage],
+-                                         &info[stage],
+-                                         &ir3_key, shader_blake3, sizeof(shader_blake3),
+-                                         layout, !!nir_initial_disasm,
+-                                         monolithic ? &deferred_ir3[stage] : NULL);
+-      if (result != VK_SUCCESS) {
+-         goto fail;
+-      }
+-
++      VkResult stage_result =
++         tu_shader_create_internal(device, &shaders[stage], nir[stage],
++                                   &keys[stage], &info[stage], &ir3_key,
++                                   shader_blake3, sizeof(shader_blake3),
++                                   layout, !!nir_initial_disasm,
++                                   monolithic ? &deferred_ir3[stage] : NULL);
+       stage_feedbacks[stage].duration += os_time_get_nano() - stage_start;
+-   }
++      return stage_result;
++   });
++   if (result != VK_SUCCESS)
++      goto fail;
+
+    if (monolithic) {
+       const struct ir3_shader_variant *variants[MESA_SHADER_STAGES] = {};
