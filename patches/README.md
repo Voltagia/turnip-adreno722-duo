@@ -73,7 +73,7 @@ BUILD_VERSION=test PATCH_ONLY=1 BUILD_TARGET=glibc bash turnip_builder.sh   # in
 This clones Mesa and applies everything, then stops before downloading the
 NDK or compiling.
 
-## Active patch list (71 applied patches and one read-only guard)
+## Active patch list (80 applied patches and one read-only guard)
 
 | Patch | Purpose |
 |---|---|
@@ -149,3 +149,12 @@ NDK or compiling.
 | `91-nir-retain-conditional-phi-components.patch` | Backport Mesa 6084c28e2. Keep vector components that affect shader control flow even if no other instruction consumes the comparison. |
 | `92-tu-a722-share-large-vertex-stages.patch` | Share large vertex shader modules in Azahar across fragment programs. When workers request the same stage concurrently, prepare the fragment shader while the first vertex build completes. |
 | `93-ir3-a722-fragment-stc.patch` | On the Duo’s Adreno 722, run the preamble at its normal time if a fragment shader stores constants there with `stc`. This fixes flickering colours and a black shop emblem in Super Mario Odyssey. |
+| `94a-vk-device-lifetime.patch` | Handle a failed Vulkan meta cache allocation and fix device resource setup and cleanup. Includes three Mesa changes from merge request 47339. |
+| `94b-vk-replace-raster-order.patch` | Replace rasterization order access flags on a state copy so that a later pipeline can clear them. |
+| `94c-tu-packed-sample-value.patch` | Pass the packed autotune counter by value for compatibility with GCC. |
+| `94d-nir-check-both-derivatives.patch` | Check both texture derivatives before replacing an explicit gradient lookup with a fixed level of detail. |
+| `95-vk-skip-equal-state-groups.patch` | Skip identical groups of graphics state on pipeline changes. Preserve dirty flags and the original floating point comparisons. |
+| `96-vk-compare-only-bound-state.patch` | Ignore unbound cull, face, bias and line width fields when comparing raster state. Skip unused stencil and shading rate groups. |
+| `97-ir3-shuffle-broadcast.patch` | Use a broadcast for a uniform scalar 32-bit shuffle. For varying indices, serve lanes with a common source or relative offset in one iteration. |
+| `98-tu-bounded-large-cs-reuse.patch` | Retain up to one large read-only command buffer allocation per eligible stream, up to 16 MiB per device. Release it on expiry, explicit resource release or destruction. |
+| `99-tu-cache-dynamic-descriptor-prefix.patch` | Compute dynamic descriptor offsets once per pipeline layout. Avoid rescanning earlier sets when binding at a higher index. |

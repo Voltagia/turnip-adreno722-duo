@@ -1,0 +1,75 @@
+From: Turnip Duo
+Subject: tu: cache the dynamic descriptor prefix for static and push binds
+
+Patch 23 already skips redundant reserved-set uploads. Cache the remaining
+layout prefix walk for normal and push binds without losing re-upload after
+secondary command execution or a change to the set layout. The prefix is
+derived entirely from the layouts and fits existing padding on arm64.
+
+Related: https://gitlab.freedesktop.org/mesa/mesa/-/commit/a1715ff76091a59d0435cb627a57a45783adf1b8
+---
+diff --git a/src/freedreno/vulkan/tu_descriptor_set.h b/src/freedreno/vulkan/tu_descriptor_set.h
+--- a/src/freedreno/vulkan/tu_descriptor_set.h
++++ b/src/freedreno/vulkan/tu_descriptor_set.h
+@@ -108,6 +108,8 @@
+    {
+       struct tu_descriptor_set_layout *layout;
+       uint32_t size;
++      /* Byte offset of this set in the reserved dynamic descriptor table. */
++      uint32_t dynamic_offset_start;
+    } set[MAX_SETS];
+ 
+    uint32_t num_sets;
+diff --git a/src/freedreno/vulkan/tu_descriptor_set.cc b/src/freedreno/vulkan/tu_descriptor_set.cc
+--- a/src/freedreno/vulkan/tu_descriptor_set.cc
++++ b/src/freedreno/vulkan/tu_descriptor_set.cc
+@@ -548,9 +548,13 @@
+ {
+    blake3_hasher ctx;
+    _mesa_blake3_init(&ctx);
++   uint32_t dynamic_offset = 0;
+    for (unsigned s = 0; s < layout->num_sets; s++) {
+-      if (layout->set[s].layout)
++      layout->set[s].dynamic_offset_start = dynamic_offset;
++      if (layout->set[s].layout) {
+          blake3_update_descriptor_set_layout(&ctx, layout->set[s].layout);
++         dynamic_offset += layout->set[s].layout->dynamic_offset_size;
++      }
+    }
+    _mesa_blake3_update(&ctx, &layout->num_sets, sizeof(layout->num_sets));
+    _mesa_blake3_update(&ctx, &layout->push_constant_size,
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -5231,11 +5231,13 @@
+       sets_changed = true;
+    }
+ 
++   /* A static bind at a high set index can follow many dynamic sets.
++    * The prefix is immutable for a pipeline layout. A zero-length bind
++    * must not index one past the last set.
++    */
+    unsigned dynamic_offset_offset = 0;
+-   for (unsigned i = 0; i < info->firstSet; i++) {
+-      if (layout->set[i].layout)
+-         dynamic_offset_offset += layout->set[i].layout->dynamic_offset_size;
+-   }
++   if (info->firstSet && info->descriptorSetCount)
++      dynamic_offset_offset = layout->set[info->firstSet].dynamic_offset_start;
+ 
+    for (unsigned i = 0; i < info->descriptorSetCount; ++i) {
+       unsigned idx = i + info->firstSet;
+@@ -5646,11 +5648,8 @@
+     * have not yet been uploaded into the reserved dynamic descriptor set.
+     */
+    if (unlikely(set_idx > 0)) {
+-      unsigned dynamic_offset_offset = 0;
+-      for (unsigned i = 0; i < set_idx; i++) {
+-         if (pipe_layout->set[i].layout)
+-            dynamic_offset_offset += pipe_layout->set[i].layout->dynamic_offset_size;
+-      }
++      const unsigned dynamic_offset_offset =
++         pipe_layout->set[set_idx].dynamic_offset_start;
+       if (unlikely(dynamic_offset_offset > descriptors_state->max_dynamic_offset_size ||
+                    (dynamic_offset_offset &&
+                     descriptors_state->dynamic_desc_uploaded_size <

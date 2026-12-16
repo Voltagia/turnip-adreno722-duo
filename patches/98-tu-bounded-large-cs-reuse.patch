@@ -1,0 +1,206 @@
+From: Turnip Duo
+Subject: tu: keep one full-size read-only BO across large recordings
+
+Adapt the stream-local reuse idea to coexist with patch 28. Only eligible
+command buffers can park an exclusive mapped BO at the IB size ceiling.
+Bound idle memory across all streams on the device. Honour explicit resource
+release, expiry, command buffer destruction, the pool switch and tracing.
+Keep small BO recycling, writable streams and external storage unchanged.
+
+Inspired by: https://github.com/bmdhacks/armsx2-turnip/commit/5f28b1d723b0b16bc4ac6b1d2496bbdbdb9293b9
+---
+diff --git a/src/freedreno/vulkan/tu_cs.h b/src/freedreno/vulkan/tu_cs.h
+--- a/src/freedreno/vulkan/tu_cs.h
++++ b/src/freedreno/vulkan/tu_cs.h
+@@ -119,6 +119,7 @@
+    bool ib1;
+    /* Whether read-only BOs of this CS may be recycled into device->cs_bo_pool. */
+    bool recycle_bos;
++   uint8_t spare_age;
+    uint32_t next_bo_size;
+    VkResult status;
+ 
+@@ -130,6 +131,9 @@
+ 
+    /* Optional BO that this CS is sub-allocated from for TU_CS_MODE_SUB_STREAM */
+    struct tu_bo *refcount_bo;
++
++   /* Idle read-only backing store, never part of a live IB list. */
++   struct tu_bo *spare_bo;
+ 
+    /* iova that this CS starts with in TU_CS_MODE_EXTERNAL */
+    uint64_t external_iova;
+@@ -358,7 +362,7 @@
+ }
+ 
+ void
+-tu_cs_reset(struct tu_cs *cs);
++tu_cs_reset(struct tu_cs *cs, bool release_spare = false);
+ 
+ VkResult
+ tu_cs_add_entries(struct tu_cs *cs, struct tu_cs *target);
+diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -459,6 +459,8 @@
+       struct tu_bo *bos[TU_CS_BO_POOL_BUCKETS][TU_CS_BO_POOL_MAX_PER_BUCKET];
+       uint32_t count[TU_CS_BO_POOL_BUCKETS];
+       uint64_t total_bytes;
++      /* Atomic. Large spares stay owned by individual command streams. */
++      uint32_t large_spares;
+    } cs_bo_pool;
+ 
+    struct tu_cs sub_cs;
+diff --git a/src/freedreno/vulkan/tu_cs.cc b/src/freedreno/vulkan/tu_cs.cc
+--- a/src/freedreno/vulkan/tu_cs.cc
++++ b/src/freedreno/vulkan/tu_cs.cc
+@@ -24,6 +24,7 @@
+ tu_cs_bo_pool_init(struct tu_device *dev)
+ {
+    mtx_init(&dev->cs_bo_pool.mtx, mtx_plain);
++   dev->cs_bo_pool.large_spares = 0;
+    for (uint32_t b = 0; b < TU_CS_BO_POOL_BUCKETS; b++)
+       dev->cs_bo_pool.count[b] = 0;
+    dev->cs_bo_pool.total_bytes = 0;
+@@ -180,12 +181,66 @@
+    cs->refcount_bo = tu_bo_get_ref(suballoc_bo->bo);
+ }
+ 
++/* Streams double their BOs up to the hardware IB limit. Only at that
++ * plateau will the next overflow repeatedly request another full BO.
++ * Retain at most one such BO locally and four per device (16 MiB).
++ * The ordinary small-BO pool and the writable path are independent.
++ */
++static constexpr unsigned TU_CS_MAX_LARGE_SPARES = 4;
++static constexpr unsigned TU_CS_SPARE_LIFETIME = 128;
++
++static bool
++tu_cs_keep_spare(struct tu_cs *cs, struct tu_bo *bo)
++{
++   if (bo->size < tu_sanitize_ib_size(UINT32_MAX) * sizeof(uint32_t) ||
++       bo->size > 4u * 1024u * 1024u || cs->spare_bo ||
++       !cs->recycle_bos || !tu_cs_bo_pool_enabled() ||
++       !bo->map || bo->never_unmap ||
++#ifdef TU_HAS_KGSL
++       bo->shared_fd != -1 ||
++#endif
++       TU_DEBUG(BOS) || cs->device->vk.memory_trace_data.is_enabled ||
++       p_atomic_read(&bo->refcnt) != 1)
++      return false;
++
++   auto *count = &cs->device->cs_bo_pool.large_spares;
++   if (p_atomic_inc_return(count) > TU_CS_MAX_LARGE_SPARES) {
++      p_atomic_dec(count);
++      return false;
++   }
++
++   cs->spare_bo = bo;
++   cs->spare_age = 0;
++   return true;
++}
++
++static struct tu_bo *
++tu_cs_take_spare(struct tu_cs *cs)
++{
++   struct tu_bo *bo = cs->spare_bo;
++   assert(bo);
++   cs->spare_bo = NULL;
++   p_atomic_dec(&cs->device->cs_bo_pool.large_spares);
++   return bo;
++}
++
++static void
++tu_cs_release_spare(struct tu_cs *cs)
++{
++   struct tu_bo *bo = tu_cs_take_spare(cs);
++   TU_RMV(resource_destroy, cs->device, bo);
++   tu_bo_finish(cs->device, bo);
++}
++
+ /**
+  * Finish and release all resources owned by a command stream.
+  */
+ void
+ tu_cs_finish(struct tu_cs *cs)
+ {
++   if (cs->spare_bo)
++      tu_cs_release_spare(cs);
++
+    for (uint32_t i = 0; i < cs->read_only.bo_count; ++i) {
+       TU_RMV(resource_destroy, cs->device, cs->read_only.bos[i]);
+       if (!tu_cs_bo_pool_recycle(cs, cs->read_only.bos[i]))
+@@ -275,7 +330,12 @@
+    }
+ 
+    uint64_t min_bytes = align64(static_cast<uint64_t>(size) * sizeof(uint32_t), os_page_size);
+-   struct tu_bo *new_bo = tu_cs_bo_pool_alloc(cs, min_bytes);
++   struct tu_bo *new_bo;
++   if (cs->spare_bo && !cs->writeable &&
++       cs->spare_bo->size >= (uint64_t) size * sizeof(uint32_t))
++      new_bo = tu_cs_take_spare(cs);
++   else
++      new_bo = tu_cs_bo_pool_alloc(cs, min_bytes);
+ 
+    if (!new_bo) {
+       VkResult result =
+@@ -643,7 +703,7 @@
+  * packets in \a cs, but does not necessarily release all resources.
+  */
+ void
+-tu_cs_reset(struct tu_cs *cs)
++tu_cs_reset(struct tu_cs *cs, bool release_spare)
+ {
+    cs->status = VK_SUCCESS;
+ 
+@@ -654,7 +714,17 @@
+       return;
+    }
+ 
++   if (cs->spare_bo) {
++      /* Ignore a second empty reset between end and begin. */
++      const bool recorded = cs->read_only.bo_count > 1 ||
++         (cs->read_only.bo_count && cs->cur != cs->read_only.bos[0]->map);
++      if (release_spare || (recorded && ++cs->spare_age >= TU_CS_SPARE_LIFETIME))
++         tu_cs_release_spare(cs);
++   }
++
+    for (uint32_t i = 0; i + 1 < cs->read_only.bo_count; ++i) {
++      if (!release_spare && tu_cs_keep_spare(cs, cs->read_only.bos[i]))
++         continue;
+       TU_RMV(resource_destroy, cs->device, cs->read_only.bos[i]);
+       if (!tu_cs_bo_pool_recycle(cs, cs->read_only.bos[i]))
+          tu_bo_finish(cs->device, cs->read_only.bos[i]);
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -4654,7 +4654,7 @@
+ 
+ static void
+ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
+-                    UNUSED VkCommandBufferResetFlags flags)
++                    VkCommandBufferResetFlags flags)
+ {
+    struct tu_cmd_buffer *cmd_buffer =
+       container_of(vk_cmd_buffer, struct tu_cmd_buffer, vk);
+@@ -4670,13 +4670,14 @@
+        cmd_buffer->vk.record_result = status_check_result;
+     }
+ 
+-   tu_cs_reset(&cmd_buffer->cs);
+-   tu_cs_reset(&cmd_buffer->draw_cs);
+-   tu_cs_reset(&cmd_buffer->tile_store_cs);
+-   tu_cs_reset(&cmd_buffer->draw_epilogue_cs);
+-   tu_cs_reset(&cmd_buffer->sub_cs);
+-   tu_cs_reset(&cmd_buffer->pre_chain.draw_cs);
+-   tu_cs_reset(&cmd_buffer->pre_chain.draw_epilogue_cs);
++   const bool release_spare = flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT;
++   tu_cs_reset(&cmd_buffer->cs, release_spare);
++   tu_cs_reset(&cmd_buffer->draw_cs, release_spare);
++   tu_cs_reset(&cmd_buffer->tile_store_cs, release_spare);
++   tu_cs_reset(&cmd_buffer->draw_epilogue_cs, release_spare);
++   tu_cs_reset(&cmd_buffer->sub_cs, release_spare);
++   tu_cs_reset(&cmd_buffer->pre_chain.draw_cs, release_spare);
++   tu_cs_reset(&cmd_buffer->pre_chain.draw_epilogue_cs, release_spare);
+ 
+    cmd_buffer->autotune_ctx.reset(*cmd_buffer->device->autotune);
+ 

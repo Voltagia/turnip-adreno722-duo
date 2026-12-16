@@ -1,0 +1,17 @@
+From: Karmjit Mahil
+Subject: nir: check the vertical derivative before folding txd into txl
+
+Upstream: https://gitlab.freedesktop.org/mesa/mesa/-/commit/1606664f3a4db03b989fb9ef3f6ef3098a520787
+---
+diff --git a/src/compiler/nir/nir_opt_constant_folding.c b/src/compiler/nir/nir_opt_constant_folding.c
+--- a/src/compiler/nir/nir_opt_constant_folding.c
++++ b/src/compiler/nir/nir_opt_constant_folding.c
+@@ -515,7 +515,7 @@
+    const int ddy_idx = nir_tex_instr_src_index(tex, nir_tex_src_ddy);
+    const int min_lod_idx = nir_tex_instr_src_index(tex, nir_tex_src_min_lod);
+ 
+-   if (ddx_idx < 0 || ddx_idx < 0)
++   if (ddx_idx < 0 || ddy_idx < 0)
+       return false;
+ 
+    /* min_lod is applied after the sampler bias is added, so we can't use it as lod */

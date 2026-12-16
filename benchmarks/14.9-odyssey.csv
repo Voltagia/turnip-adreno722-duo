@@ -1,0 +1,7 @@
+tag,mode,frames,valid,flagged,median_black,peak_black,median_gold,peak,peak_frame,ice_pct
+sand149a1logo,logo,598,598,0,0.8,6.9,67.6,,,
+sand149a1red,red,687,,0,,,,9,172,0
+sand149a1red2,red,757,,0,,,,8,196,0
+sand149b1logo,logo,598,598,0,0.8,7.0,67.55,,,
+sand149b1red,red,700,,0,,,,9,120,0
+sand149b1red2,red,741,,0,,,,9,122,0

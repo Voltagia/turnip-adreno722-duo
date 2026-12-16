@@ -1,0 +1,17 @@
+From: Iago Toral Quiroga
+Subject: vulkan: replace rasterization order access flags on state copy
+
+Upstream: https://gitlab.freedesktop.org/mesa/mesa/-/commit/6a26bd503201c9ae9f63cfa90b55d1a18e324557
+---
+diff --git a/src/vulkan/runtime/vk_graphics_state.c b/src/vulkan/runtime/vk_graphics_state.c
+--- a/src/vulkan/runtime/vk_graphics_state.c
++++ b/src/vulkan/runtime/vk_graphics_state.c
+@@ -2417,7 +2417,7 @@
+    /* rasterization_order_access is not dynamic state, so propagate it
+     * unconditionally when copying (e.g., secondary command buffer execution).
+     */
+-   dst->rasterization_order_access |= src->rasterization_order_access;
++   dst->rasterization_order_access = src->rasterization_order_access;
+ 
+ #undef IS_SET_IN_SRC
+ #undef MARK_DIRTY

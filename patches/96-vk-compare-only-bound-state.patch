@@ -1,0 +1,79 @@
+From: Turnip Duo
+Subject: vulkan/runtime: ignore unbound raster state when comparing pipelines
+
+When face, cull mode, bias and line width all come from the command buffer,
+an otherwise identical pair of pipelines can still differ in those fields.
+Only compare the ranges that can contribute to the bind. Skip absent stencil
+and fragment shading rate groups. A zero rectangle count does not need an
+array comparison. Keep the final state and dirty bit merge for first use.
+---
+diff --git a/src/vulkan/runtime/vk_graphics_state.c b/src/vulkan/runtime/vk_graphics_state.c
+--- a/src/vulkan/runtime/vk_graphics_state.c
++++ b/src/vulkan/runtime/vk_graphics_state.c
+@@ -2320,11 +2320,9 @@
+       COPY_MEMBER(VP_DEPTH_CLAMP_RANGE, vp.depth_clamp_range.maxDepthClamp);
+    }
+ 
+-   /* Most pipelines never use discard rectangles. Test the three bits
+-    * before touching the rectangle array.
+-    */
+-   if (IS_SET_IN_SRC(DR_ENABLE) || IS_SET_IN_SRC(DR_MODE) ||
+-       IS_SET_IN_SRC(DR_RECTANGLES)) {
++   /* A discard state with no rectangles need not touch the array. */
++   if (src->dr.rectangle_count || dst->dr.rectangle_count ||
++       src->dr.enable != dst->dr.enable || src->dr.mode != dst->dr.mode) {
+       COPY_IF_SET(DR_ENABLE, dr.enable);
+       COPY_IF_SET(DR_MODE, dr.mode);
+       if (IS_SET_IN_SRC(DR_RECTANGLES)) {
+@@ -2333,7 +2331,27 @@
+       }
+    }
+ 
+-   const bool rs_unchanged =
++   /* Cull, face, bias and line width are commonly set by the command
++    * buffer. Their values can differ without contributing to this bind.
++    * The mask selects which comparisons the copy is allowed to ignore.
++    */
++   const bool rs_partial =
++      !(IS_SET_IN_SRC(RS_CULL_MODE) || IS_SET_IN_SRC(RS_FRONT_FACE) ||
++        IS_SET_IN_SRC(RS_DEPTH_BIAS_ENABLE) || IS_SET_IN_SRC(RS_DEPTH_BIAS_FACTORS) ||
++        IS_SET_IN_SRC(RS_LINE_WIDTH));
++   const bool rs_unchanged = rs_partial ?
++      dyn_bytes_equal(&dst->rs, &src->rs,
++                      offsetof(struct vk_rasterization_state, cull_mode)) &&
++      dyn_bytes_equal((const uint8_t *)&dst->rs +
++                         offsetof(struct vk_rasterization_state, conservative_mode),
++                      (const uint8_t *)&src->rs +
++                         offsetof(struct vk_rasterization_state, conservative_mode),
++                      offsetof(struct vk_rasterization_state, depth_bias) -
++                         offsetof(struct vk_rasterization_state, conservative_mode)) &&
++      dst->rs.line.mode == src->rs.line.mode &&
++      dyn_bytes_equal(&dst->rs.line.stipple, &src->rs.line.stipple,
++                      sizeof(src->rs.line.stipple)) &&
++      !isnan(src->rs.extra_primitive_overestimation_size) :
+       dyn_bytes_equal(&dst->rs, &src->rs, sizeof(src->rs)) &&
+       !isnan(src->rs.extra_primitive_overestimation_size) &&
+       !isnan(src->rs.depth_bias.constant_factor) &&
+@@ -2366,7 +2384,8 @@
+       COPY_IF_SET(RS_LINE_STIPPLE, rs.line.stipple.pattern);
+    }
+ 
+-   if (!dyn_bytes_equal(&dst->fsr, &src->fsr, sizeof(src->fsr))) {
++   if (IS_SET_IN_SRC(FSR) &&
++       !dyn_bytes_equal(&dst->fsr, &src->fsr, sizeof(src->fsr))) {
+       COPY_IF_SET(FSR, fsr.fragment_size.width);
+       COPY_IF_SET(FSR, fsr.fragment_size.height);
+       COPY_IF_SET(FSR, fsr.combiner_ops[0]);
+@@ -2406,7 +2425,11 @@
+       COPY_MEMBER(DS_DEPTH_BOUNDS_TEST_BOUNDS, ds.depth.bounds_test.max);
+    }
+ 
+-   const bool stencil_unchanged =
++   const bool stencil_present =
++      IS_SET_IN_SRC(DS_STENCIL_TEST_ENABLE) || IS_SET_IN_SRC(DS_STENCIL_OP) ||
++      IS_SET_IN_SRC(DS_STENCIL_COMPARE_MASK) || IS_SET_IN_SRC(DS_STENCIL_WRITE_MASK) ||
++      IS_SET_IN_SRC(DS_STENCIL_REFERENCE);
++   const bool stencil_unchanged = !stencil_present ||
+       dyn_bytes_equal(&dst->ds.stencil, &src->ds.stencil,
+                       sizeof(src->ds.stencil));
+    if (!stencil_unchanged) {
