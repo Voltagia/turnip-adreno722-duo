@@ -73,7 +73,7 @@ BUILD_VERSION=test PATCH_ONLY=1 BUILD_TARGET=glibc bash turnip_builder.sh   # in
 This clones Mesa and applies everything, then stops before downloading the
 NDK or compiling.
 
-## Active patch list (70 applied patches and one read-only guard)
+## Active patch list (71 applied patches and one read-only guard)
 
 | Patch | Purpose |
 |---|---|
@@ -148,3 +148,4 @@ NDK or compiling.
 | `90-tu-lrz-input-attachments.patch` | Backport Mesa cc3586074. Preserve earlier fragments when an input attachment can read them and a later draw writes depth. |
 | `91-nir-retain-conditional-phi-components.patch` | Backport Mesa 6084c28e2. Keep vector components that affect shader control flow even if no other instruction consumes the comparison. |
 | `92-tu-a722-share-large-vertex-stages.patch` | Share large vertex shader modules in Azahar across fragment programs. When workers request the same stage concurrently, prepare the fragment shader while the first vertex build completes. |
+| `93-ir3-a722-fragment-stc.patch` | On the Duo’s Adreno 722, run the preamble at its normal time if a fragment shader stores constants there with `stc`. This fixes flickering colours and a black shop emblem in Super Mario Odyssey. |

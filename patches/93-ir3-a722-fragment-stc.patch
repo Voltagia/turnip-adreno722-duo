@@ -1,0 +1,29 @@
+From: Turnip Duo
+Subject: ir3/a722: use the normal preamble for fragment constant stores
+
+On the Adreno 722, allowing a fragment preamble containing stc to run
+early can corrupt material colours in Super Mario Odyssey. The same
+sequence with an ordinary preamble renders correctly. Keep the work
+in the preamble, including UBO uploads and descriptor prefetches.
+Leave other shaders and GPUs on their usual paths.
+---
+diff --git a/src/freedreno/ir3/ir3_legalize.c b/src/freedreno/ir3/ir3_legalize.c
+--- a/src/freedreno/ir3/ir3_legalize.c
++++ b/src/freedreno/ir3/ir3_legalize.c
+@@ -2575,8 +2575,16 @@
+                }
+             }
+          }
+ 
++         /* A722 can display stale material colours with stc in an early
++          * fragment preamble. Only restrict when the preamble may run.
++          */
++         if (in_preamble && instr->opc == OPC_STC &&
++             so->type == MESA_SHADER_FRAGMENT &&
++             (uint32_t)ir->compiler->dev_id->chip_id == 0x43020100)
++            can_speculate_preamble = false;
++
+          if (in_preamble && writes_pred(instr) &&
+              !(instr->dsts[0]->flags & IR3_REG_UNIFORM)) {
+             pred_in_preamble = true;
+          }

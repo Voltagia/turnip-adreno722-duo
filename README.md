@@ -1,26 +1,42 @@
-# Turnip Duo v14.8
+# Turnip Duo v14.8.5
 
 **Vulkan driver for the Retroid Pocket Duo · Adreno 722 · Android 16**
 
-[**Download Turnip-Duo-v14.8.zip**](https://github.com/chendo24/turnip-adreno722-duo/releases/download/14.8/Turnip-Duo-v14.8.zip) · [Release notes](release_notes/14.8.md) · [Game tests](#game-tests) · [Benchmarks](#benchmarks) · [Known limits](#known-limits) · [Build from source](#technical-reference)
+[**Download Turnip-Duo-v14.8.5.zip**](https://github.com/chendo24/turnip-adreno722-duo/releases/download/14.8.5/Turnip-Duo-v14.8.5.zip) · [Release notes](release_notes/14.8.5.md) · [Game tests](#game-tests) · [Benchmarks](#benchmarks) · [Known limits](#known-limits) · [Build from source](#technical-reference)
 
-Turnip Duo is an unofficial build of Mesa’s open-source Vulkan driver for the Adreno 722. Version 14.8 targets three things players can see on the Duo — smoother 3DS scenes in Azahar, shorter waits for Switch shaders and correct water and depth rendering in *Breath of the Wild*.
+Turnip Duo is an unofficial build of Mesa’s open-source Vulkan driver for the Adreno 722. **14.8.5 fixes the flashes of red light and the black Crazy Cap logo in Super Mario Odyssey** reported on the Retroid Pocket Duo. It includes the Azahar, shader preparation and Breath of the Wild improvements from [14.8](release_notes/14.8.md).
 
 ## Download & Install
 
-1. Download the [14.8 driver ZIP](https://github.com/chendo24/turnip-adreno722-duo/releases/download/14.8/Turnip-Duo-v14.8.zip). Leave it zipped.
-2. Open the GPU driver manager in an emulator with AdrenoTools support. Import the file and select **Turnip Duo v14.8**. Check any per-game driver selection.
+1. Download the [14.8.5 driver ZIP](https://github.com/chendo24/turnip-adreno722-duo/releases/download/14.8.5/Turnip-Duo-v14.8.5.zip). Leave it zipped.
+2. Open the GPU driver manager in an emulator with AdrenoTools support. Import the file and select **Turnip Duo v14.8.5**. Check any per-game driver selection.
 3. Restart the game. The first launch may need to prepare shaders. Your saves and existing shader caches can stay in place.
 
-No root access or custom driver properties are needed. To roll back, select your old driver or install [Turnip Duo v14.7](https://github.com/chendo24/turnip-adreno722-duo/releases/tag/14.7) and restart the game.
+No root access or custom driver properties are needed. To roll back, select your old driver or install [Turnip Duo v14.8](https://github.com/chendo24/turnip-adreno722-duo/releases/tag/14.8) and restart the game.
 
 | Build | Details |
 | --- | --- |
 | Driver | Mesa 27.0.0-devel · Vulkan 1.4.370 · arm64-v8a |
 | Package | AdrenoTools · Android API 30 minimum · 16 KB aligned · tested on Android 16 |
-| ZIP SHA-256 | `4f7fe2b68b03395895408098f97a566e7b309498ce3f0a2ebc7d1b6b27e3d6a2` |
+| ZIP SHA-256 | `2d9ed21994003306c128b93d8c637a90d28accbcb651e65d7631d8713bfb6aa9` |
 
-## What changed since 14.7
+## Super Mario Odyssey on 14.8.5
+
+We reproduced a player’s report in **Peanuts Native 0.2.2.1** with game version **1.4.1**. On the same Duo we replayed the same camera movements with both drivers. Background pipelines stayed on and the emulator settings stayed the same.
+
+| Where to look | 14.8 | 14.8.5 |
+| --- | --- | --- |
+| Sand Kingdom, facing Tostarena at night | Red pools of light flicker across the sand. Some ice turns green. | The sand and ice keep their expected colours as the camera turns. |
+| Crazy Cap, talking to the left clerk | The gold emblem on the hat turns black. | It stays gold throughout the 16-second recording. |
+| Camera pans in Tostarena, range of run averages | 59.95–60.00 fps | 59.95–59.98 fps |
+
+[Patch 93](patches/93-ir3-a722-fragment-stc.patch) changes when a small part of a fragment shader can run on Adreno 722. It applies to shaders that store constants during setup, regardless of the game. Other shaders keep their usual scheduling. No game profile, cache wipe or debug setting is needed.
+
+[Video checks, timing and test method](benchmarks/14.8.5-odyssey.md) · [Release notes](release_notes/14.8.5.md)
+
+## Improvements carried over from 14.8
+
+The following comparisons are the original **14.7 vs 14.8** results. The 14.8.5 gameplay tests are listed above.
 
 - **Azahar and Azahar RF** — The GPU tracks which alpha values changed between framebuffer copies. Compatible copies touch smaller regions, and more render targets can stay compressed. In the 3D prologue of *Professor Layton and the Miracle Mask*, standard Azahar rose from **7–8 to 29–30 fps** at 3× resolution.
 - **Breath of the Wild** — Vertex uniform uploads stay within the vectors requested by the shader. We recorded **zero new GPU read faults** around the pond at Oman Au on 14.8, down from more than 200 per pass on 14.7. A separate change keeps the foreground of the shrine elevator visible after the loading screen.
@@ -32,6 +48,8 @@ The driver now waits for a coverage measurement before assuming a pass draws ver
 The second-screen priority fix and Sky-High Sundae skybox correction from previous releases are included. See the [patch index](patches/README.md) for the individual changes.
 
 ## Game tests
+
+For the latest **14.8.5** results, see [Super Mario Odyssey](#super-mario-odyssey-on-1485). The tables below compare 14.7 and 14.8.
 
 ### Switch shader preparation
 
@@ -227,7 +245,7 @@ These are the original 14.7 tables. They preserve the comparison with 14.6, Qual
 | **`85 °C`** | **95–100%** | 80–85% | 70% |
 | **`105 °C`** | **100%** | 100% | 100% |
 
-* **Peanuts Native** — Driver **`Turnip Duo v14.8`**, default memory mode (no `TU_DEBUG` override), **`Upscaler: SGSR1`**, **`Background pipelines: On`**.
+* **Peanuts Native** — Driver **`Turnip Duo v14.8.5`**, default memory mode (no `TU_DEBUG` override), **`Upscaler: SGSR1`**, **`Background pipelines: On`**.
 * **Eden / Citron / Sudachi:** Graphics Accuracy `Normal`, VSync `Mailbox` / `FIFO Relaxed`, Filter `Bilinear`.
 * **Azahar** — Select the Vulkan renderer to use a custom driver. The resolution and emulator version can affect game speed.
 
@@ -250,10 +268,11 @@ These are the original 14.7 tables. They preserve the comparison with 14.6, Qual
 </details>
 
 <details>
-<summary><strong>Release History (`v10.0` → `v14.8`)</strong> — click to expand</summary>
+<summary><strong>Release History (`v10.0` → `v14.8.5`)</strong> — click to expand</summary>
 
 | Version | Highlights | Notes |
 | :---: | :--- | :--- |
+| **[v14.8.5](release_notes/14.8.5.md)** | Corrects flickering light, green ice and the black Crazy Cap logo in Super Mario Odyssey on Adreno 722 | [14.8.5.md](release_notes/14.8.5.md) |
 | **[v14.8](release_notes/14.8.md)** | BOTW water and shrine rendering, Azahar framebuffer copies, shader reuse, parallel shader preparation and a new game-based compiler profile | [14.8.md](release_notes/14.8.md) |
 | **[v14.7](release_notes/14.7.md)** | Second-screen priority fix, A7xx preemption & `0x88f0`/`0x88db` resets, autotuner oscillation/1440p/4K/geometry fixes, zero-init BO + cache UUID/wipe/EACCES + WSI bounds/NV21/P010 + release-fence + `tu6_emit_vpc` UB fix & parity guard | [14.7.md](release_notes/14.7.md) |
 | **[v14.6](release_notes/14.6.md)** | Per-draw read-only stencil LRZ (Patch 48), skip unneeded `safe_const_variant` (Patch 49), static-state ping-pong & push-template dedup (Patch 50) *(historical)* | [14.6.md](release_notes/14.6.md) |
@@ -267,25 +286,25 @@ These are the original 14.7 tables. They preserve the comparison with 14.6, Qual
 <details>
 <summary><strong>Release verification and source build</strong></summary>
 
-The [build defaults](release-defaults.env) pin Mesa `dbfb907dbf0dcc32f49434c7d4d1ba81876ad280`, Android NDK r29 and the [Duo compiler profile](profiles/pgo_v148.profdata). The Android package uses full LTO, static libzstd 1.5.7 and 16 game captures. The [patch directory](patches/README.md) contains 70 applied changes and one hardware check.
+The [build defaults](release-defaults.env) pin Mesa `dbfb907dbf0dcc32f49434c7d4d1ba81876ad280`, Android NDK r29 and the [Duo compiler profile](profiles/pgo_v1485.profdata). The Android package uses full LTO and static libzstd 1.5.7. The profile keeps the 16 captures from 14.8 with updated counters for one compiler function from a new Odyssey capture. The [patch directory](patches/README.md) contains 71 applied changes and one hardware check.
 
 ```bash
 # Check that the patches apply to the pinned source
-BUILD_VERSION=14.8 PATCH_ONLY=1 bash turnip_builder.sh
+BUILD_VERSION=14.8.5 PATCH_ONLY=1 bash turnip_builder.sh
 
 # Build the Android package
-BUILD_VERSION=14.8 bash turnip_builder.sh
+BUILD_VERSION=14.8.5 bash turnip_builder.sh
 ```
 
-The output is `out/Turnip-Duo-v14.8.zip`. Two independent clean builds produced identical ZIP files, including one built with the compiler cache disabled. The release passed 67 binary and packaging checks without overrides. With the original test shaders both builds passed 32 of 34 suites. Two shaders used too few constants to reach the intended limit after the vertex upload change. With contiguous reads exercising the exact 508 + 4 limit, both builds passed all 34 suites. No GPU faults occurred during either suite. [Both logs, shader sources and checksums](benchmarks/14.8-constant-limit.md) document the change in test input. The [hardware test log](profiles/parity-guard-v14.8.log) compares the release with a separate build using `-fno-strict-aliasing`. In that comparison build LLVM discarded the profile for `ir3_legalize` after the control flow changed. Neither clean release build reported this mismatch.
+The output is `out/Turnip-Duo-v14.8.5.zip`. Two independent clean builds with the compiler cache disabled produced identical ZIP files. The [hardware test log](profiles/parity-guard-v14.8.5.log) compares the release with a separate build using `-fno-strict-aliasing`. Both ran the same [508 + 4 boundary input](benchmarks/14.8-constant-limit.md) as the 14.8 release. Both passed 34 of 34 suites with matching render checksums and zero GPU faults. LLVM discarded the `ir3_legalize` counters in the comparison build because its control flow differed. Both release builds accepted the updated profile.
 
 | Component | SHA-256 |
 | --- | --- |
-| `libvulkan_freedreno.so` | `d2cec2f161b490fb8e6423fdfd4241026fd3f8bfc3e831a6c10d6353ad4eaad2` |
-| PGO data | `c5466a587bb58979883d308a8bdaf9e89d77597af22cfeffe74c26a07cd8b7c1` |
-| Patch set | `103d12a877e712f8d4957f23e60ade64e84da533b333f08136a15dab7eb81499` |
+| `libvulkan_freedreno.so` | `93f5ebaba0eb0d56f370a5be0e65e3985c9d5f5731e5b81c52a60002eec377d4` |
+| PGO data | `f3dfc7092921583faf822bbb2a6f4245a7a750dc8810061f14db0d043a284727` |
+| Patch set | `7bf0de90493ee9fc5f3194de58329c6efdeee681205f7a7ce91c9366db46b06b` |
 
-For everyday use, leave the memory mode on automatic. Forcing GMEM caused a GPU timeout during a 14.7 diagnostic run of Breath of the Wild. The 14.8 game results above use automatic memory selection.
+For everyday use, leave the memory mode on automatic. Forcing GMEM caused a GPU timeout during a 14.7 diagnostic run of Breath of the Wild. The 14.8 and 14.8.5 game results above use automatic memory selection.
 
 The [release workflow](.github/workflows/turnip_builder.yml) checks the expected driver, patch and PGO hashes and the two compiler builds in the parity log. The [14.7 technical reference](https://github.com/chendo24/turnip-adreno722-duo/blob/50cfe486240a8ab7fd06c7c9e023a46b960fddfc/README.md#technical-reference) lists the earlier runtime switches.
 
@@ -296,7 +315,7 @@ The [release workflow](.github/workflows/turnip_builder.yml) checks the expected
 
 ## Credits & Licenses
 
-* **v14.8** — Maintained by `chendo24` with OpenAI Codex. The linked backports retain their upstream authorship.
+* **v14.8 and v14.8.5** — Maintained by `chendo24` with OpenAI Codex. The linked backports retain their upstream authorship.
 * **Mesa Freedreno Project:** Mesa graphics development team (MIT License).
 * **Base Patch Set:** `vauzi` (`sw` branch) and `WinNative-Emu` (IMapper5 / UBWC swapchain).
 * **Adreno 722 Hardware Profiling, Patch 56 Magic Regs & Earlier Duo Releases:** `sherft2607`.
