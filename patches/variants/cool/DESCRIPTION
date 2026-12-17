@@ -1,0 +1,1 @@
+No GPU clock or memory-bus forcing for any app (TU_NO_PWR_CONSTRAINT=0 restores patch 33)

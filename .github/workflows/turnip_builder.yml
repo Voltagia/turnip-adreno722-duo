@@ -369,6 +369,8 @@ jobs:
         merge-multiple: true
 
     - name: Verify PGO, source binding, and gated .so identity (R5 / V3-6 / V4-5)
+      # Voltagia: only a release must match chendo24's locally gated binary; the cool variants change the code, so a build without a release skips it
+      if: needs.prepare.outputs.do_release == 'true'
       run: |
         set -euo pipefail
         source ./release-defaults.env

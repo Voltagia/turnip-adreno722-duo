@@ -1,5 +1,11 @@
 # Turnip Duo v14.9
 
+> **Voltagia's branch `duo-cool-149`:** chendo24's Turnip Duo v14.9, unchanged, plus two variants for the
+> Peanuts Native DUO setup. **cool**: no GPU clock or memory-bus forcing for any app (`TU_NO_PWR_CONSTRAINT`
+> defaults to true; `=0` brings patch 33's back). **cool-texfast**: cool plus 7.45 cool-vz's cheaper texture
+> sampling (`TU_Z_TEXFAST`, `TU_Z_LODBIAS`). Built with release off: the zips are the run's artifacts.
+
+
 **Vulkan driver for the Retroid Pocket Duo · Adreno 722 · Android 16**
 
 [**Download Turnip-Duo-v14.9.zip**](https://github.com/chendo24/turnip-adreno722-duo/releases/download/14.9/Turnip-Duo-v14.9.zip) · [Release notes](release_notes/14.9.md) · [Game tests](#1485-vs-149-on-the-duo) · [Benchmarks](#benchmarks) · [Known limits](#known-limits) · [Build from source](#technical-reference)
